@@ -6,9 +6,9 @@ Cosmos-Reason2-2B VLM served by `llama-server`, and a Russian "translation sandw
 (Whisper translate ru→en → VLM → CTranslate2 opus-mt-en-ru) with Piper Russian TTS. In Russian mode
 complete VLM sentences are translated and sent to the UI/Piper as they stream, overlapping TTS with VLM generation.
 
-A2 adds an exhibition-host presence loop: ONNX face detection/embedding and speaker embedding enroll
-visitors automatically, greet a sustained face in a curious gallery-host voice, learn their name, remember a
-short look description, and recognize them on return visits.
+A2 adds a presence loop: ONNX face detection/embedding and speaker embedding enroll people automatically,
+greet a sustained face in a curious host voice, learn their name, remember a short look description and
+context facts told to them, and recognize them on return visits.
 
 No Reachy robot control/motors, no wake word.
 
@@ -34,11 +34,12 @@ Presence path (A2, ENABLE_PRESENCE=1):
 Camera frame -> UltraFace RFB-320 -> pick_best -> sustained face 3s -> face embedding (w600k_mbf):
   new face -> persons row + async look description (VLM <=15 words)
   known face -> encounter_count++ + look_description/name in prompt
--> curious gallery-host greeting (VLM + CT2 en->ru + Piper TTS; mic paused during greeting)
+-> curious host greeting (rotating variant; VLM + CT2 en->ru + Piper TTS; mic paused during greeting)
 -> utterance >=1.5s -> WeSpeaker ResNet34 voice embedding stored (lazy model load)
 -> post-response name extraction (regex + VLM fallback) -> persons.name
--> face absent >5s -> ready for next visitor (leave/reset only, no repeat while present)
--> silent >=12s while still present -> one follow-up question (different angle, previous greeting in prompt) -> stop
+-> face absent >5s -> ready for the next person (leave/reset only, no repeat while present)
+-> silent >=12s while still present -> one follow-up (previous question shortened in prompt) -> stop
+-> context statement ("this is ...", "we are in ...") -> small VLM fact extraction -> facts table -> next prompt
 ```
 
 English mode (`ASSISTANT_LANG=en`) skips translation and TTS and uses `base.en` STT.
@@ -71,7 +72,7 @@ golova/
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
-│   ├── test_presence.py            # offline presence/follow-up/name tests with mocked camera/VLM (16 cases)
+│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (20 cases)
 │   └── test_memory.py              # offline memory tests (12 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
@@ -159,10 +160,11 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `MEMORY_SUMMARY_INTERVAL_SECS` | `3600` | rolling day-summary interval (seconds) |
 | `ENABLE_PRESENCE` | `1` | start A2 presence trigger + auto-enrollment; `0` reverts to VAD-only |
 | `PRESENCE_SUSTAINED_SECS` | `3.0` | sustained face duration before greeting |
-| `PRESENCE_ABSENT_RESET_SECS` | `5.0` | face-absent duration before reset / ready for next visitor |
+| `PRESENCE_ABSENT_RESET_SECS` | `5.0` | face-absent duration before reset / ready for the next person |
 | `PRESENCE_POLL_SECS` | `2.5` | presence camera poll cadence |
 | `SILENT_TIMEOUT_SECS` | `12.0` | silence (from last system speech or user utterance) before one re-engagement follow-up |
-| `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (1 = one retry, then silent until they speak or leave) |
+| `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (0 disables; 1 = one retry, then silent until they speak or leave) |
+| `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables both |
 | `FACE_MATCH_THRESHOLD` | `0.5` | cosine threshold for matching a face embedding |
 | `VOICE_MATCH_THRESHOLD` | `0.55` | cosine threshold for matching a voice embedding (real return utterances measured 0.575–0.668; different speakers ~−0.05) |
 | `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance seconds for voice enrollment |
@@ -190,14 +192,14 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
-python3 scripts/test_presence.py             # presence state machine / follow-up / names (16 cases)
-python3 scripts/test_memory.py               # 12 offline memory tests
+python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (20 cases)
+python3 scripts/test_memory.py               # 16 offline memory/persons/facts tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
 ```
 
 Smoke tests translator, Piper synth, Whisper translate, VLM health, SQLite memory and A2 presence assets
-(face/voice models, persons table, launcher ENABLE_PRESENCE default); no mic/camera needed.
+(face/voice models, persons/facts tables, launcher ENABLE_PRESENCE + FACTS_ENABLED defaults); no mic/camera needed.
 `python3 -m app.memory --stats --events 5` inspects the live database. Performance/latency numbers,
 the CUDA benchmark/soak and the no-zram test run are documented in `docs/Web-Vision-Chat-Documentation.md`.
 
@@ -242,7 +244,7 @@ pipeline waits for playback before `mic.resume()`.
   concatenated answer in one bubble (no frontend change needed). Numbers and derivation are in
   `docs/Web-Vision-Chat-Documentation.md` §4.
 
-## Presence trigger + auto-enrollment (A2 — exhibition host)
+## Presence trigger + auto-enrollment (A2 — curious host)
 
 `app/recognition.py` runs three ONNX CPU models (no torch): UltraFace RFB-320 detector, InsightFace
 `w600k_mbf` face embedder (512-d), WeSpeaker ResNet34 speaker embedder (256-d). WeSpeaker consumes 80-bin
@@ -254,12 +256,22 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
 - Poll every 2.5 s, pick the largest/most-central face (min width 8% of frame, score ≥0.5).
 - Sustained face ≥3 s (and pipeline not busy) triggers exactly one greeting; a face that stays in view does
   not re-trigger. Face absent ≥5 s resets the loop and clears `RuntimeState.current_person_id`.
-- **Silent-person re-engagement (A2.5):** if the visitor stays in view and nobody speaks for
+- **Greeting variants:** each new person gets one of 3 user-prompt variants (look-focused / space-focused /
+  self-curious); a recognized return visit uses `RETURN_VISIT_HINT` ("You remember them as {look}, named
+  {name}. Pick up naturally...") instead of a variant. The system persona stays constant.
+- **Silent-person re-engagement (A2.5):** if the person stays in view and nobody speaks for
   `SILENT_TIMEOUT_SECS` (12 s) after the system finished speaking (or after their last utterance), the loop
-  asks **one** short curious follow-up from a different angle (`MAX_FOLLOW_UPS=1`). The previous greeting
-  text is passed into the follow-up prompt so the VLM doesn't repeat the same question. A completed
-  utterance resets `follow_up_count` and updates `last_utterance_at`; face-absent reset clears all follow-up
-  state. No new models or threads; reuses the greeting VLM/translate/TTS/mic-pause path.
+  asks **one** short follow-up (`MAX_FOLLOW_UPS=1`, 0 disables). `FOLLOW_UP_TEMPLATE` embeds the previous
+  question shortened to ~10 words (`_short`) so the VLM doesn't repeat it. A completed utterance resets
+  `follow_up_count` and updates `last_utterance_at`; face-absent reset clears all follow-up state. No new
+  models or threads; reuses the greeting VLM/translate/TTS/mic-pause path.
+- **Facts memory:** a statement whose English transcript matches the context trigger (`this is / you're in /
+  welcome to / it's a / this place / we're in / here's ...`) fires one gated text-only VLM extraction after
+  the response (same post-response hook as name learning; no call otherwise). If the VLM says none, a narrow
+  deterministic fallback keeps clear place statements ("This is a gallery"). Facts go into SQLite `facts`
+  (dedupe: normalized token overlap >=0.8 updates `last_confirmed`, no duplicate row) and up to 3 most
+  recently confirmed facts are appended to the next prompt as `Things you've been told about yourself: ...`
+  (<=25 tokens). Set `FACTS_ENABLED=0` to disable extraction and injection.
 - `_trigger`: match face by cosine (threshold 0.5) or create a `persons` row; increment encounter count;
   build the person-aware system prompt; greet with the VLM (real frame, manageable tokens), translate to RU
   and speak via Piper while the mic is paused; optionally start async `DescriptionWorker` for a ≤15-word
@@ -276,17 +288,19 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   enrolled user scored **0.668** (2.0 s) and **0.575** (1.8 s) against the stored embedding; the 0.6 default
   would have missed the 1.8 s utterance (different speakers ~−0.05). Measured live during-STT available
   memory: **~1.44 GiB (1474 MiB)** while the CUDA worker ran, above the 800 MiB gate.
-- Persona is now a curious gallery host (≤70 tokens / 280 chars), and `build_prompt()` speaker branches:
-  unknown visitor, returning unnamed visitor (met Nx + description + name hint if `name_asked < 2`), or
-  named visitor (met Nx + description). Budget is **≤350 tokens** (worst-case measured: unknown 332, known
-  unnamed 337).
+- Persona is a curious talking head (≤80 tokens / 320 chars; no location-specific wording), and
+  `build_prompt()` speaker branches: unknown ("Speaking with someone you have not met before."), known
+  unnamed ("Speaking with someone you have met before (met Nx)." + description + name hint if
+  `name_asked < 2`), or named ("Speaking with {name} (met Nx)." + description). Budget is **≤380 tokens**
+  (worst-case measured: unknown 342, known unnamed 349, known + facts 374, named + facts 356).
 - CLI: `python3 -m app.memory --persons [--unnamed]`, `--purge --unnamed --yes` deletes only NULL-name
-  persons and events whose `speaker_id` references them (manual only; `--purge --yes` still purges everything).
+  persons and events whose `speaker_id` references them (does not touch facts); `--facts`, `--facts-add "..."`,
+  `--facts-purge --yes`, `--purge --yes` (all memory incl. facts).
 - Revert: `ENABLE_PRESENCE=0` (VAD-only; no ONNX models loaded) or `git revert`.
 - 30-min soak (Dec 24 2026): 57 samples, 3 scheduled restarts (all chat/cosmos HTTP 200), available 1084-1558 MiB, main RSS 308-361 MB, threads 41-48 (last 41), fds 26-29 (last 26), 0 log errors/OOM; live users produced 12 greetings, 2 new persons, 24 new events, and one real A2.5 follow-up (greeting -> 12 s silence -> follow-up -> user replied). Log: `~/soak_a2.log`.
 - Live validation (Dec 24 2026): face detected on real camera frames (score 1.0, cross-frame face cosine
   0.95-0.97; real speech same-speaker voice cosine 0.70/0.82 vs ~-0.05 for different speakers). Live service
-  triggered on the real visitor, created person #1 + look description; the user's live utterance
+  triggered on a real person, created person #1 + look description; the user's live utterance
   "Hello, my name is Alexander" was logged with `speaker_id=1`, learned name **Alexander** and enrolled the
   256-d voice embedding; after restart a return visit logged
   `greeting person=#1 new=False name=Alexander met=2` using the stored description. Idle available memory
@@ -299,9 +313,10 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
 utterance, optional `speaker_id`), `summaries` (rolling daily summary in EN + RU, regenerated hourly by
 the VLM with `max_tokens=120`, `temperature=0.2`), and `persons` (A2: name, look_description,
 face_embedding, voice_embedding, first_seen, last_seen, encounter_count, name_asked; legacy unused
-persons table is dropped/recreated on init). Each question gets a bounded system prompt (≤350 tokens):
-persona + today's/yesterday's summary + up to 3 earlier events + speaker context; raw history is never
-replayed. WAL is bounded with `wal_autocheckpoint=1000`, `journal_size_limit=4 MB`, and
+persons table is dropped/recreated on init), plus `facts` (id, text, source_event_id, first_seen,
+last_confirmed). Each question gets a bounded system prompt (≤380 tokens): persona + today's/yesterday's
+summary + up to 3 earlier events + speaker context + up to 3 facts (≤25 tokens, when FACTS_ENABLED=1); raw
+history is never replayed. WAL is bounded with `wal_autocheckpoint=1000`, `journal_size_limit=4 MB`, and
 `PRAGMA wal_checkpoint(TRUNCATE)` on startup, `close()`, and each hourly summary tick (live WAL 222 KB → 0 B
 after restart). Set `MEMORY_DB=0` to disable.
 

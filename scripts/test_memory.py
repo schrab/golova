@@ -14,6 +14,7 @@ sys.path.insert(0, str(REPO))
 import numpy as np
 
 import app.memory as memory_mod
+from app.presence import extract_context_fact, learn_context_fact
 from app.memory import (
     MemoryStore,
     SummaryWorker,
@@ -155,7 +156,7 @@ def test_prompt_context_and_budget(tmp):
     assert "Old question 4" in prompt and "Old question 3" in prompt and "Old question 2" in prompt
     assert "Old question 1" not in prompt
     assert "Today raw question" not in prompt
-    assert "Speaking with a visitor you have not met before." in prompt
+    assert "Speaking with someone you have not met before." in prompt
     assert estimate_tokens(prompt) <= memory_mod.MAX_PROMPT_TOKENS
 
     # today's summary present: clamped, both today + yesterday kept within budget
@@ -185,19 +186,34 @@ def test_worst_case_prompt_budget(tmp):
         )
     prompt = mem.build_prompt(("p " * 5000), now=today0 + 60, speaker=("speaker " * 50))
     tokens = estimate_tokens(prompt)
-    assert tokens <= 350, f"{tokens} tokens > 350"
+    assert tokens <= 380, f"{tokens} tokens > 380"
     assert tokens <= memory_mod.MAX_PROMPT_TOKENS
 
-    # Worst case with a known but unnamed visitor (speaker line + name hint).
+    # Worst case with a known but unnamed person (speaker line + look + name hint).
     pid = mem.create_person(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), first_seen=now)
     mem.update_person_look_description(pid, "a tall person in a dark coat holding a red cup near the door")
     prompt_known = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
-    assert "returning visitor" in prompt_known
+    assert "someone you have met before" in prompt_known
     assert "ask casually" in prompt_known
     tokens_known = estimate_tokens(prompt_known)
-    assert tokens_known <= 350, f"{tokens_known} tokens > 350 (known unnamed)"
+    assert tokens_known <= 380, f"{tokens_known} tokens > 380 (known unnamed)"
     assert tokens_known <= memory_mod.MAX_PROMPT_TOKENS
-    print(f"  prompt budget worst-case: unknown={tokens}, known_unnamed={tokens_known}", flush=True)
+
+    # Full worst case: known unnamed person + 3 long facts + summaries + recall.
+    mem.add_fact("this place is an art space with several rooms and a long hallway near the river bridge")
+    mem.add_fact("people come here to look at paintings and talk about local history and culture")
+    mem.add_fact("the host is located in the old town near the river bridge and the central square")
+    prompt_facts = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
+    assert "Things you've been told about yourself:" in prompt_facts
+    tokens_facts = estimate_tokens(prompt_facts)
+    assert tokens_facts <= 380, f"{tokens_facts} tokens > 380 (known + facts)"
+    assert tokens_facts <= memory_mod.MAX_PROMPT_TOKENS
+    # Named variant with facts also stays inside the cap.
+    mem.update_person_name(pid, "Alexander")
+    prompt_named = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
+    tokens_named = estimate_tokens(prompt_named)
+    assert tokens_named <= 380, f"{tokens_named} tokens > 380 (named + facts)"
+    print(f"  prompt budget worst-case: unknown={tokens}, known_unnamed={tokens_known}, known_facts={tokens_facts}, named_facts={tokens_named}", flush=True)
     mem.close()
 
 
@@ -437,14 +453,14 @@ def test_embedding_serialization_and_prompt_branches(tmp):
     db = os.path.join(tmp, "branches.db")
     mem = MemoryStore(db)
     try:
-        persona = "You are a curious gallery host."
+        persona = "You are a curious talking head."
         unknown = mem.build_prompt(persona)
-        assert "Speaking with a visitor you have not met before." in unknown
+        assert "Speaking with someone you have not met before." in unknown
         assert estimate_tokens(unknown) <= 350
 
         pid = mem.create_person(np.array([1.0, 0.0, 0.0], dtype=np.float32))
         known = mem.build_prompt(persona, person_id=pid)
-        assert "Speaking with a returning visitor (met 1x)." in known
+        assert "Speaking with someone you have met before (met 1x)." in known
         assert "You remember them as:" not in known
         assert "ask casually" in known  # name_asked=0 < 2
 
@@ -452,7 +468,7 @@ def test_embedding_serialization_and_prompt_branches(tmp):
         mem.mark_name_asked(pid)
         mem.mark_name_asked(pid)
         no_hint = mem.build_prompt(persona, person_id=pid)
-        assert "returning visitor (met 1x)" in no_hint
+        assert "someone you have met before (met 1x)" in no_hint
         assert "You remember them as: man in a gray hoodie." in no_hint
         assert "ask casually" not in no_hint
 
@@ -478,7 +494,7 @@ def test_process_utterance_voice_enroll_and_name(tmp):
             return {"text": self.text, "language": "en", "duration": self.duration}
 
     class NameLLM:
-        system_prompt = "You are a curious gallery host."
+        system_prompt = "You are a curious talking head."
 
         def __init__(self, reply="Nice to meet you!"):
             self.calls = []
@@ -513,7 +529,7 @@ def test_process_utterance_voice_enroll_and_name(tmp):
     db = os.path.join(tmp, "enroll.db")
     mem = MemoryStore(db)
     try:
-        persona = "You are a curious gallery host."
+        persona = "You are a curious talking head."
         pid = mem.create_person(np.array([1.0, 0.0, 0.0], dtype=np.float32))
         state = RuntimeState()
         state.current_person_id = pid
@@ -535,7 +551,7 @@ def test_process_utterance_voice_enroll_and_name(tmp):
         assert p["name"] == "Ivan"
         ev = mem.recent_events(1)[0]
         assert ev["speaker_id"] == str(pid)
-        assert "curious gallery host" in llm.calls[0]["system_prompt"]
+        assert "curious talking head" in llm.calls[0]["system_prompt"]
         assert not busy.is_set()
         # A2.5: completed utterance updates silent-timeout state and resets follow-up budget
         assert state.follow_up_count == 0
@@ -561,6 +577,209 @@ def test_process_utterance_voice_enroll_and_name(tmp):
         mem.close()
 
 
+def test_facts_schema_add_get_purge(tmp):
+    db = os.path.join(tmp, "facts.db")
+    mem = MemoryStore(db)
+    cols = {r["name"] for r in mem._db.execute("PRAGMA table_info(facts)").fetchall()}
+    assert {"id", "text", "source_event_id", "first_seen", "last_confirmed"}.issubset(cols), cols
+    idx = [r["name"] for r in mem._db.execute("PRAGMA index_list(facts)").fetchall()]
+    assert "idx_facts_first_seen" in idx, idx
+    assert mem.stats()["facts"] == 0
+    assert mem.add_fact("   ") == 0
+
+    f1 = mem.add_fact("This is an art space.", source_event_id=7)
+    assert isinstance(f1, int) and f1 > 0
+    rows = mem.list_facts()
+    assert len(rows) == 1 and rows[0]["text"] == "This is an art space."
+    assert rows[0]["source_event_id"] == 7
+    last1 = rows[0]["last_confirmed"]
+
+    time.sleep(0.01)
+    f2 = mem.add_fact("Workshops happen here on weekends.")
+    assert f2 != f1
+    assert mem.get_facts() == ["Workshops happen here on weekends.", "This is an art space."]
+    assert mem.get_facts(limit=1) == ["Workshops happen here on weekends."]
+    assert mem.get_facts(limit=0) == []
+
+    # Near duplicate: token overlap 4/5 = 0.8 (>= 0.8) updates last_confirmed, no new row.
+    time.sleep(0.01)
+    dup = mem.add_fact("This is a big art space", source_event_id=9)
+    assert dup == f1
+    assert len(mem.list_facts()) == 2
+    assert mem.get_facts(limit=1)[0] == "This is an art space."
+    r1 = [r for r in mem.list_facts() if r["id"] == f1][0]
+    assert r1["last_confirmed"] > last1
+    assert r1["source_event_id"] == 7  # original provenance kept
+
+    time.sleep(0.01)
+    f3 = mem.add_fact("The host stands in the old town.")
+    assert f3 not in (f1, f2) and len(mem.list_facts()) == 3
+
+    # purge_unnamed must NOT touch facts
+    mem.create_person(np.array([1.0, 0.0, 0.0], dtype=np.float32))
+    assert mem.purge_unnamed() == 1
+    assert len(mem.list_facts()) == 3
+
+    assert mem.purge_facts() == 3
+    assert mem.get_facts() == [] and mem.stats()["facts"] == 0
+    mem.add_fact("One more fact.")
+    mem.purge()
+    assert mem.get_facts() == []
+    mem.close()
+
+
+def test_facts_prompt_injection_and_env_switch(tmp):
+    from app.presence import HOST_PERSONA
+    db = os.path.join(tmp, "facts_prompt.db")
+    mem = MemoryStore(db)
+    old = os.environ.get("FACTS_ENABLED")
+    try:
+        base = mem.build_prompt(HOST_PERSONA)
+        assert "Things you've been told about yourself:" not in base
+        mem.add_fact("This is an art space.")
+        with_facts = mem.build_prompt(HOST_PERSONA)
+        assert "Things you've been told about yourself:" in with_facts
+        assert "This is an art space." in with_facts
+        assert estimate_tokens(with_facts) <= 380
+        assert with_facts != base
+
+        os.environ["FACTS_ENABLED"] = "0"
+        off = mem.build_prompt(HOST_PERSONA)
+        assert "Things you've been told about yourself:" not in off
+        assert off == base  # byte-identical to no-facts prompt
+        # extraction hook also disabled cleanly
+        class NoCallLLM:
+            def generate_stream(self, *a, **kw):
+                raise AssertionError("VLM should not be called when FACTS_ENABLED=0")
+        assert learn_context_fact(mem, "This is an art space.", "ok", NoCallLLM(), log=None) is None
+        assert len(mem.list_facts()) == 1
+    finally:
+        if old is None:
+            os.environ.pop("FACTS_ENABLED", None)
+        else:
+            os.environ["FACTS_ENABLED"] = old
+        mem.close()
+
+
+def test_process_utterance_facts_extraction(tmp):
+    import run_web_vision_chat_audio as chat
+    from rich.console import Console
+    from app.presence import HOST_PERSONA
+
+    class FactSTT:
+        def __init__(self, text):
+            self.text = text
+        def transcribe(self, audio, sample_rate=16000, task=None, language=None):
+            return {"text": self.text, "language": "en", "duration": 1.0}
+
+    class FactLLM:
+        system_prompt = HOST_PERSONA
+        def __init__(self):
+            self.calls = []
+        def generate_stream(self, prompt, system_prompt=None, max_tokens=None, temperature=None, images_b64=None, **_):
+            self.calls.append(prompt)
+            if "Did the person state where they are" in prompt:
+                yield ("This is an art space.", {})
+            else:
+                yield ("I see a red flag.", {})
+
+    class FakeCam:
+        def read_live(self):
+            return None
+
+    class BC:
+        def __init__(self):
+            self.msgs = []
+        def send(self, m):
+            self.msgs.append(m)
+
+    db = os.path.join(tmp, "facts_e2e.db")
+    mem = MemoryStore(db)
+    old = os.environ.get("FACTS_ENABLED")
+    os.environ["FACTS_ENABLED"] = "1"
+    try:
+        console = Console(quiet=True)
+        llm = FactLLM()
+        ans = chat.process_utterance(
+            "dummy", stt=FactSTT("This is an art space. What do you see?"), llm=llm,
+            cam=FakeCam(), broadcaster=BC(), ru_mode=False, memory=mem, console=console,
+        )
+        assert ans == "I see a red flag."
+        facts = mem.list_facts()
+        assert len(facts) == 1 and facts[0]["text"] == "This is an art space."
+        ev = mem.recent_events(1)[0]
+        assert facts[0]["source_event_id"] == ev["id"]
+        assert sum(1 for c in llm.calls if "Did the person state where they are" in c) == 1
+        nxt = mem.build_prompt(HOST_PERSONA)
+        assert "Things you've been told about yourself:" in nxt and "This is an art space." in nxt
+
+        # Non-trigger question: no extraction VLM call, no new fact.
+        llm2 = FactLLM()
+        ans2 = chat.process_utterance(
+            "dummy", stt=FactSTT("What do you see?"), llm=llm2, cam=FakeCam(),
+            broadcaster=BC(), ru_mode=False, memory=mem, console=console,
+        )
+        assert ans2 == "I see a red flag."
+        assert not any("Did the person state where they are" in c for c in llm2.calls)
+        assert len(mem.list_facts()) == 1
+
+        # FACTS_ENABLED=0: trigger question does not extract.
+        os.environ["FACTS_ENABLED"] = "0"
+        llm3 = FactLLM()
+        chat.process_utterance(
+            "dummy", stt=FactSTT("This is a room. What do you see?"), llm=llm3,
+            cam=FakeCam(), broadcaster=BC(), ru_mode=False, memory=mem, console=console,
+        )
+        assert not any("Did the person state where they are" in c for c in llm3.calls)
+        assert len(mem.list_facts()) == 1
+    finally:
+        if old is None:
+            os.environ.pop("FACTS_ENABLED", None)
+        else:
+            os.environ["FACTS_ENABLED"] = old
+        mem.close()
+
+
+def test_facts_extraction_fallback_and_trigger_gate(tmp):
+    db = os.path.join(tmp, "facts_fallback.db")
+    mem = MemoryStore(db)
+
+    class NoneLLM:
+        def __init__(self):
+            self.calls = 0
+        def generate_stream(self, prompt, **kw):
+            self.calls += 1
+            yield ("none", {})
+
+    class BoomLLM:
+        def generate_stream(self, prompt, **kw):
+            raise AssertionError("trigger gate should avoid calling the VLM")
+
+    old = os.environ.get("FACTS_ENABLED")
+    os.environ["FACTS_ENABLED"] = "1"
+    try:
+        none_llm = NoneLLM()
+        fact = learn_context_fact(mem, "This is a gallery. What do you see?", "A man.", none_llm, log=None)
+        assert fact == "This is a gallery", fact
+        assert none_llm.calls == 1
+        assert mem.get_facts() == ["This is a gallery"]
+        # "it's a" triggers the VLM, but VLM says none and fallback refuses non-place phrases
+        none_llm2 = NoneLLM()
+        assert learn_context_fact(mem, "It's a nice day.", "Yes.", none_llm2, log=None) is None
+        assert none_llm2.calls == 1
+        assert len(mem.list_facts()) == 1
+        # no trigger -> no VLM call at all
+        assert learn_context_fact(mem, "What do you see?", "A man.", BoomLLM(), log=None) is None
+        # direct helper sanity
+        assert extract_context_fact("This is an art space.", "ok", NoneLLM()) == "This is an art space"
+    finally:
+        if old is None:
+            os.environ.pop("FACTS_ENABLED", None)
+        else:
+            os.environ["FACTS_ENABLED"] = old
+        mem.close()
+
+
 def main():
     tests = [
         ("event_log_persistence", test_event_log_persistence),
@@ -575,6 +794,10 @@ def main():
         ("persons_schema_and_crud", test_persons_schema_and_crud),
         ("embedding_serialization_and_prompt_branches", test_embedding_serialization_and_prompt_branches),
         ("process_utterance_voice_enroll_and_name", test_process_utterance_voice_enroll_and_name),
+        ("facts_schema_add_get_purge", test_facts_schema_add_get_purge),
+        ("facts_prompt_injection_and_env_switch", test_facts_prompt_injection_and_env_switch),
+        ("process_utterance_facts_extraction", test_process_utterance_facts_extraction),
+        ("facts_extraction_fallback_and_trigger_gate", test_facts_extraction_fallback_and_trigger_gate),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_mem_test_") as tmp:

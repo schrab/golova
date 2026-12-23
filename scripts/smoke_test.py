@@ -108,7 +108,7 @@ def test_memory():
             mem.log_event(text_en="Smoke question?", answer_en="Smoke answer.")
             prompt = mem.build_prompt("You are Golova.")
             assert "Today so far:" in prompt, "summary line missing from prompt"
-            assert "Speaking with a visitor you have not met before." in prompt, "speaker line missing from prompt"
+            assert "Speaking with someone you have not met before." in prompt, "speaker line missing from prompt"
         finally:
             mem.close()
         mem2 = MemoryStore(db)
@@ -141,11 +141,15 @@ def test_a2_presence_assets():
             cols = {r["name"] for r in mem._db.execute("PRAGMA table_info(persons)").fetchall()}
             assert {"face_embedding", "voice_embedding", "look_description", "encounter_count"}.issubset(cols)
             assert mem.stats()["persons"] == 0
+            fcols = {r["name"] for r in mem._db.execute("PRAGMA table_info(facts)").fetchall()}
+            assert {"id", "text", "source_event_id", "first_seen", "last_confirmed"}.issubset(fcols)
+            assert mem.stats()["facts"] == 0
         finally:
             mem.close()
     launcher = (REPO / "scripts" / "start_minimal_audio.sh").read_text()
     assert 'ENABLE_PRESENCE="${ENABLE_PRESENCE:-1}"' in launcher, "launcher ENABLE_PRESENCE default is not 1"
-    return f"face_dim={fr.embedding_dim}, voice_dim={ve.embedding_dim}, presence_default=1"
+    assert 'FACTS_ENABLED="${FACTS_ENABLED:-1}"' in launcher, "launcher FACTS_ENABLED default is not 1"
+    return f"face_dim={fr.embedding_dim}, voice_dim={ve.embedding_dim}, presence_default=1, facts_default=1"
 
 
 def main():

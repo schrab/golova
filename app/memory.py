@@ -21,6 +21,9 @@ CLI:
   python3 -m app.memory --stats
   python3 -m app.memory --summarize
   python3 -m app.memory --persons [--unnamed]
+  python3 -m app.memory --facts
+  python3 -m app.memory --facts-add "this is an art space"
+  python3 -m app.memory --facts-purge --yes
   python3 -m app.memory --purge --yes
   python3 -m app.memory --purge --unnamed --yes
 """
@@ -39,14 +42,16 @@ import numpy as np
 
 DEFAULT_DB_PATH = "~/golova-memory.db"
 CHARS_PER_TOKEN = 4
-PERSONA_MAX_TOKENS = 70
+PERSONA_MAX_TOKENS = 80
 SUMMARY_MAX_TOKENS = 150
 SUMMARY_TODAY_MAX_TOKENS = 95
 SUMMARY_YESTERDAY_MAX_TOKENS = 45
 RECALL_MAX_TOKENS = 75
 SPEAKER_MAX_TOKENS = 40
 NAME_HINT_MAX_TOKENS = 15
-MAX_PROMPT_TOKENS = 350
+FACTS_MAX_TOKENS = 25
+MAX_PROMPT_TOKENS = 380
+FACT_OVERLAP_THRESHOLD = 0.8
 RECALL_TOP_K = 3
 SUMMARY_MAX_INPUT_EVENTS = 80
 SUMMARY_MAX_INPUT_CHARS = 6000
@@ -94,7 +99,38 @@ CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+CREATE TABLE IF NOT EXISTS facts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    source_event_id INTEGER,
+    first_seen REAL NOT NULL,
+    last_confirmed REAL
+);
+CREATE INDEX IF NOT EXISTS idx_facts_first_seen ON facts(first_seen);
 """
+
+
+def facts_enabled() -> bool:
+    """FACTS_ENABLED=0/off/false/no cleanly disables fact storage + prompt injection."""
+    return os.getenv("FACTS_ENABLED", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _normalize_fact(text: str) -> str:
+    cleaned = "".join(ch.lower() if ch.isalnum() or ch.isspace() else " " for ch in (text or ""))
+    return " ".join(cleaned.split())
+
+
+def _fact_tokens(text: str) -> set[str]:
+    return set(_normalize_fact(text).split())
+
+
+def _fact_overlap(a: str, b: str) -> float:
+    """Token-overlap coefficient (intersection / smaller set) for near-duplicate facts."""
+    ta, tb = _fact_tokens(a), _fact_tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / float(min(len(ta), len(tb)))
 
 PERSON_COLUMNS = {
     "id", "name", "look_description", "face_embedding", "voice_embedding",
@@ -563,9 +599,62 @@ class MemoryStore:
             self._db.commit()
             return len(ids)
 
+    # ── facts (context told to the host) ─────────────────────
+    def add_fact(self, text: str, source_event_id: Optional[int] = None) -> int:
+        """Add a context fact, or refresh last_confirmed for a near-duplicate.
+
+        Normalization is case-folded punctuation-free text; token overlap
+        (intersection / smaller token set) >= FACT_OVERLAP_THRESHOLD updates
+        last_confirmed on the existing row instead of inserting a duplicate.
+        Returns the stored/updated fact id (0 for empty input).
+        """
+        clean = " ".join((text or "").split()).strip().strip('"').strip()
+        if not _normalize_fact(clean):
+            return 0
+        now = time.time()
+        with self._lock:
+            rows = self._db.execute("SELECT id, text FROM facts ORDER BY id").fetchall()
+            for row in rows:
+                if _fact_overlap(clean, row["text"]) >= FACT_OVERLAP_THRESHOLD:
+                    self._db.execute(
+                        "UPDATE facts SET last_confirmed = ? WHERE id = ?", (now, int(row["id"]))
+                    )
+                    self._db.commit()
+                    return int(row["id"])
+            cur = self._db.execute(
+                "INSERT INTO facts(text, source_event_id, first_seen, last_confirmed) VALUES(?, ?, ?, ?)",
+                (clean, source_event_id, now, now),
+            )
+            self._db.commit()
+            return int(cur.lastrowid)
+
+    def get_facts(self, limit: int = 3) -> list[str]:
+        """Most recently confirmed facts first (empty list for limit <= 0)."""
+        if int(limit) <= 0:
+            return []
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT text FROM facts ORDER BY COALESCE(last_confirmed, first_seen) DESC, id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [r["text"] for r in rows]
+
+    def list_facts(self) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM facts ORDER BY COALESCE(last_confirmed, first_seen) DESC, id DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def purge_facts(self) -> int:
+        with self._lock:
+            cur = self._db.execute("DELETE FROM facts")
+            self._db.commit()
+            return int(cur.rowcount)
+
     # ── prompt context ────────────────────────────────────────
     def _speaker_parts(self, person_id: Optional[int], speaker: Optional[str]) -> list[str]:
-        """Speaker context lines: unknown / known visitor / known named person."""
+        """Speaker context lines: unknown person / known unnamed / known named."""
         if person_id is not None:
             person = self.get_person(int(person_id))
             if person is not None:
@@ -575,7 +664,7 @@ class MemoryStore:
                 if name:
                     line = f"Speaking with {name} (met {met}x)."
                 else:
-                    line = f"Speaking with a returning visitor (met {met}x)."
+                    line = f"Speaking with someone you have met before (met {met}x)."
                 if desc:
                     line += f" You remember them as: {desc}."
                 out = [clamp_text(line, SPEAKER_MAX_TOKENS)]
@@ -588,7 +677,7 @@ class MemoryStore:
         if speaker:
             return [clamp_text(f"Current speaker: {speaker}.", SPEAKER_MAX_TOKENS)]
         return [clamp_text(
-            "Speaking with a visitor you have not met before.", SPEAKER_MAX_TOKENS
+            "Speaking with someone you have not met before.", SPEAKER_MAX_TOKENS
         )]
 
     def build_prompt(
@@ -628,6 +717,13 @@ class MemoryStore:
             parts.append(clamp_text("Relevant earlier moments: " + "; ".join(recall_parts), RECALL_MAX_TOKENS))
 
         parts.extend(self._speaker_parts(person_id, speaker))
+        if facts_enabled():
+            facts = self.get_facts(limit=3)
+            if facts:
+                parts.append(clamp_text(
+                    "Things you've been told about yourself: " + " ".join(facts),
+                    FACTS_MAX_TOKENS,
+                ))
         prompt = "\n".join(p for p in parts if p)
         tokens = estimate_tokens(prompt)
         assert tokens <= MAX_PROMPT_TOKENS, f"memory prompt too long: {tokens} tokens > {MAX_PROMPT_TOKENS}"
@@ -704,13 +800,18 @@ class MemoryStore:
             events = self._db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
             summaries = self._db.execute("SELECT COUNT(*) FROM summaries").fetchone()[0]
             persons = self._db.execute("SELECT COUNT(*) FROM persons").fetchone()[0]
-        return {"db_path": self.db_path, "events": int(events), "summaries": int(summaries), "persons": int(persons)}
+            facts = self._db.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+        return {
+            "db_path": self.db_path, "events": int(events), "summaries": int(summaries),
+            "persons": int(persons), "facts": int(facts),
+        }
 
     def purge(self) -> None:
         with self._lock:
             self._db.execute("DELETE FROM events")
             self._db.execute("DELETE FROM summaries")
             self._db.execute("DELETE FROM persons")
+            self._db.execute("DELETE FROM facts")
             self._db.commit()
 
 
@@ -776,7 +877,10 @@ def _cli() -> int:
     ap.add_argument("--purge", action="store_true", help="delete all events, summaries and persons (with --unnamed: only unnamed persons and their events)")
     ap.add_argument("--persons", action="store_true", help="list known persons")
     ap.add_argument("--unnamed", action="store_true", help="with --purge or --persons: restrict to persons whose name is NULL")
-    ap.add_argument("--yes", action="store_true", help="confirm --purge")
+    ap.add_argument("--facts", action="store_true", help="list stored context facts")
+    ap.add_argument("--facts-add", metavar="TEXT", default=None, help="manually add a context fact (e.g. 'this is an art space')")
+    ap.add_argument("--facts-purge", action="store_true", help="delete all context facts (requires --yes)")
+    ap.add_argument("--yes", action="store_true", help="confirm --purge / --facts-purge")
     ap.add_argument("--events", type=int, default=10, help="show N recent events (0 to skip)")
     args = ap.parse_args()
 
@@ -795,6 +899,25 @@ def _cli() -> int:
             else:
                 mem.purge()
                 print("Memory purged.")
+        if args.facts_add is not None:
+            fid = mem.add_fact(args.facts_add)
+            if fid:
+                stored = [f["text"] for f in mem.list_facts() if f["id"] == fid]
+                print(f"Fact saved/confirmed #{fid}: {stored[0] if stored else args.facts_add.strip()}")
+            else:
+                print("Ignoring empty fact.")
+        if args.facts_purge:
+            if not args.yes:
+                print("Pass --yes to delete all facts.")
+                return 1
+            n = mem.purge_facts()
+            print(f"Purged {n} fact(s).")
+        if args.facts:
+            facts = mem.list_facts()
+            if not facts:
+                print("No facts recorded.")
+            for f in facts:
+                print(f"#{f['id']} {f['text']} (source_event={f.get('source_event_id')}, last_confirmed={_fmt_time(f['last_confirmed'] or f['first_seen'])})")
         if args.persons or (args.unnamed and not args.purge):
             persons = mem.list_persons(unnamed_only=args.unnamed)
             if not persons:

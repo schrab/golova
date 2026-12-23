@@ -38,6 +38,7 @@ Environment variables:
   ENABLE_PRESENCE  1 to start face presence trigger/auto-enrollment (default 1; 0 reverts to VAD-only)
   PRESENCE_SUSTAINED_SECS, PRESENCE_ABSENT_RESET_SECS, PRESENCE_POLL_SECS  presence timing
   SILENT_TIMEOUT_SECS (12.0), MAX_FOLLOW_UPS (1)  silent-person re-engagement after greeting
+  FACTS_ENABLED    1 to store/extract context facts and inject them into the prompt (0 reverts)
   FACE_MATCH_THRESHOLD, VOICE_MATCH_THRESHOLD, VOICE_ENROLL_MIN_DURATION  A2 recognition tuning
   GOLOVA_MODELS_DIR / FACE_DETECTOR_MODEL / FACE_EMBEDDER_MODEL / VOICE_EMBEDDER_MODEL  ONNX paths
 """
@@ -60,7 +61,13 @@ from app.config import VADConfig
 from app.llm import LLM
 from app.memory import MemoryStore, SummaryWorker
 from app.pipeline import SAMPLE_RATE, MicRecorder, load_silero, vad_loop, warmup_stt
-from app.presence import PresenceLoop, RuntimeState, learn_person_name
+from app.presence import (
+    HOST_PERSONA,
+    PresenceLoop,
+    RuntimeState,
+    learn_context_fact,
+    learn_person_name,
+)
 from app.recognition import FaceRecognizer, VoiceEmbedder
 from app.stt import STT, resolve_stt_config
 from app.streaming import StreamingRuPipeline
@@ -329,8 +336,9 @@ def process_utterance(
             broadcaster.send(done_msg)
 
             if memory is not None:
+                event_id = None
                 try:
-                    memory.log_event(
+                    event_id = memory.log_event(
                         kind="utterance",
                         speaker_id=str(person_id) if person_id is not None else None,
                         text_ru="",
@@ -350,6 +358,14 @@ def process_utterance(
                         )
                     except Exception as e:
                         print(f"[mem] name learning error: {e}")
+
+                try:
+                    learn_context_fact(
+                        memory, question, en_answer, llm,
+                        source_event_id=event_id, log=print,
+                    )
+                except Exception as e:
+                    print(f"[mem] fact learning error: {e}")
 
             if pipeline is not None:
                 pipeline.wait_tts()
@@ -429,13 +445,9 @@ def main():
         sys.exit(1)
 
     # ── LLM (Cosmos Reason2 VLM) setup ─────────────────────────
-    # Curious exhibition host persona (<=70 estimated tokens / 280 chars so
+    # Curious talking-head persona (<=80 estimated tokens / 320 chars so
     # memory.build_prompt's persona clamp keeps it intact).
-    system_prompt = (
-        "You are a curious gallery host: a static talking head. Comment on the visitor's look, "
-        "shirt text or surroundings. Ask light questions: name, mood, or thoughts on the exhibition. "
-        "Reply in one or two short plain-English sentences, no markdown. If you know them, continue naturally."
-    )
+    system_prompt = HOST_PERSONA
     llm = LLM(
         model="",
         base_url="http://127.0.0.1:8090",

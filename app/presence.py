@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import base64
 import os
+import random
 import re
 import threading
 import time
@@ -41,6 +42,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from app.memory import facts_enabled
 from app.recognition import FACE_MATCH_THRESHOLD
 from app.translate import tr_en2ru_safe
 
@@ -64,6 +66,134 @@ SUSTAINED_LOOK_SECS = _env_float("PRESENCE_SUSTAINED_SECS", 3.0)
 FACE_ABSENT_RESET_SECS = _env_float("PRESENCE_ABSENT_RESET_SECS", 5.0)
 SILENT_TIMEOUT_SECS = _env_float("SILENT_TIMEOUT_SECS", 12.0)
 MAX_FOLLOW_UPS = _env_int("MAX_FOLLOW_UPS", 1)
+
+# Host persona (<=80 estimated tokens / 320 chars). No location/exhibition
+# wording: context comes only from conversation/facts. Guarded by tests.
+HOST_PERSONA = (
+    "You are a curious talking head who enjoys meeting people. Notice concrete "
+    "details—clothing, what's nearby—and comment lightly. Ask short questions about "
+    "them or what you see. If unsure where you are or why, ask casually. One or two "
+    "short plain-English sentences, no markdown. If you've met someone, pick up naturally."
+)
+
+# One of these is chosen per new-person greeting (user prompt, not system persona).
+GREETING_VARIANTS = [
+    # look-focused
+    "Look at the person in the frame. Notice one specific detail — clothing, "
+    "an accessory, a distinctive feature — and mention it in a light friendly "
+    "way. Then ask one short question about them.",
+    # space-focused
+    "Look at the frame. Comment on one concrete thing near the person — an "
+    "object, a sign, a color, something on the wall — then ask one light question.",
+    # self-curious
+    "Greet the person briefly. If you don't know where you are or why you're "
+    "here, ask them casually — one short question.",
+]
+
+FOLLOW_UP_TEMPLATE = (
+    "The person hasn't replied to your previous question ({prev}). "
+    "Ask a different light question — about them, or something specific you "
+    "see in the frame. Don't repeat the previous question."
+)
+
+RETURN_VISIT_HINT = (
+    "You remember them as {look}{name_part}. Pick up naturally. "
+    "If you still don't know where you are, you may ask."
+)
+
+_CONTEXT_TRIGGER = re.compile(
+    r"\b(this is|you'?re in|you are in|welcome to|it'?s a|it'?s the|"
+    r"this place|we'?re in|we are in|here is|here'?s)\b",
+    re.IGNORECASE,
+)
+_FACT_FALLBACK_RE = re.compile(
+    r"\b((?:this is|this place is|we are in|we'?re in|you are in|you'?re in|"
+    r"welcome to|here is|here'?s)\s+[^.!?]+)",
+    re.IGNORECASE,
+)
+_FACT_PLACE_WORD_RE = re.compile(
+    r"\b(art|gallery|museum|exhibition|room|space|place|studio|workshop|shop|store|"
+    r"office|home|house|building|hall|center|centre|town|city|street|floor|stage|"
+    r"theater|theatre|park|school|university|club|cafe|restaurant|library|factory|"
+    r"lab|venue|location|area)\b",
+    re.IGNORECASE,
+)
+
+
+def _fallback_fact(question: str) -> Optional[str]:
+    """Deterministic fallback when the small VLM replies 'none' for a clear place statement."""
+    if not question:
+        return None
+    m = _FACT_FALLBACK_RE.search(question)
+    if not m:
+        return None
+    phrase = " ".join(m.group(1).strip(" ,;:").split())
+    if len(phrase) < 4 or not _FACT_PLACE_WORD_RE.search(phrase):
+        return None
+    return phrase[0].upper() + phrase[1:] if phrase else None
+
+
+def _short(text: Optional[str], max_words: int = 10) -> str:
+    """Shorten a previous question to ~10 words for the follow-up prompt."""
+    words = (text or "").split()
+    if len(words) <= max_words:
+        return " ".join(words)
+    return " ".join(words[:max_words]) + "…"
+
+
+def extract_context_fact(question: str, answer_en: str, llm) -> Optional[str]:
+    """Small text-only VLM call to extract a where/purpose fact from the conversation."""
+    prompt = (
+        f"Person: {question or ''}\n\n"
+        "Did the person state where they are or what this place is? "
+        "Reply with that fact as one short sentence, or 'none'."
+    )
+    raw = _query_vlm(
+        llm,
+        prompt,
+        system_prompt="You extract one short fact. Reply with one short sentence or 'none'.",
+        max_tokens=32,
+        temperature=0.0,
+    )
+    if not raw:
+        return None
+    first = " ".join(raw.splitlines()[0].split()).strip().strip('"').strip("'").strip()
+    if first.lower().startswith("fact:"):
+        first = first[5:].strip()
+    first = first.lstrip("-• ").strip().strip('"').strip("'").strip()
+    norm = first.strip(".!").strip().lower()
+    if not first or norm in ("none", "no", "n/a", "unknown", "no fact", "nothing", "no facts"):
+        return _fallback_fact(question)
+    if len(first) > 200:
+        first = first[:199].rstrip() + "…"
+    return first
+
+
+def learn_context_fact(
+    memory,
+    question: str,
+    answer_en: str,
+    llm,
+    source_event_id: Optional[int] = None,
+    log=print,
+) -> Optional[str]:
+    """Post-response facts hook, gated by a context-trigger regex on the transcript."""
+    if memory is None or not facts_enabled():
+        return None
+    if not _CONTEXT_TRIGGER.search(question or ""):
+        return None
+    try:
+        fact = extract_context_fact(question, answer_en, llm)
+        if not fact:
+            return None
+        fid = memory.add_fact(fact, source_event_id=source_event_id)
+        if fid and log:
+            log(f"[mem] context fact saved: {fact} (#{fid})")
+        return fact
+    except Exception as exc:
+        if log:
+            log(f"[mem] fact extraction error: {exc}")
+        return None
 
 
 class RuntimeState:
@@ -167,7 +297,7 @@ def extract_name_from_text(text: str) -> Optional[str]:
 
 def extract_name_via_vlm(question: str, answer_en: str, llm) -> Optional[str]:
     """Tiny text-only VLM fallback used when a name attempt is detected."""
-    transcript = f"Visitor: {question or ''}\nAssistant: {answer_en or ''}".strip()
+    transcript = f"Person: {question or ''}\nAssistant: {answer_en or ''}".strip()
     prompt = (
         f"{transcript}\n\nFrom this conversation, did the person give a name? "
         "Reply with just the name or 'none'."
@@ -228,7 +358,7 @@ def learn_person_name(
         try:
             memory.update_person_name(int(person_id), name)
             if log:
-                log(f"[mem] learned visitor name: {name} (#{person_id})")
+                log(f"[mem] learned name: {name} (#{person_id})")
         except Exception as exc:
             if log:
                 log(f"[mem] name update error: {exc}")
@@ -480,10 +610,17 @@ class PresenceLoop(threading.Thread):
                 except Exception as exc:
                     self._log(f"[presence] prompt build error: {exc}")
 
-            greeting_prompt = (
-                "A visitor just stopped in front of you. Greet them briefly in one or two short sentences. "
-                "Ask the visitor one light question about themselves or what they notice around you."
-            )
+            if is_new:
+                greeting_prompt = random.choice(GREETING_VARIANTS)
+            else:
+                look = ((person or {}).get("look_description") or "").strip().rstrip(".")
+                if look:
+                    look = look[:1].lower() + look[1:]
+                name = ((person or {}).get("name") or "").strip()
+                name_part = f", named {name}" if name else ""
+                if not look:
+                    look = "someone you have met before"
+                greeting_prompt = RETURN_VISIT_HINT.format(look=look, name_part=name_part)
             response_en, spoken = self._generate_and_speak(
                 frame, system_prompt, greeting_prompt, max_tokens=64, temperature=0.7
             )
@@ -551,13 +688,8 @@ class PresenceLoop(threading.Thread):
                 except Exception as exc:
                     self._log(f"[presence] follow-up prompt build error: {exc}")
 
-            previous = " ".join((last_greeting or "").split())
-            prompt = (
-                f"The visitor hasn't replied to your previous question ('{previous}'). "
-                "Ask one short curious question from a different angle — about themselves, "
-                "something you notice in the frame, or the space around you. "
-                "Don't repeat the previous question."
-            )
+            previous = _short(last_greeting, max_words=10)
+            prompt = FOLLOW_UP_TEMPLATE.format(prev=f"'{previous}'")
             response_en, spoken = self._generate_and_speak(
                 frame, system_prompt, prompt, max_tokens=64, temperature=0.7
             )

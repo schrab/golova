@@ -35,7 +35,7 @@ Russian sentence -> WebSocket `token` (one per translated sentence) + `done` (en
     -> mic.resume() only after playback finishes (no feedback loop)
 ```
 
-**Presence / exhibition-host path (A2, `ENABLE_PRESENCE=1`):**
+**Presence / host path (A2/A2.5, `ENABLE_PRESENCE=1`):**
 ```
 Camera (raw BGR latest frame, 3 fps capture) -> PresenceLoop poll (2.5 s)
     -> UltraFace RFB-320 detect -> pick_best (min width 8%, score >=0.5, central+large)
@@ -43,22 +43,25 @@ Camera (raw BGR latest frame, 3 fps capture) -> PresenceLoop poll (2.5 s)
        -> w600k_mbf face embedding -> find_person_by_face (cosine >=0.5)
           new -> persons row (first_seen, encounter_count=1)
           known -> increment_encounter
-       -> build_prompt(person_id): returning visitor / name / look_description / name hint
+       -> build_prompt(person_id): speaker context / name / look_description / name hint / facts
+       -> new person: one of 3 GREETING_VARIANTS; return: RETURN_VISIT_HINT (look + name)
        -> VLM greeting on current frame -> CT2 en->ru -> Piper TTS (mic paused)
        -> async DescriptionWorker: VLM "Describe the person ... <=15 words" -> persons.look_description
        -> mark_name_asked
-    -> face absent >=5 s -> reset triggered + clear RuntimeState.current_person_id
+       -> silent >= SILENT_TIMEOUT_SECS (12 s) -> one FOLLOW_UP_TEMPLATE (previous question <=10 words)
+    -> face absent >=5 s -> reset triggered + clear all RuntimeState follow-up fields
 
 Utterance while a person is active (process_utterance):
     STT duration >=1.5 s -> WeSpeaker ResNet34 voice embedding (lazy load) -> persons.voice_embedding (once)
-    -> prompt includes person context; VLM + streaming translation/TTS as above
+    -> prompt includes person context + up to 3 facts; VLM + streaming translation/TTS as above
     -> event logged with speaker_id = str(person_id)
-    -> regex name extraction ("my name is ...", "I'm called ...", "call me ...", "меня зовут ..."), VLM fallback if a name attempt is detected -> persons.name
+    -> regex name extraction ("my name is ...", "I'm X", "This is X", "X here", "call me ...", "меня зовут ..."), VLM fallback if a name attempt is detected -> persons.name
+    -> context trigger ("this is", "we are in", "welcome to", ...) -> gated VLM fact extraction -> facts table
 ```
 
 English mode (`ASSISTANT_LANG=en`) runs the original path: English STT (base.en) -> VLM -> UI, no translation, no TTS.
 
-**Excluded:** Reachy robot control/motors, motorized face tracking, kiosk consent UI, continuous voice verification, multi-person simultaneous tracking, automatic purge of unnamed visitors, wake-word detection. (Kokoro TTS remains in `app/tts.py` but is not used — no Russian voice in Kokoro v1.0.)
+**Excluded:** Reachy robot control/motors, motorized face tracking, kiosk consent UI, continuous voice verification, multi-person simultaneous tracking, automatic purge of unnamed records, wake-word detection. (Kokoro TTS remains in `app/tts.py` but is not used — no Russian voice in Kokoro v1.0.)
 
 ---
 
@@ -205,9 +208,9 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 
 **UI rendering check (Dec 24 2026):** the live `static/index.html` was loaded in the OpenCode browser with a temporary WebSocket shim delivering `transcript` + three sentence `token` messages (`Первое предложение.`, ` Второе предложение.`, ` Третье предложение.`) + `done`. The assistant bubble rendered the full concatenated three-sentence answer in order (`TTFT 2.5s · VLM 4.1s · 12 tok`), with no console errors. The UI's `onToken` already appends (`textContent += msg.text`), so per-sentence tokens need no frontend change (this differs from raw per-fragment VLM tokens, which were never sent).
 
-### A2 — Presence trigger + auto-enrollment + face/voice recognition (exhibition host, Dec 24 2026)
+### A2 — Presence trigger + auto-enrollment + face/voice recognition (curious host, Dec 24 2026)
 
-**Scope shipped (A2a):** ONNX face detector/embedder + speaker embedder (no torch), `PresenceLoop` with sustained-look + leave/reset policy, auto-enrollment (`persons` row, async look description, voice embedding on ≥1.5 s utterance), name learning (regex → VLM fallback), known/unknown speaker prompt branches, curious exhibition-host persona, `--persons` / `--purge --unnamed` CLI, model downloader, tests and docs. All behavior is env-gated and independently revertible.
+**Scope shipped (A2a):** ONNX face detector/embedder + speaker embedder (no torch), `PresenceLoop` with sustained-look + leave/reset policy, auto-enrollment (`persons` row, async look description, voice embedding on ≥1.5 s utterance), name learning (regex → VLM fallback), known/unknown speaker prompt branches, curious talking-head persona, `--persons` / `--purge --unnamed` CLI, model downloader, tests and docs. All behavior is env-gated and independently revertible.
 
 **Models (gitignored, `scripts/download_models.py`, stored under `~/golova/models/`):**
 
@@ -228,7 +231,7 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 **Presence (`app/presence.py`):**
 - `RuntimeState` (`lock`, `current_person_id`, `conversation_active`), shared by `PresenceLoop` and `process_utterance`.
 - `PresenceLoop` (daemon thread): polls camera raw frame (`Camera.get_frame()` / `latest_raw()`) every `PRESENCE_POLL_SECS` (2.5 s). Face present: records `face_present_since`; triggers once when sustained ≥ `PRESENCE_SUSTAINED_SECS` (3.0 s) and `pipeline_busy` is clear. Face absent ≥ `PRESENCE_ABSENT_RESET_SECS` (5.0 s): resets `triggered`, clears `face_present_since` and `current_person_id`. No cooldown timer and no repeat trigger while the face stays present.
-- `_trigger(face, frame, now)`: sets `pipeline_busy` and pauses the mic; matches/creates person (new → `create_person(first_seen)`, known → `increment_encounter`); when creating a new row it also checks `nearest_person_by_face()` and if the best existing cosine is 0.35–0.5 logs `[presence] possible duplicate face: new #id cosine=… with #old (below 0.5 threshold; review with --persons)` — review-only, no auto-merge; sets `RuntimeState.current_person_id`; builds the person-aware system prompt; asks VLM for a short greeting (current frame, `max_tokens=64`, "Ask the visitor one light question about themselves or what they notice around you."); translates en→ru via `tr_en2ru_safe` in ru mode; speaks via Piper while mic is paused; logs `[presence] greeting person=#id new=… name=… met=Nx en=…`; starts async `DescriptionWorker` if no look description yet (one-shot VLM call "Describe the person in this frame in ≤15 words. Output only the description.", `max_tokens=32`, `temperature=0.2`, non-blocking); increments `name_asked` for unnamed persons; clears `pipeline_busy` and resumes the mic in `finally`. Broadcasts nothing to the UI (greeting is audio-only).
+- `_trigger(face, frame, now)`: sets `pipeline_busy` and pauses the mic; matches/creates person (new → `create_person(first_seen)`, known → `increment_encounter`); when creating a new row it also checks `nearest_person_by_face()` and if the best existing cosine is 0.35–0.5 logs `[presence] possible duplicate face: new #id cosine=… with #old (below 0.5 threshold; review with --persons)` — review-only, no auto-merge; sets `RuntimeState.current_person_id`; builds the person-aware system prompt; picks a greeting user prompt — for a new person, one of 3 `GREETING_VARIANTS` (look-focused / space-focused / self-curious) via `random.choice`, for a return visit `RETURN_VISIT_HINT` formatted with the stored look description and name ("You remember them as {look}, named {name}. Pick up naturally. If you still don't know where you are, you may ask."); asks VLM for a short greeting on the current frame (`max_tokens=64`); translates en→ru via `tr_en2ru_safe` in ru mode; speaks via Piper while mic is paused; logs `[presence] greeting person=#id new=… name=… met=Nx en=…`; starts async `DescriptionWorker` if no look description yet (one-shot VLM call "Describe the person in this frame in ≤15 words. Output only the description.", `max_tokens=32`, `temperature=0.2`, non-blocking); increments `name_asked` for unnamed persons; clears `pipeline_busy` and resumes the mic in `finally`. Broadcasts nothing to the UI (greeting is audio-only).
 - `DescriptionWorker` stores ≤15 words via `update_person_look_description`, trimming trailing connectors/prepositions (e.g. "…wearing a red flag with a" → "…wearing a red flag").
 - `learn_person_name()`: regex patterns covering `my name is / my name / i'm called / i am called / call me / me`, `i'm X / i am X`, `this is X`, `X here` (name capture requires uppercase; plus Russian `меня зовут / моё имя`), stopword filter; if no regex match but transcript has a name attempt (`name/called/call me/имя/зовут` or a capitalized word after I'm/I am/This is), text-only VLM fallback (`max_tokens=16`, `temperature=0`, reply just the name or `none`, one or two capitalized words, rejects `no idea at all` etc.). Called after event logging in `process_utterance`.
 
@@ -236,13 +239,13 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 
 **Memory / prompt changes (`app/memory.py`):**
 - New `persons` schema: `id INTEGER PRIMARY KEY AUTOINCREMENT, name, look_description, face_embedding BLOB, voice_embedding BLOB, first_seen NOT NULL, last_seen, encounter_count DEFAULT 1, name_asked DEFAULT 0` + `idx_persons_last_seen`; legacy unused `persons(id TEXT, name, last_seen, notes)` is dropped/recreated on init. `schema_meta(key,value)` records `face_embedding_dim`/`voice_embedding_dim`. Embeddings are raw `float32.tobytes()` via `_serialize_embedding` / `_deserialize_embedding(blob, dim)`.
-- API: `create_person(face_embedding, first_seen)`, `get_person(id)`, `nearest_person_by_face(emb) -> (id|None, score)`, `find_person_by_face(emb, threshold=0.5)`, `find_person_by_voice(emb, threshold=0.55)`, `update_person_look_description`, `update_person_voice_embedding`, `update_person_name`, `increment_encounter(id, now)`, `mark_name_asked(id)`, `list_persons(unnamed_only=False)`, `purge_unnamed() -> int` (deletes NULL-name persons and events whose `speaker_id = str(id)`).
+- API: `create_person(face_embedding, first_seen)`, `get_person(id)`, `nearest_person_by_face(emb) -> (id|None, score)`, `find_person_by_face(emb, threshold=0.5)`, `find_person_by_voice(emb, threshold=0.55)`, `update_person_look_description`, `update_person_voice_embedding`, `update_person_name`, `increment_encounter(id, now)`, `mark_name_asked(id)`, `list_persons(unnamed_only=False)`, `purge_unnamed() -> int` (deletes NULL-name persons and events whose `speaker_id = str(id)`; facts untouched).
 - `build_prompt(persona, now=…, speaker=…, person_id=…) -> str`: speaker context branches:
-  - unknown (no `person_id`): `Speaking with a visitor you have not met before.` (legacy explicit `speaker=…` still works as `Current speaker: …`)
-  - known, unnamed: `Speaking with a returning visitor (met Nx). You remember them as: {desc}.` (description clause omitted if NULL) + hint line `You have not learned their name yet — ask casually.` when `name_asked < 2`
+  - unknown (no `person_id`): `Speaking with someone you have not met before.` (legacy explicit `speaker=…` still works as `Current speaker: …`)
+  - known, unnamed: `Speaking with someone you have met before (met Nx). You remember them as: {desc}.` (description clause omitted if NULL) + hint line `You have not learned their name yet — ask casually.` when `name_asked < 2`
   - known, named: `Speaking with {name} (met Nx). You remember them as: {desc}.`
-- Persona (curious exhibition host, 280 chars / 70 estimated tokens): *"You are a curious gallery host: a static talking head. Comment on the visitor's look, shirt text or surroundings. Ask light questions: name, mood, or thoughts on the exhibition. Reply in one or two short plain-English sentences, no markdown. If you know them, continue naturally."*
-- Budget constants: `SPEAKER_MAX_TOKENS=40` (raised from 15 so a ≤15-word look description fits the known-visitor line), `NAME_HINT_MAX_TOKENS=15`, `MAX_PROMPT_TOKENS=350`. Measured worst-case prompt (all fields saturated): **unknown 332 tokens, known unnamed 337 tokens** (both ≤350).
+- Persona (`HOST_PERSONA` in `app/presence.py`, 317 chars / 79 estimated tokens, ≤80): *"You are a curious talking head who enjoys meeting people. Notice concrete details—clothing, what's nearby—and comment lightly. Ask short questions about them or what you see. If unsure where you are or why, ask casually. One or two short plain-English sentences, no markdown. If you've met someone, pick up naturally."* Prompt strings contain no location-specific wording; a guard test enforces none of `exhibition / gallery / museum / visitor` appear in persona, greeting variants, follow-up template, return hint, or extraction prompts (facts from conversation may contain anything the person said).
+- Budget constants: `PERSONA_MAX_TOKENS=80`, `SPEAKER_MAX_TOKENS=40`, `NAME_HINT_MAX_TOKENS=15`, `FACTS_MAX_TOKENS=25`, `MAX_PROMPT_TOKENS=380`. Measured worst-case prompt (all fields saturated + 3 long facts): **unknown 342, known unnamed 349, known unnamed + facts 374, named + facts 356** tokens (all ≤380).
 - CLI: `python3 -m app.memory --persons [--unnamed] [--events 0]`; `--purge --unnamed --yes` deletes only unnamed persons + their events (requires `--yes`; without it prints `Pass --yes to delete unnamed persons and their events.` and returns 1); `--purge --yes` still purges everything.
 
 **Tests (all offline unless noted):**
@@ -250,24 +253,33 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 | Command | Result |
 |---|---|
 | `python3 scripts/test_recognition.py` | **5/5 PASS** — detector blank frame returns []; embedder same=1.0000 diff=0.2247; voice embedder same=1.0000 diff=0.2166; pick_best filters small/low-score and picks central large; cosine sanity |
-| `python3 scripts/test_presence.py` | **16/16 PASS** — sustained 3 s triggers once; present <3 s no trigger; absent >5 s resets and re-triggers; busy skip then trigger; matched face increments encounter; new face creates row with first_seen; near-face (cos ~0.4) duplicate logged; current_person_id set/cleared; ru greeting translation; threaded run triggers once; 12 repeated new-person triggers spawn 12 async descriptions with all workers exiting (no thread leak); A2.5 follow-up: silent ≥12 s fires once, MAX=1 stops further, utterance before timeout delays, utterance after follow-up resets budget, face-absent clears follow-up state, busy skips then fires, follow-up prompt includes previous greeting; name regex (my name/I'm X/I am X/This is X/X here/me X/Russian) + VLM fallback rejects non-names |
-| `python3 scripts/test_memory.py` | **12/12 PASS** — previous 9 + persons schema/CRUD/find/purge_unnamed + embedding round-trip + prompt branches/budget (332/337) + process_utterance voice enrollment/name/VLM fallback/speaker_id/busy clean-up |
+| `python3 scripts/test_presence.py` | **20/20 PASS** — sustained 3 s triggers once; present <3 s no trigger; absent >5 s resets and re-triggers; busy skip then trigger; matched face increments encounter; new face creates row with first_seen; near-face (cos ~0.4) duplicate logged; current_person_id set/cleared; ru greeting translation; threaded run triggers once; 12 repeated new-person triggers spawn 12 async descriptions with all workers exiting (no thread leak); A2.5 follow-up: silent ≥12 s fires once, MAX=1 stops further, MAX=0 never follows, utterance before timeout delays, utterance after follow-up resets budget, face-absent clears follow-up state, busy skips then fires, follow-up prompt includes previous greeting; new-person greeting prompt is one of 3 GREETING_VARIANTS, return visit uses RETURN_VISIT_HINT (look + name, no variant); guard test confirms no banned location words in persona/variants/template/hints/extraction prompts; name regex (my name/I'm X/I am X/This is X/X here/me X/Russian) + VLM fallback rejects non-names |
+| `python3 scripts/test_memory.py` | **16/16 PASS** — persons schema/CRUD/find/purge_unnamed, embedding round-trip, prompt branches/budget (342/349/374/356), process_utterance voice enrollment/name/VLM fallback/speaker_id/busy clean-up, facts schema/add/get/near-duplicate(0.8)/ordering/limit/purge_facts (and purge_unnamed keeps facts), prompt facts injection + FACTS_ENABLED=0 byte-identical revert, process_utterance gated fact extraction with source_event_id, fallback when VLM says none + trigger gate skips VLM |
 | `python3 scripts/test_streaming.py` / `test_stt_config.py` | 4/4 PASS / PASS (unchanged) |
 | `STT_DEVICE=cuda python3 scripts/smoke_test.py` | **6/6 PASS** — includes `a2_presence_assets` (face detector blank, voice embedder loads, persons columns, launcher ENABLE_PRESENCE default 1) |
 | `GOLOVA_MODELS_DIR=/tmp/a2_dl_test python3 scripts/download_models.py` | downloads UltraFace (1,121,822 B), extracts w600k_mbf (13,616,099 B), downloads WeSpeaker (26,534,127 B); SHA256 matches the live models; idempotent skip on live dir |
 
-**Real integration (temp DB, service stopped, Cosmos :8090 live, CUDA Whisper, real Piper synth, real VLM):** Russian audio "Меня зовут Иван. Что ты видишь на камере?" → Whisper translate "My name is Ivan. …" → VLM → RU answer; E2E 4.5 s; person row got voice embedding (256,) and name **Ivan**; event logged with `speaker_id=1`; prompt included the returning-visitor line + name hint; real `DescriptionWorker` produced "A man with short, light-colored hair and a beard, looking directly at the camera with" in 1.89 s; return-visit `PresenceLoop._trigger` greeting system prompt contained `Speaking with Ivan (met 2x). You remember them as: …`, spoke Russian via recording TTS, paused/resumed mic once; reopen persisted. `A2_INTEGRATION_OK`.
+**Real integration (temp DB, service stopped, Cosmos :8090 live, CUDA Whisper, real Piper synth, real VLM):** Russian audio "Меня зовут Иван. Что ты видишь на камере?" → Whisper translate "My name is Ivan. …" → VLM → RU answer; E2E 4.5 s; person row got voice embedding (256,) and name **Ivan**; event logged with `speaker_id=1`; prompt included the known-unnamed speaker line ("Speaking with someone you have met before") + name hint; real `DescriptionWorker` produced "A man with short, light-colored hair and a beard, looking directly at the camera with" in 1.89 s; return-visit `PresenceLoop._trigger` greeting system prompt contained `Speaking with Ivan (met 2x). You remember them as: …`, spoke Russian via recording TTS, paused/resumed mic once; reopen persisted. `A2_INTEGRATION_OK`.
 
-**A2.5 silent-person re-engagement (Dec 24 2026):** A2's presence trigger is one-shot for the whole visit; if a visitor stops, gets greeted and stays silent, the host now asks one short follow-up from a different angle instead of standing silent until they leave.
+**A2.5 silent-person re-engagement, greeting rotation + facts memory (Dec 24 2026):** A2's presence trigger was one-shot; the host now rotates greeting focus, asks one short follow-up if nobody answers, and remembers where/why context told to it.
+
+- **Greeting variants / return hint:** `GREETING_VARIANTS` has 3 user prompts (look-focused / space-focused / self-curious); `random.choice` picks one per new-person trigger. A matched return visit uses `RETURN_VISIT_HINT = "You remember them as {look}{name_part}. Pick up naturally. If you still don't know where you are, you may ask."` (look lowercased, `name_part=", named {name}"` if known; fallback "someone you have met before" when no description). Variants go in the VLM user prompt; the system persona stays constant. Follow-up template: `"The person hasn't replied to your previous question ({prev}). Ask a different light question — about them, or something specific you see in the frame. Don't repeat the previous question."` with `prev=_short(last_greeting_en, 10)` (adds `…` when longer than 10 words).
 
 - **State (on `RuntimeState`, under `lock`):** `greeting_finished_at`, `last_utterance_at`, `follow_up_count`, `last_greeting_en`. `PresenceLoop` gets optional `silent_timeout_secs`, `max_follow_ups`, and `clock` (defaults `SILENT_TIMEOUT_SECS=12.0`, `MAX_FOLLOW_UPS=1`, `time.monotonic`).
 - **Lifecycle:** greeting/description/name_asked finish → after greeting TTS stops and mic resumes, `greeting_finished_at = clock()` and `last_greeting_en = <greeting EN>`. Each poll (`PRESENCE_POLL_SECS`, 2.5 s) while `triggered` and face is present: if not `pipeline_busy` and `now - max(greeting_finished_at, last_utterance_at or 0) >= SILENT_TIMEOUT_SECS` and `follow_up_count < MAX_FOLLOW_UPS`, fire **one** follow-up. `MAX_FOLLOW_UPS=1` → greeting → 12 s silence → follow-up 1 → stop until the visitor speaks or leaves; `MAX_FOLLOW_UPS=2` gives a second window after another 12 s (not default: risks pestering).
-- **Follow-up prompt:** reuses `_generate_and_speak()` (VLM → optional `tr_en2ru_safe` → Piper TTS → mic pause/resume) and the same person-aware system prompt; user prompt: *"The visitor hasn't replied to your previous question ('{last_greeting_en}'). Ask one short curious question from a different angle — about themselves, something you notice in the frame, or the space around you. Don't repeat the previous question."* Passing `last_greeting_en` prevents the VLM from re-asking the same question. After it fires: `follow_up_count += 1`, `greeting_finished_at = clock()`, `last_greeting_en = <follow-up EN>` (so a second window avoids repeating the follow-up too). No new models, threads, or pipeline components.
-- **Resets:** `process_utterance()` completion (in its `finally`) sets `runtime_state.last_utterance_at = time.monotonic()` and `follow_up_count = 0` — a visitor who replies before 12 s gets no follow-up at 12 s; after a follow-up, a reply resets the budget for a fresh silent window. Face absent ≥ `PRESENCE_ABSENT_RESET_SECS` (5 s) clears `current_person_id`, `greeting_finished_at`, `last_utterance_at`, `follow_up_count=0`, `last_greeting_en=None`, `triggered=False`. If `pipeline_busy` is set during the silent window (utterance or summary), the follow-up is skipped and fires on the next poll after busy clears. A new face/person is handled by the existing `pick_best`/single-trigger policy; no re-greeting.
-- **Env:** `SILENT_TIMEOUT_SECS` (12.0) and `MAX_FOLLOW_UPS` (1), exported by `scripts/start_minimal_audio.sh`. Why 12 s: ~2–3 s TTS + time for a person to register the host and decide to answer; 8 s risks cutting off a hesitant speaker, 20 s lets the moment pass.
-- **Tests:** `test_presence.py` now 16/16 PASS — new cases: silent ≥12 s fires exactly one follow-up; MAX=1 stops further silence windows; utterance before timeout delays follow-up by 12 s from the utterance; utterance after a follow-up resets budget and allows a new follow-up; face absent >5 s resets all follow-up fields; `pipeline_busy` skips then fires after clear; follow-up prompt contains the previous greeting and "different angle"/"Don't repeat"; `test_memory.py` `process_utterance` checks `last_utterance_at` set and `follow_up_count` reset.
-- **Real-VLM check:** `A25_INTEGRATION_OK` — saved live frame + real Cosmos VLM + real CT2 RU translation + recording TTS: greeting → fake clock +12.1 s → one follow-up; prompt contained the full previous greeting; TTS spoke both (RU); mic pause/resume ×2; `follow_up_count=1`; +25 s more → no second follow-up; `pipeline_busy` clear.
-- **Memory impact:** none (same VLM/TTS/translate path, no new models/threads). Live service soak continues in parallel; service restart loads A2.5 (see soak notes).
+- **Follow-up prompt:** reuses `_generate_and_speak()` (VLM → optional `tr_en2ru_safe` → Piper TTS → mic pause/resume) and the same person-aware system prompt; user prompt `FOLLOW_UP_TEMPLATE.format(prev=_short(last_greeting_en, 10))`: *"The person hasn't replied to your previous question ('{prev}'). Ask a different light question — about them, or something specific you see in the frame. Don't repeat the previous question."* Shortening the previous question/answer to ~10 words keeps the prompt bounded while preventing repetition. After it fires: `follow_up_count += 1`, `greeting_finished_at = clock()`, `last_greeting_en = <follow-up EN>` (so a second window avoids repeating the follow-up too). No new models, threads, or pipeline components.
+- **Resets:** `process_utterance()` completion (in its `finally`) sets `runtime_state.last_utterance_at = time.monotonic()` and `follow_up_count = 0` — a person who replies before 12 s gets no follow-up at 12 s; after a follow-up, a reply resets the budget for a fresh silent window. Face absent ≥ `PRESENCE_ABSENT_RESET_SECS` (5 s) clears `current_person_id`, `greeting_finished_at`, `last_utterance_at`, `follow_up_count=0`, `last_greeting_en=None`, `triggered=False`. If `pipeline_busy` is set during the silent window (utterance or summary), the follow-up is skipped and fires on the next poll after busy clears. `MAX_FOLLOW_UPS=0` disables follow-ups entirely.
+- **Env:** `SILENT_TIMEOUT_SECS` (12.0), `MAX_FOLLOW_UPS` (1; 0 disables), `FACTS_ENABLED` (1; see facts below), exported by `scripts/start_minimal_audio.sh`. Why 12 s: ~2–3 s TTS + time for a person to register the host and decide to answer; 8 s risks cutting off a hesitant speaker, 20 s lets the moment pass.
+- **Tests:** `test_presence.py` now 20/20 PASS — follow-up timing/reset/MAX=1/MAX=0/busy-skip cases, previous-question injection, 3-variant new-person greeting, return-visit hint, banned-word guard across persona/variants/templates/extraction prompts, repeated new-person thread-leak check; `test_memory.py` checks utterance reset + facts; see rows below.
+- **Real-VLM checks:** `A25_INTEGRATION_OK` (earlier bundle: greeting → +12.1 s → one follow-up, RU TTS, mic pause/resume ×2, no second follow-up) and `A25B_INTEGRATION_OK` (new bundle: real STT/VLM extracted fact "This is in the art gallery" with source_event_id, next prompt included the fact line; new-person greeting prompt was one of the 3 variants; follow-up prompt contained the shortened previous greeting; return visit used `You remember them as <look>, named Alexander...` with the fact in the system prompt).
+- **Memory impact:** no new models/threads; fact extraction is one small text-only VLM call on gated utterances after the response is already sent.
+
+**Facts memory (context told to the host):**
+- Schema: `facts(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, source_event_id INTEGER, first_seen REAL NOT NULL, last_confirmed REAL)` + `idx_facts_first_seen`; `CREATE TABLE IF NOT EXISTS` migration in init.
+- API: `add_fact(text, source_event_id)` dedupes by normalized text (case-fold, punctuation stripped, whitespace collapsed) with token overlap (intersection / smaller token set) **≥0.8** → updates `last_confirmed` on the existing row (keeps original `source_event_id`) instead of inserting; empty text returns 0. `get_facts(limit=3)` returns most recently confirmed first; `list_facts()` includes metadata; `purge_facts() -> int`; `purge_unnamed()` never touches facts; `purge()` (all) also clears facts; `stats()["facts"]`.
+- Extraction hook: after logging the event and learning a name, `learn_context_fact()` checks `FACTS_ENABLED` and `_CONTEXT_TRIGGER` on the English transcript (`this is / you're in / you are in / welcome to / it's a / it's the / this place / we're in / we are in / here is / here's`). Only then does it call the small VLM prompt `"Person: …\n\nDid the person state where they are or what this place is? Reply with that fact as one short sentence, or 'none'."` (`max_tokens=32`, temp 0, text-only). If the VLM says none, a narrow deterministic fallback keeps clear place statements matching `this is / we are in / welcome to / here is …` with a place word (e.g. "This is a gallery"), rejecting vague ones like "It's a nice day". No call on non-trigger utterances. Cost ~2.5 s TTFT only on phrases containing a trigger, after the response is sent; the fact is visible on the next prompt build (next turn or return visit).
+- Prompt injection: after the speaker lines, up to 3 facts → `"Things you've been told about yourself: " + " ".join(facts)`, clamped to `FACTS_MAX_TOKENS=25`. With `FACTS_ENABLED=0` both extraction and injection are disabled and the prompt is byte-identical to the no-facts prompt (tested).
+- CLI: `python3 -m app.memory --facts`, `--facts-add "this is an art space"` (manual seed; near-duplicates confirm existing row), `--facts-purge --yes`; `--purge --yes` clears everything including facts; `--purge --unnamed --yes` leaves facts alone.
 
 **Voice-only return-visit validation (Dec 24 2026):** with person #1 (Alexander) already enrolled from a live utterance, a 60 s concurrent mic tap (`parecord` on the raw USB source while the service ran) captured the real user's return speech; no face data was used for the embedding comparison. `VoiceEmbedder` embeddings vs the stored `persons.voice_embedding` (256-d):
 
@@ -293,7 +305,7 @@ Different speakers (WeSpeaker test wavs) scored −0.05; synthetic chirp vs tone
 | llama-server RSS (MB) | 3452 | 3456.0 | 3462 | 3462 → 3459 | stable |
 | Main threads | 41 | 42.4 | 48 | 41 → 41 | transient +7 max, returns to baseline (no thread leak) |
 | Main fds | 26 | 26.7 | 29 | 26 → 26 | stable |
-| Persons / Events | — | — | — | 1 → 3 / 45 → 69 | live exhibition use enrolled #2 (Golov) and #3 (unnamed), both with voice embeddings |
+| Persons / Events | — | — | — | 1 → 3 / 45 → 69 | live use enrolled #2 (Golov) and #3 (unnamed), both with voice embeddings |
 | Presence greetings | — | — | — | 1 → 12 | real trigger/return cycles during soak |
 
 Health/errors: `chat_http=200` and `cosmos_http=200` in **all 57 samples**; `log_errors=0` and `oom=0` in all samples (dmesg OOM count 0); no `[presence] loop error`, description error, VLM error, traceback, or duplicate-face warning in the log. The three scheduled restarts loaded the latest code (final process started 05:12:24 on commit `5f02f63`). Live A2.5 re-engagement fired during the soak after the final restart: `[presence] greeting person=#1 ... met=11` then, after the silent window, `[presence] follow-up person=#1 en="Hm, so you're shirtless in this room—any discomfort or just a style choice?…"`; the user replied ("Let's start with the matrix.") which was logged as event 70 with `speaker_id=1` and answered with the Alexander context. No memory/thread/fd growth over 30 min; A2 gates hold at ≥800 MiB, OOM 0, HTTP 200.
@@ -337,6 +349,7 @@ export PRESENCE_ABSENT_RESET_SECS="${PRESENCE_ABSENT_RESET_SECS:-5.0}"
 export PRESENCE_POLL_SECS="${PRESENCE_POLL_SECS:-2.5}"
 export SILENT_TIMEOUT_SECS="${SILENT_TIMEOUT_SECS:-12.0}"
 export MAX_FOLLOW_UPS="${MAX_FOLLOW_UPS:-1}"
+export FACTS_ENABLED="${FACTS_ENABLED:-1}"
 export FACE_MATCH_THRESHOLD="${FACE_MATCH_THRESHOLD:-0.5}"
 export VOICE_MATCH_THRESHOLD="${VOICE_MATCH_THRESHOLD:-0.55}"
 export VOICE_ENROLL_MIN_DURATION="${VOICE_ENROLL_MIN_DURATION:-1.5}"
@@ -376,7 +389,8 @@ tail -20 ~/run_web_vision_chat_audio.log
 | `PRESENCE_ABSENT_RESET_SECS` | `5.0` | face-absent duration before reset / next visitor |
 | `PRESENCE_POLL_SECS` | `2.5` | presence camera poll cadence |
 | `SILENT_TIMEOUT_SECS` | `12.0` | silence (from last system speech or user utterance) before re-engagement follow-up |
-| `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (1 = one retry, then stop until they speak or leave) |
+| `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (0 disables; 1 = one retry, then stop until they speak or leave) |
+| `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables extraction + injection (clean revert) |
 | `FACE_MATCH_THRESHOLD` | `0.5` | cosine similarity for matching a face embedding |
 | `VOICE_MATCH_THRESHOLD` | `0.55` | cosine similarity for matching a voice embedding (real return utterances 0.575–0.668; different speakers ~−0.05) |
 | `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance duration for voice enrollment (seconds) |
@@ -403,12 +417,13 @@ setsid nohup env ASSISTANT_LANG=en bash ~/start_minimal_audio.sh >> ~/run_web_vi
 | `summaries` | rolling daily summaries: `ts_start` (local midnight), `ts_end`, `scope='day'`, `text` (EN, ≤70 words), `text_ru` |
 | `persons` | A2 visitors: `id` (INTEGER AUTOINCREMENT), `name`, `look_description`, `face_embedding` (512-d float32 BLOB), `voice_embedding` (256-d float32 BLOB), `first_seen`, `last_seen`, `encounter_count`, `name_asked`; index `idx_persons_last_seen`. Legacy unused `persons(id TEXT, name, last_seen, notes)` is dropped/recreated on init. `schema_meta` records embedding dims. |
 | `schema_meta` | key/value metadata (e.g. `face_embedding_dim=512`, `voice_embedding_dim=256`) |
+| `facts` | context facts told to the host: `id`, `text`, `source_event_id`, `first_seen`, `last_confirmed`; index `idx_facts_first_seen`; dedupe token overlap ≥0.8 refreshes `last_confirmed` |
 
 How it works:
 - **Logging:** `process_utterance()` writes one event after the answer is sent (EN transcript + EN/RU answers).
 - **Hourly summary:** a background `SummaryWorker` thread runs every `MEMORY_SUMMARY_INTERVAL_SECS` (default 3600 s), waits while an utterance is being processed, sends the previous summary + new events (text only, no image) to Cosmos VLM with `max_tokens=120`, `temperature=0.2`, then translates the summary to Russian via CT2 and saves a new `day` row. No new events -> no VLM call.
-- **Prompt injection:** each question gets a fresh system prompt built from persona (≤70 tok) + today's summary (≤95 tok) + yesterday's summary (≤45 tok) + top-3 earlier events before today (≤75 tok) + speaker context (≤40 tok) + optional name hint (≤15 tok). Speaker branches: unknown visitor (no `person_id`), returning unnamed visitor (met Nx + look description + name hint if `name_asked < 2`), named visitor (`Speaking with {name} (met Nx). You remember them as: {desc}.`). Raw history is never replayed. `build_prompt()` asserts the prompt is ≤**350 tokens** (4 chars/token estimate); measured worst case unknown 332 / known unnamed 337. The service logs the first 200 chars of the injected memory context.
-- **CLI:** `python3 -m app.memory --stats --events 5`, `--persons [--unnamed]`, `--summarize` (one manual summary run via VLM), `--purge --yes` (delete all memory), `--purge --unnamed --yes` (delete only NULL-name persons and their events; requires `--yes`).
+- **Prompt injection:** each question gets a fresh system prompt built from persona (≤80 tok) + today's summary (≤95 tok) + yesterday's summary (≤45 tok) + top-3 earlier events before today (≤75 tok) + speaker context (≤40 tok) + optional name hint (≤15 tok) + facts line (≤25 tok). Speaker branches: unknown ("Speaking with someone you have not met before."), known unnamed ("Speaking with someone you have met before (met Nx)." + look description + name hint if `name_asked < 2`), named ("Speaking with {name} (met Nx)." + look description). Facts line: "Things you've been told about yourself: …" from the 3 most recently confirmed facts when FACTS_ENABLED=1. Raw history is never replayed. `build_prompt()` asserts ≤**380 tokens** (4 chars/token estimate); measured worst cases: unknown 342, known unnamed 349, known unnamed + facts 374, named + facts 356. The service logs the first 200 chars of the injected memory context.
+- **CLI:** `python3 -m app.memory --stats --events 5`, `--persons [--unnamed]`, `--facts`, `--facts-add "this is an art space"`, `--facts-purge --yes`, `--summarize` (one manual summary run via VLM), `--purge --yes` (delete all memory incl. facts), `--purge --unnamed --yes` (delete only NULL-name persons and their events; requires `--yes`; facts untouched).
 - **WAL checkpoint:** `MemoryStore` sets explicit `PRAGMA wal_autocheckpoint=1000` and `PRAGMA journal_size_limit=4194304`; `checkpoint()` runs `PRAGMA wal_checkpoint(TRUNCATE)` and is called on service startup (`open_memory_from_env`), on `close()`, and after each hourly summary tick in `SummaryWorker`. Measured: live WAL 222,512 bytes before restart → 0 bytes after startup checkpoint (DB 40 KB); `test_wal_checkpoint` confirms 210,152 → 0 bytes with all 20 events preserved after reopen.
 - **Disable / revert:** `MEMORY_DB=0` (or `off`) skips opening the DB; the prompt stays byte-identical to the pre-memory persona.
 
@@ -416,7 +431,7 @@ How it works:
 
 | Check | Result |
 |---|---|
-| `python3 scripts/test_memory.py` (offline: persistence, summarize/merge, prompt budget, worker busy-skip, `process_utterance` logging with/without memory, env switch; later additions: `wal_checkpoint` + A2 persons schema/CRUD/purge/prompt branches/voice enrollment/name) | 8/8 PASS at A1 (now 12/12) |
+| `python3 scripts/test_memory.py` (offline: persistence, summarize/merge, prompt budget, worker busy-skip, `process_utterance` logging with/without memory, env switch; later additions: `wal_checkpoint` + A2 persons schema/CRUD/purge/prompt branches/voice enrollment/name + facts schema/dedupe/purge/prompt injection/gated extraction/fallback) | 8/8 PASS at A1 (now 16/16) |
 | `python3 scripts/smoke_test.py` (adds `memory_sqlite` check) | 5/5 PASS |
 | Integration via real Cosmos VLM + live camera frame (temp DB) | answer 3.68 s logged with EN transcript + EN/RU answers; summary generated in 0.81 s (RU translation present); next-day prompt contained `Yesterday: …` + earlier moments |
 | Service restart with memory (cold start HTTP 200 ~10 s) | startup log `[mem] db=/home/enochroot/golova-memory.db events=0 summaries=0 persons=0`, `summary job every 3600s`; 2.0 GiB available, Swap 0B, OOM 0 |
@@ -425,7 +440,7 @@ Note: synthetic TTS playback through the speakers cannot serve as a live mic tes
 
 ### Low-risk tail items (Dec 24 2026)
 
-- **SQLite WAL checkpointing** — see Memory System above: `PRAGMA wal_autocheckpoint=1000` is active and explicit, `journal_size_limit=4 MB`, and `PRAGMA wal_checkpoint(TRUNCATE)` runs on service startup, `close()`, and every hourly summary tick. Verified live WAL 222,512 B → 0 B after restart; test added (`scripts/test_memory.py` now 12 cases after A2).
+- **SQLite WAL checkpointing** — see Memory System above: `PRAGMA wal_autocheckpoint=1000` is active and explicit, `journal_size_limit=4 MB`, and `PRAGMA wal_checkpoint(TRUNCATE)` runs on service startup, `close()`, and every hourly summary tick. Verified live WAL 222,512 B → 0 B after restart; test added (`scripts/test_memory.py` now 16 cases after A2/A2.5).
 - **Camera JPEG quality q80 → q70** — both `run_web_vision_chat_audio.py` and `run_web_vision_chat_minimal.py` now open `Camera(..., jpeg_quality=70)`. Measured on live WS frames: avg JPEG 36,992 → **27,344 bytes** (−26.1%, median 36,883 → 27,406; 22 frames each), reducing WS/host decode bandwidth and JPEG encode CPU with no visible change to VLM inputs. Revert: set `jpeg_quality=80` in the two `Camera(...)` calls.
 - **Service restart with both changes:** HTTP 200 after 9 s, `Config: lang=ru ru_mode=True stt=small/cuda/float16 ... tts=True memory=True`, chat/Cosmos 200, available ~1.69 GiB, Swap 0B, OOM 0.
 
@@ -543,7 +558,7 @@ Process RSS (A2 live): `llama-server` 3452 MB (`-ngl 999 -c 4096 --image-min-tok
 | `~/golova/app/recognition.py` | ONNX face detector/embedder + WeSpeaker voice embedder + pure NumPy Kaldi fbank (`FaceRecognizer`, `VoiceEmbedder`, `compute_fbank`) |
 | `~/golova/app/presence.py` | `PresenceLoop`, `RuntimeState`, `DescriptionWorker`, name regex/VLM extraction |
 | `~/golova/scripts/test_recognition.py` | Offline A2 ONNX recognition tests (5 cases) |
-| `~/golova/scripts/test_presence.py` | Offline A2 presence/enrollment/follow-up/name tests with mocked camera/VLM (16 cases) |
+| `~/golova/scripts/test_presence.py` | Offline A2 presence/enrollment/variants/follow-up/facts/name tests with mocked camera/VLM (20 cases) |
 | `~/golova/models/face/version-RFB-320.onnx` | UltraFace RFB-320 face detector (1.1 MB, gitignored) |
 | `~/golova/models/face/w600k_mbf.onnx` | InsightFace MobileFaceNet embedder (13.6 MB, 512-d, gitignored) |
 | `~/golova/models/voice/wespeaker_resnet34.onnx` | WeSpeaker ResNet34 voice embedder (26.5 MB, 256-d, gitignored) |
@@ -558,8 +573,8 @@ Process RSS (A2 live): `llama-server` 3452 MB (`-ngl 999 -c 4096 --image-min-tok
 | `~/backups/ctranslate2-4.9.4-cpu.tgz` | Backup of the CPU CTranslate2 package |
 | `/etc/ld.so.conf.d/cuda-13-2.conf` | CUDA 13.2 library path for ldconfig |
 | `~/golova/app/memory.py` | SQLite memory store + `SummaryWorker` + bounded prompt builder (CLI) |
-| `~/golova/scripts/test_memory.py` | Offline memory tests (12 cases after A2, temp DBs, no models/mic/camera) |
-| `~/golova-memory.db` | Live SQLite memory DB (WAL; created at first start; `MEMORY_DB` overrides) |
+| `~/golova/scripts/test_memory.py` | Offline memory/persons/facts tests (16 cases, temp DBs, no models/mic/camera) |
+| `~/golova-memory.db` | Live SQLite memory DB (WAL; events, summaries, persons, facts, schema_meta; `MEMORY_DB` overrides) |
 | `~/golova/app/piper_worker.py` | Piper TTS JSON-lines subprocess worker |
 | `~/golova/app/piper_tts_client.py` | `PiperTTS` client + sentence splitting + `paplay` + respawn |
 | `~/golova/scripts/start_minimal_audio.sh`, `start_minimal_ws.sh` | Repo launchers (Russian defaults, env-overridable) |
@@ -633,20 +648,25 @@ Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russ
 ```bash
 cd ~/golova
 python3 scripts/test_recognition.py     # 5/5 offline ONNX face/voice tests
-python3 scripts/test_presence.py        # 16/16 offline presence/follow-up/name tests
-python3 scripts/test_memory.py          # 12/12 offline memory/persons/prompt tests
+python3 scripts/test_presence.py        # 20/20 offline presence/variants/follow-up/facts/name tests
+python3 scripts/test_memory.py          # 16/16 offline memory/persons/facts/prompt tests
 GOLOVA_MODELS_DIR=/tmp/a2_models python3 scripts/download_models.py   # fetch A2 ONNX models (idempotent)
-python3 -m app.memory --persons --events 0        # list visitors (id, name, encounters, face/voice, look)
+python3 -m app.memory --persons --events 0        # list persons (id, name, encounters, face/voice, look)
 python3 -m app.memory --persons --unnamed --events 0
-python3 -m app.memory --purge --unnamed --yes     # manual prune only: unnamed persons + their events
+python3 -m app.memory --facts --events 0            # stored context facts
+python3 -m app.memory --facts-add "this is an art space" --events 0
+python3 -m app.memory --facts-purge --yes --events 0
+python3 -m app.memory --purge --unnamed --yes     # manual prune only: unnamed persons + their events (facts kept)
 ENABLE_PRESENCE=0 bash ~/start_minimal_audio.sh   # VAD-only revert (no ONNX models loaded)
+FACTS_ENABLED=0 bash ~/start_minimal_audio.sh     # facts extraction + prompt injection off
+MAX_FOLLOW_UPS=0 bash ~/start_minimal_audio.sh    # silent follow-up off
 ```
-Live checks: stand in front of the camera ~3 s → one gallery-host greeting (VLM + RU translation + Piper), person row created, look description written async; stay in view → no re-trigger; leave >5 s and return → return greeting uses stored name/description; say "My name is …" → `persons.name` updated; `[presence]` and `[mem] learned visitor name` lines appear immediately in `~/run_web_vision_chat_audio.log` (`PYTHONUNBUFFERED=1`). Real integration and live results are documented in §4 (A2 section).
+Live checks: stand in front of the camera ~3 s → one host greeting using a random variant (VLM + RU translation + Piper), person row created, look description written async; stay silent ≥12 s → one follow-up with the previous question shortened; leave >5 s and return → return greeting uses stored name/description (`RETURN_VISIT_HINT`); say "My name is …" → `persons.name` updated; say "This is a …" → context fact stored and shown on the next prompt; `[presence]`, `[mem] learned name` and `[mem] context fact saved` lines appear immediately in `~/run_web_vision_chat_audio.log` (`PYTHONUNBUFFERED=1`). Real integration and live results are documented in §4 (A2/A2.5 sections).
 
 ### Memory checks
 ```bash
 cd ~/golova
-python3 scripts/test_memory.py          # 12/12 offline tests
+python3 scripts/test_memory.py          # 16/16 offline tests
 python3 -m app.memory --stats --events 5 # counts + recent events
 python3 -m app.memory --persons --events 0 # A2 visitors
 python3 -m app.memory --summarize       # manual hourly summary run (real VLM)
@@ -685,7 +705,9 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 | Live presence lines missing from log | Python stdout block-buffered when redirected | Launcher exports `PYTHONUNBUFFERED=1`; presence `log` flushes each line |
 | A2 look description looks cut mid-phrase | VLM exceeded 15 words | Stored max 15 words; trailing connectors (with/a/and…) are trimmed in `update_person_look_description`, e.g. "…wearing a red flag with a" → "…wearing a red flag" |
 | A2 name missed for "I'm Dispatcher" / "This is X" / "X here" | old regex only knew my name is / I'm called / I am / call me | Added `I'm X` / `I am X` / `This is X` / `X here` / `my name X` / `me X` patterns + fallback trigger for capitalized word after I'm/I am/This is; tests cover each form and negatives (`I am hungry`, `This is a flag`) |
-| A2.5 follow-up repeats the same question | VLM not told what it already asked | Follow-up prompt embeds `last_greeting_en` and asks for a different angle; `MAX_FOLLOW_UPS=1` limits to one retry; tune `SILENT_TIMEOUT_SECS`/`MAX_FOLLOW_UPS` |
+| A2.5 follow-up repeats the same question | VLM not told what it already asked | Follow-up prompt embeds `_short(last_greeting_en, 10)` in `FOLLOW_UP_TEMPLATE` and asks a different light question; `MAX_FOLLOW_UPS=1` limits to one retry (0 disables); tune `SILENT_TIMEOUT_SECS`/`MAX_FOLLOW_UPS` |
+| Facts missed or prompt polluted by location words | VLM sometimes answers "none" for a clear "this is …" statement; old persona/location wording | Gated VLM extraction prompt + deterministic fallback for clear place statements with place words; persona/variants/follow-up/extraction prompts guard-tested to contain no exhibition/gallery/museum/visitor wording; `FACTS_ENABLED=0` cleanly disables facts |
+| Facts dedupe / purge behavior | near-duplicate token overlap vs events | `add_fact` normalizes text and token overlap ≥0.8 updates `last_confirmed` (original `source_event_id` kept); `--facts-purge --yes` clears facts; `--purge --unnamed --yes` leaves facts untouched |
 | A2 voice match just misses on a real return utterance | 0.6 threshold too strict for shorter/far-field speech | Default lowered to 0.55; measured real return cosines 0.575–0.668, different speakers ~−0.05; tune with `VOICE_MATCH_THRESHOLD` |
 | A2 duplicate persons from face false-negative | embedding below 0.5 creates a new row | Review log `[presence] possible duplicate face: new #id cosine=… with #old` when nearest existing cosine is 0.35–0.5; check `--persons` encounter_count=1 rows for review (no auto-merge) |
 
@@ -747,4 +769,4 @@ setsid nohup bash ~/start_minimal_audio.sh >> ~/run_web_vision_chat_audio.log 2>
 ```
 - **Verify running instance after the move:** process cwd is `/home/enochroot/golova`, Piper worker cmdline uses `/home/enochroot/golova/app/piper_worker.py --model-dir /home/enochroot/golova/voices`; cold start HTTP 200 in ~8–10 s; smoke test 6/6 PASS (incl. memory + A2 assets); live WebSocket run (Russian speech -> `transcript` -> `token` -> `done`) OK with ~2.0 GiB available and no OOM events (zram still disabled, Swap 0B).
 - **Phase A1 (memory) shipped:** `app/memory.py`, `scripts/test_memory.py`, launcher `MEMORY_DB`/`MEMORY_SUMMARY_INTERVAL_SECS` exports, smoke test memory check, docs updated; memory DB `~/golova-memory.db` (WAL).
-- **Phase A2 (presence trigger + auto-enrollment + face/voice recognition) shipped:** `app/recognition.py`, `app/presence.py`, `app/memory.py` persons API/schema/migration + prompt branches/persona (≤350 tok), `run_web_vision_chat_audio.py` wiring (`ENABLE_PRESENCE=1` default, `pipeline_busy` shared, voice enrollment, name learning, speaker_id), `app/camera.py` `get_frame()`, launcher exports, `scripts/download_models.py` A2 models, tests (`test_recognition.py` 5, `test_presence.py` 7, `test_memory.py` 12, `smoke_test.py` 6), README/docs. Live cycle verified with real user (person #1 Alexander, name + voice enrolled; return visit met=2 used stored description); available 1608 MiB idle, OOM 0. Revert with `ENABLE_PRESENCE=0` or `git revert`.
+- **Phase A2 + A2.5 (presence trigger, auto-enrollment, face/voice recognition, follow-up, greeting variants, facts memory, persona rewrite, prompt cap 380) shipped:** `app/recognition.py`, `app/presence.py` (`HOST_PERSONA`, `GREETING_VARIANTS`, `RETURN_VISIT_HINT`, `FOLLOW_UP_TEMPLATE`, facts extraction), `app/memory.py` persons + facts API/schema/migration + speaker branches (≤380 tok, measured 342/349/374/356), `run_web_vision_chat_audio.py` wiring (`ENABLE_PRESENCE=1` default, `pipeline_busy` shared, voice enrollment, name learning, speaker_id), `app/camera.py` `get_frame()`, launcher exports, `scripts/download_models.py` A2 models, facts schema/API/CLI/extraction/injection (`FACTS_ENABLED=1`, prompt cap 380, worst-case 342/349/374/356), `SILENT_TIMEOUT_SECS`/`MAX_FOLLOW_UPS`/`FACTS_ENABLED` launcher exports, tests (`test_recognition.py` 5, `test_presence.py` 20, `test_memory.py` 16, `smoke_test.py` 6, `test_streaming.py` 4), README/docs. Real integration `A25B_INTEGRATION_OK`: real STT/VLM stored "This is in the art gallery" with source_event_id and injected it into the next prompt; new-person greeting used a GREETING_VARIANTS prompt; silent follow-up used the shortened previous question; return visit used RETURN_VISIT_HINT with look + name + fact. Live service restarted on the bundle (chat :8092 200, Cosmos :8090 200, ~1.7 GiB available, OOM 0). Revert individually with `ENABLE_PRESENCE=0`, `FACTS_ENABLED=0`, `MAX_FOLLOW_UPS=0`, or `git revert`.

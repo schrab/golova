@@ -15,8 +15,13 @@ sys.path.insert(0, str(REPO))
 
 from app.memory import MemoryStore  # noqa: E402
 from app.presence import (  # noqa: E402
+    FOLLOW_UP_TEMPLATE,
+    GREETING_VARIANTS,
+    HOST_PERSONA,
+    RETURN_VISIT_HINT,
     PresenceLoop,
     RuntimeState,
+    extract_context_fact,
     extract_name_from_text,
     extract_name_via_vlm,
 )
@@ -24,7 +29,7 @@ from app.recognition import Face  # noqa: E402
 
 
 class FakeVLM:
-    system_prompt = "You are a curious gallery host."
+    system_prompt = HOST_PERSONA
 
     def __init__(self, greeting="Hello! What is your name?", description="A tall man with a beard and a gray shirt.",
                  follow_up="What do you think of this room?"):
@@ -43,7 +48,10 @@ class FakeVLM:
             yield (self.greeting, {})
 
     def greeting_calls(self):
-        return [c for c in self.calls if "A visitor just stopped" in c["prompt"]]
+        return [
+            c for c in self.calls
+            if "Describe the person" not in c["prompt"] and "hasn't replied" not in c["prompt"]
+        ]
 
     def follow_up_calls(self):
         return [c for c in self.calls if "hasn't replied" in c["prompt"]]
@@ -157,7 +165,7 @@ def test_state_transitions_and_reset(tmp):
         assert not c["state"].conversation_active
         greet = c["vlm"].greeting_calls()[0]
         assert greet["images_b64"] and len(greet["images_b64"]) == 1
-        assert "returning visitor (met 1x)" in greet["system_prompt"]
+        assert "someone you have met before (met 1x)" in greet["system_prompt"]
         assert "ask casually" in greet["system_prompt"]
 
         # Present face stays: no re-trigger.
@@ -469,12 +477,101 @@ def test_follow_up_prompt_includes_previous_greeting(tmp):
         prompt = follow[0]["prompt"]
         assert "hasn't replied to your previous question" in prompt
         assert "Nice to meet you! What do you like about art?" in prompt
-        assert "different angle" in prompt and "Don't repeat the previous question" in prompt
+        assert "different light question" in prompt and "Don't repeat the previous question" in prompt
         assert follow[0]["images_b64"] and len(follow[0]["images_b64"]) == 1
-        assert "curious gallery host" in follow[0]["system_prompt"]
+        assert "curious talking head" in follow[0]["system_prompt"]
         assert c["tts"].spoken[-1] == "Do you like the red flag?"
     finally:
         c["mem"].close()
+
+
+def test_max_follow_ups_zero_never_follows(tmp):
+    clock = FakeClock(8000.0)
+    c = make_loop(tmp, "p15.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=0)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        for _ in range(4):
+            clock.advance(20.0)
+            loop._handle_face_present(face, frame, clock.t)
+        assert c["vlm"].follow_up_calls() == []
+        assert c["state"].follow_up_count == 0
+        assert len(c["tts"].spoken) == 1
+        assert c["mic"].pauses == 1 and c["mic"].resumes == 1
+    finally:
+        c["mem"].close()
+
+
+def test_greeting_variant_rotation_new_person(tmp):
+    clock = FakeClock(9000.0)
+    c = make_loop(tmp, "p16.db", clock=clock)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        calls = c["vlm"].greeting_calls()
+        assert len(calls) == 1
+        prompt = calls[0]["prompt"]
+        assert prompt in GREETING_VARIANTS, prompt
+        assert sum(1 for v in GREETING_VARIANTS if v in prompt) == 1
+        # variant is a user prompt; system persona stays constant and free of location words
+        assert "curious talking head" in calls[0]["system_prompt"]
+    finally:
+        c["mem"].close()
+
+
+def test_return_visit_uses_return_hint(tmp):
+    clock = FakeClock(9500.0)
+    c = make_loop(tmp, "p17.db", clock=clock)
+    loop, mem, frame, face = c["loop"], c["mem"], c["frame"], c["face"]
+    try:
+        pid = mem.create_person(face.embedding, first_seen=100.0)
+        mem.update_person_look_description(pid, "a person in a blue coat")
+        mem.update_person_name(pid, "Alexander")
+        trigger_greeting(c, clock)
+        calls = c["vlm"].greeting_calls()
+        assert len(calls) == 1
+        prompt = calls[0]["prompt"]
+        assert prompt.startswith("You remember them as "), prompt
+        assert "a person in a blue coat" in prompt
+        assert "named Alexander" in prompt
+        assert "Pick up naturally." in prompt
+        for variant in GREETING_VARIANTS:
+            assert variant not in prompt
+        assert "curious talking head" in calls[0]["system_prompt"]
+    finally:
+        c["mem"].close()
+
+
+def test_prompt_strings_no_banned_location_words(tmp):
+    banned = ("exhibition", "gallery", "museum", "visitor")
+    strings = [HOST_PERSONA, FOLLOW_UP_TEMPLATE, RETURN_VISIT_HINT, *GREETING_VARIANTS]
+    for s in strings:
+        low = s.lower()
+        for word in banned:
+            assert word not in low, f"banned word {word!r} in prompt string: {s!r}"
+    class CaptureLLM:
+        def __init__(self):
+            self.prompts = []
+        def generate_stream(self, prompt, system_prompt=None, **kwargs):
+            self.prompts.append((prompt, system_prompt or ""))
+            yield ("none", {})
+
+    cap = CaptureLLM()
+    assert extract_name_via_vlm("what's my name", "hello", cap) is None
+    extract_context_fact("This is an art space.", "Nice.", cap)  # may return fallback fact; prompt is still captured
+    for prompt, system_prompt in cap.prompts:
+        low = (prompt + "\n" + system_prompt).lower()
+        assert all(w not in low for w in banned), (prompt, system_prompt)
+    db = os.path.join(tmp, "p18.db")
+    mem = MemoryStore(db)
+    try:
+        unknown = mem.build_prompt(HOST_PERSONA)
+        assert all(w not in unknown.lower() for w in banned), unknown
+        pid = mem.create_person(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+        known = mem.build_prompt(HOST_PERSONA, person_id=pid)
+        assert all(w not in known.lower() for w in banned), known
+    finally:
+        mem.close()
 
 
 def test_repeated_new_persons_no_thread_leak(tmp):
@@ -556,6 +653,10 @@ def main():
         test_absent_resets_follow_up_state,
         test_busy_during_silent_window_skips_then_fires,
         test_follow_up_prompt_includes_previous_greeting,
+        test_max_follow_ups_zero_never_follows,
+        test_greeting_variant_rotation_new_person,
+        test_return_visit_uses_return_hint,
+        test_prompt_strings_no_banned_location_words,
         test_matched_and_new_person,
         test_near_face_duplicate_logged,
         test_ru_greeting_translation,
