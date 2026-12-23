@@ -298,6 +298,44 @@ def test_threaded_run_triggers_once(tmp):
         mem.close()
 
 
+def test_repeated_new_persons_no_thread_leak(tmp):
+    db = os.path.join(tmp, "p7.db")
+    mem = MemoryStore(db)
+    vlm = FakeVLM()
+    tts = FakeTTS()
+    camera = FakeCamera()
+    state = RuntimeState()
+    busy = threading.Event()
+    stop_event = threading.Event()
+    rec = ScriptedRecognizer(None)
+    loop = PresenceLoop(
+        camera, rec, vlm, tts, mem, busy, state, stop_event,
+        persona=vlm.system_prompt, log=lambda m: None,
+    )
+    rng = np.random.default_rng(7)
+    try:
+        base = len(threading.enumerate())
+        for i in range(12):
+            emb = rng.standard_normal(64).astype(np.float32)
+            emb /= np.linalg.norm(emb)
+            face = Face(bbox=(250.0, 140.0, 140.0, 160.0), score=0.95, embedding=emb)
+            rec.face = face
+            loop.triggered = False
+            loop.face_present_since = None
+            loop._handle_face_present(face, camera.frame, float(i) * 10.0)
+            loop._handle_face_present(face, camera.frame, float(i) * 10.0 + 3.1)
+        loop.join_description_workers(timeout=5.0)
+        persons = mem.list_persons()
+        assert len(persons) == 12, len(persons)
+        assert all(p["look_description"] for p in persons)
+        assert len(tts.spoken) == 12
+        alive = [t.name for t in threading.enumerate() if t.name.startswith("look-desc-")]
+        assert not alive, alive
+        assert len(threading.enumerate()) <= base + 1
+    finally:
+        mem.close()
+
+
 def test_name_extraction(_tmp=None):
     assert extract_name_from_text("My name is Ivan.") == "Ivan"
     assert extract_name_from_text("Hi, I'm called Maria.") == "Maria"
@@ -336,6 +374,7 @@ def main():
         test_near_face_duplicate_logged,
         test_ru_greeting_translation,
         test_threaded_run_triggers_once,
+        test_repeated_new_persons_no_thread_leak,
         test_name_extraction,
     ]
     ok = True

@@ -70,7 +70,7 @@ golova/
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
-│   ├── test_presence.py            # offline presence/name tests with mocked camera/VLM (8 cases)
+│   ├── test_presence.py            # offline presence/name tests with mocked camera/VLM (9 cases)
 │   └── test_memory.py              # offline memory tests (12 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
@@ -187,7 +187,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
-python3 scripts/test_presence.py             # presence state machine / enrollment / names (8 cases)
+python3 scripts/test_presence.py             # presence state machine / enrollment / names (9 cases)
 python3 scripts/test_memory.py               # 12 offline memory tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py

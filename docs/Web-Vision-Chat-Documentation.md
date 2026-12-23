@@ -250,7 +250,7 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 | Command | Result |
 |---|---|
 | `python3 scripts/test_recognition.py` | **5/5 PASS** — detector blank frame returns []; embedder same=1.0000 diff=0.2247; voice embedder same=1.0000 diff=0.2166; pick_best filters small/low-score and picks central large; cosine sanity |
-| `python3 scripts/test_presence.py` | **8/8 PASS** — sustained 3 s triggers once; present <3 s no trigger; absent >5 s resets and re-triggers; busy skip then trigger; matched face increments encounter; new face creates row with first_seen; near-face (cos ~0.4) duplicate logged; current_person_id set/cleared; ru greeting translation; threaded run triggers once; name regex (my name/I'm X/I am X/This is X/X here/me X/Russian) + VLM fallback rejects non-names |
+| `python3 scripts/test_presence.py` | **9/9 PASS** — sustained 3 s triggers once; present <3 s no trigger; absent >5 s resets and re-triggers; busy skip then trigger; matched face increments encounter; new face creates row with first_seen; near-face (cos ~0.4) duplicate logged; current_person_id set/cleared; ru greeting translation; threaded run triggers once; 12 repeated new-person triggers spawn 12 async descriptions with all workers exiting (no thread leak); name regex (my name/I'm X/I am X/This is X/X here/me X/Russian) + VLM fallback rejects non-names |
 | `python3 scripts/test_memory.py` | **12/12 PASS** — previous 9 + persons schema/CRUD/find/purge_unnamed + embedding round-trip + prompt branches/budget (332/337) + process_utterance voice enrollment/name/VLM fallback/speaker_id/busy clean-up |
 | `python3 scripts/test_streaming.py` / `test_stt_config.py` | 4/4 PASS / PASS (unchanged) |
 | `STT_DEVICE=cuda python3 scripts/smoke_test.py` | **6/6 PASS** — includes `a2_presence_assets` (face detector blank, voice embedder loads, persons columns, launcher ENABLE_PRESENCE default 1) |
@@ -512,7 +512,7 @@ Process RSS (A2 live): `llama-server` 3452 MB (`-ngl 999 -c 4096 --image-min-tok
 | `~/golova/app/recognition.py` | ONNX face detector/embedder + WeSpeaker voice embedder + pure NumPy Kaldi fbank (`FaceRecognizer`, `VoiceEmbedder`, `compute_fbank`) |
 | `~/golova/app/presence.py` | `PresenceLoop`, `RuntimeState`, `DescriptionWorker`, name regex/VLM extraction |
 | `~/golova/scripts/test_recognition.py` | Offline A2 ONNX recognition tests (5 cases) |
-| `~/golova/scripts/test_presence.py` | Offline A2 presence/enrollment/name tests with mocked camera/VLM (8 cases) |
+| `~/golova/scripts/test_presence.py` | Offline A2 presence/enrollment/name tests with mocked camera/VLM (9 cases) |
 | `~/golova/models/face/version-RFB-320.onnx` | UltraFace RFB-320 face detector (1.1 MB, gitignored) |
 | `~/golova/models/face/w600k_mbf.onnx` | InsightFace MobileFaceNet embedder (13.6 MB, 512-d, gitignored) |
 | `~/golova/models/voice/wespeaker_resnet34.onnx` | WeSpeaker ResNet34 voice embedder (26.5 MB, 256-d, gitignored) |
@@ -602,7 +602,7 @@ Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russ
 ```bash
 cd ~/golova
 python3 scripts/test_recognition.py     # 5/5 offline ONNX face/voice tests
-python3 scripts/test_presence.py        # 8/8 offline presence/name tests
+python3 scripts/test_presence.py        # 9/9 offline presence/name tests
 python3 scripts/test_memory.py          # 12/12 offline memory/persons/prompt tests
 GOLOVA_MODELS_DIR=/tmp/a2_models python3 scripts/download_models.py   # fetch A2 ONNX models (idempotent)
 python3 -m app.memory --persons --events 0        # list visitors (id, name, encounters, face/voice, look)
