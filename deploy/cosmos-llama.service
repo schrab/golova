@@ -1,0 +1,15 @@
+[Unit]
+Description=Cosmos Reason2 2B GGUF (llama-cpp-turboquant) - multimodal, 8192 ctx
+After=network.target
+
+[Service]
+Type=simple
+User=enochroot
+WorkingDirectory=/home/enochroot/models/Cosmos-Reason2-2B-GGUF
+Environment=LD_LIBRARY_PATH=/opt/jetson-gemma4-assistant/bin-turboquant:/usr/local/cuda-13.2/targets/sbsa-linux/lib
+ExecStart=/opt/jetson-gemma4-assistant/bin-turboquant/llama-server -m /home/enochroot/models/Cosmos-Reason2-2B-GGUF/Cosmos-Reason2-2B-Q4_K_M.gguf --mmproj /home/enochroot/models/Cosmos-Reason2-2B-GGUF/mmproj-Cosmos-Reason2-2B-F16.gguf --host 0.0.0.0 --port 8090 -ngl 999 -c 8192 -np 1 --jinja --tools all --cache-ram 0 --no-cache-prompt --no-cache-idle-slots --image-min-tokens 1024
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

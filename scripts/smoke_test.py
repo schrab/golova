@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Component smoke test for golova (no mic/camera required).
+
+Checks:
+  1. VLM server health on :8090
+  2. CT2 en->ru translation
+  3. Piper TTS synthesis to a temp WAV
+  4. faster-whisper Russian speech -> English translation using Piper-generated audio
+
+Usage: python3 scripts/smoke_test.py
+Exit code 0 if all checks pass.
+"""
+
+import os
+import sys
+import tempfile
+import time
+import wave
+from pathlib import Path
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+
+def _resample_to_16k(frames: bytes, channels: int, rate: int) -> np.ndarray:
+    x = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        x = x.reshape(-1, channels).mean(axis=1)
+    n = int(round(len(x) * 16000 / rate))
+    return np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)
+
+
+def test_vlm_health():
+    import httpx
+    r = httpx.get(os.getenv("VLM_URL", "http://127.0.0.1:8090") + "/health", timeout=5)
+    assert r.status_code == 200, f"HTTP {r.status_code}"
+    return "HTTP 200"
+
+
+def test_translate():
+    from app.translate import tr_en2ru
+    out = tr_en2ru("The capital of France is Paris.")
+    assert "Париж" in out, f"unexpected translation: {out!r}"
+    return out
+
+
+def test_piper():
+    from app.piper_tts_client import PiperTTS
+    tts = PiperTTS()
+    assert tts.load(), "Piper worker failed to load"
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "t.wav")
+            assert tts.synthesize_to_file("Привет, мир.", p), "synthesis failed"
+            size = os.path.getsize(p)
+            assert size > 1000, f"wav too small: {size}"
+            return f"{size} bytes"
+    finally:
+        tts.unload()
+
+
+def test_stt():
+    from app.stt import STT
+    from app.piper_tts_client import PiperTTS
+    lang = os.getenv("ASSISTANT_LANG", "ru").lower()
+    ru = lang.startswith("ru")
+    model = os.getenv("STT_MODEL") or ("small" if ru else "base.en")
+
+    tts = PiperTTS()
+    assert tts.load(), "Piper worker failed to load"
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "s.wav")
+            assert tts.synthesize_to_file(
+                "Какой сегодня прекрасный день. Расскажи, что ты видишь на камере?" if ru
+                else "What do you see on the camera?", p
+            ), "synthesis failed"
+            with wave.open(p, "rb") as wf:
+                frames = wf.readframes(wf.getnframes())
+                rate, channels = wf.getframerate(), wf.getnchannels()
+    finally:
+        tts.unload()
+
+    audio = _resample_to_16k(frames, channels, rate)
+    stt = STT(model=model, device="cpu", compute_type="int8",
+              language="ru" if ru else "en", beam_size=1)
+    assert stt.load(), "STT failed to load"
+    res = stt.transcribe(audio, sample_rate=16000, task="translate" if ru else None)
+    assert not res.get("error"), res.get("error")
+    text = (res.get("text") or "").strip()
+    assert text, "empty transcript"
+    return f"{model}: {text!r}"
+
+
+def main():
+    tests = [
+        ("vlm_health", test_vlm_health),
+        ("translate_en2ru", test_translate),
+        ("piper_tts", test_piper),
+        ("stt_translate" if os.getenv("ASSISTANT_LANG", "ru").lower().startswith("ru") else "stt", test_stt),
+    ]
+    ok = True
+    for name, fn in tests:
+        t0 = time.perf_counter()
+        try:
+            info = fn()
+            print(f"PASS {name} ({time.perf_counter() - t0:.2f}s): {info}", flush=True)
+        except Exception as e:
+            ok = False
+            print(f"FAIL {name} ({time.perf_counter() - t0:.2f}s): {e}", flush=True)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

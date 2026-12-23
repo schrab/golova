@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.bak
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+
+# Large models / binaries (use scripts/download_models.py and docs for VLM files)
+models/
+*.gguf
+voices/*.onnx
+*.bin
+*.onnx
+
+# Runtime artifacts
+*.wav
+*.log
+*.tmp
+tmp/
+run/
+data/
+.cache/
+
+# Local config / IDE / OS
+.env
+.env.local
+*.local
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

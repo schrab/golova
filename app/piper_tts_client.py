@@ -1,0 +1,204 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Piper TTS client - subprocess-isolated neural TTS (Russian voices).
+
+Playback uses paplay on the default PipeWire/Pulse sink (no sounddevice needed).
+Call speak() while the mic is paused so there is no acoustic feedback.
+"""
+
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import wave
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+VOICES_DIR = Path(__file__).resolve().parent.parent / "voices"
+DEFAULT_VOICE = "ru_RU-dmitri-medium"
+
+_MD_CLEAN_RE = re.compile(r"[*_`#]+")
+
+
+def clean_for_speech(text: str) -> str:
+    text = _MD_CLEAN_RE.sub("", text or "")
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def split_sentences(text: str) -> List[str]:
+    """Split text into sendable chunks (sentence boundaries, soft length cap)."""
+    text = clean_for_speech(text)
+    if not text:
+        return []
+    parts = re.split(r"(?<=[.!?…])\s+|\n+", text)
+    sentences: List[str] = []
+    for part in parts:
+        part = part.strip()
+        while len(part) > 220:
+            cut = part.rfind(",", 0, 220)
+            if cut < 40:
+                cut = part.rfind(" ", 0, 220)
+            if cut < 40:
+                break
+            sentences.append(part[:cut + 1].strip())
+            part = part[cut + 1:].strip()
+        if part:
+            sentences.append(part)
+    return sentences
+
+
+class PiperTTS:
+    """Piper TTS client backed by a JSON-lines worker subprocess."""
+
+    def __init__(self, voice: str = DEFAULT_VOICE, length_scale: Optional[float] = None,
+                 sink: Optional[str] = None):
+        self.voice = voice or DEFAULT_VOICE
+        self.length_scale = length_scale
+        self.sink = sink or os.getenv("TTS_SINK") or None
+        self._proc: Optional[subprocess.Popen] = None
+        self._worker = Path(__file__).parent / "piper_worker.py"
+        self.sample_rate = 22050
+        self.provider = "unknown"
+
+    def load(self) -> bool:
+        model_path = VOICES_DIR / f"{self.voice}.onnx"
+        if not model_path.exists():
+            print(f"Piper TTS: voice model missing: {model_path}")
+            return False
+        self.unload()
+        cmd = [sys.executable, str(self._worker), "--model-dir", str(VOICES_DIR),
+               "--voice", self.voice]
+        if self.length_scale:
+            cmd += ["--length-scale", str(self.length_scale)]
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=None,  # inherit parent's stderr for log visibility
+                text=True,
+                bufsize=1,
+            )
+        except Exception as e:
+            print(f"Piper TTS worker spawn failed: {e}")
+            self._proc = None
+            return False
+
+        line = self._proc.stdout.readline()
+        if not line:
+            print("Piper TTS worker exited before signalling ready")
+            return False
+        try:
+            resp = json.loads(line)
+        except json.JSONDecodeError:
+            print(f"Piper TTS worker sent invalid init response: {line!r}")
+            return False
+        if resp.get("status") == "ready":
+            self.provider = resp.get("provider", "piper")
+            self.sample_rate = int(resp.get("sample_rate", self.sample_rate))
+            return True
+        print(f"Piper TTS worker error: {resp.get('error', 'unknown')}")
+        return False
+
+    def _send(self, req: dict) -> Optional[dict]:
+        if not self._proc or self._proc.poll() is not None:
+            return None
+        try:
+            self._proc.stdin.write(json.dumps(req) + "\n")
+            self._proc.stdin.flush()
+            line = self._proc.stdout.readline()
+            if not line:
+                return None
+            return json.loads(line)
+        except (BrokenPipeError, json.JSONDecodeError, OSError):
+            return None
+
+    def synthesize(self, text: str) -> Dict[str, Any]:
+        if not text.strip():
+            return {"audio": None, "error": "Empty"}
+        resp = self._send({"cmd": "synthesize", "text": text})
+        if resp is None:
+            return {"audio": None, "error": "Worker not running"}
+        if "error" in resp:
+            return {"audio": None, "error": resp["error"]}
+        audio_bytes = base64.b64decode(resp["audio_b64"])
+        audio = np.frombuffer(audio_bytes, dtype=np.int16)
+        return {"audio": audio, "sample_rate": int(resp["sample_rate"])}
+
+    def synthesize_to_file(self, text: str, path: str) -> bool:
+        r = self.synthesize(text)
+        if r.get("audio") is None:
+            return False
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(r["sample_rate"])
+            wf.writeframes(r["audio"].tobytes())
+        return True
+
+    def play_file(self, path: str) -> bool:
+        cmd = ["paplay"]
+        if self.sink:
+            cmd.append(f"--device={self.sink}")
+        cmd.append(path)
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=180)
+            if res.returncode != 0:
+                err = res.stderr.decode(errors="replace").strip()[:200]
+                print(f"paplay failed ({res.returncode}): {err}")
+                return False
+            return True
+        except Exception as e:
+            print(f"paplay error: {e}")
+            return False
+
+    def speak(self, text: str) -> bool:
+        """Synthesize and play text sentence by sentence (blocks until finished)."""
+        spoken = False
+        for sentence in split_sentences(text):
+            result = self.synthesize(sentence)
+            if result.get("audio") is None:
+                print(f"Piper TTS synth failed: {result.get('error')}")
+                if self._proc is None or self._proc.poll() is not None:
+                    if not self.load():
+                        return spoken
+                continue
+            tmp_path = None
+            try:
+                fd, tmp_path = tempfile.mkstemp(prefix="tts_", suffix=".wav")
+                os.close(fd)
+                with wave.open(tmp_path, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(result["sample_rate"])
+                    wf.writeframes(result["audio"].tobytes())
+                spoken = self.play_file(tmp_path) or spoken
+            except Exception as e:
+                print(f"Piper TTS playback error: {e}")
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+        return spoken
+
+    def health_check(self) -> bool:
+        resp = self._send({"cmd": "health"})
+        return resp is not None and resp.get("healthy", False)
+
+    def unload(self):
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
+                self._proc.stdin.flush()
+                self._proc.wait(timeout=5)
+            except Exception:
+                self._proc.kill()
+        self._proc = None

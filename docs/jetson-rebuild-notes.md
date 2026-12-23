@@ -1,0 +1,396 @@
+# Jetson Orin Nano 8GB Super — Rebuild on official JetPack 7.2.x (L4T r39.2.x)
+
+Last updated: 2026-12-21 (Asia/Ho_Chi_Minh)
+
+## 1. Goal and final state
+
+Goal: fully official NVIDIA JetPack 7.2.x on the Orin Nano 8GB Super (module p3767-0005,
+carrier p3768-0000, "jetson-orin-nano-devkit-super"):
+
+1. Install from the official JetPack 7.2.1 (L4T r39.2.1) ISO to NVMe.
+2. `sudo apt update && sudo apt dist-upgrade` to r39.2.2.
+3. Restore user data from the 256 GB exFAT backup.
+
+State after this work:
+
+| Item | Value |
+|---|---|
+| Rootfs | /dev/nvme0n1p1, ext4, UUID `c19b8212-8c37-45f5-a581-bfcb266b44e1`, PARTUUID `03728467-323f-4282-b759-66bfdccca9b5` |
+| ESP | /dev/nvme0n1p10, FAT32, UUID `5286-E71D`, 64 MB (too small for fwupd capsule — see §4.3) |
+| Kernel (39.2.2) | `6.8.12-1029-tegra` |
+| OS | Ubuntu 24.04.5 LTS |
+| /etc/nv_tegra_release | R39 REVISION 2.2 (GCID 48648412) |
+| QSPI/UEFI firmware | 39.02.01 (ESRT 0x270201) — 39.02.02 capsule does not bump it, see §3.3 |
+| nvidia-l4t-bootloader / -bsp | 39.2.2, `ii` (fully configured) |
+| Boot chain | UEFI → `\EFI\BOOT\BOOTAA64.EFI` (GRUB) → `/boot/grub/grub.cfg` → `/boot/Image` + `/boot/initrd` |
+| L4TLauncher | backed up as `\EFI\BOOT\Backup_BOOTAA64.efi` |
+| User | `enochroot` / `jetson` (uid 1000, sudo/adm/dialout/video/render/...) |
+| Hostname | `jetson` |
+| Timezone | `Asia/Ho_Chi_Minh` (+07) |
+| Network | `enP8p1s0` DHCP → 192.168.8.233 (internet OK) |
+| UEFI vars | `RootfsStatusSlotA=0` (Normal), `L4TDefaultBootMode=1` (ExtLinux) |
+| Bootloader slots | current 39.2.1, slot A active, both normal (`nvbootctrl dump-slots-info`) |
+
+## 2. Install sequence that was used (official path)
+
+1. Rufus 4.15 → 8 GB JetFlash, GPT / UEFI (non-CSM), DD image mode, official r39.2.1 ISO.
+   ISO sha256 `f31cf35023cd072707dfc46ef23ed71318449516333055fe3bb9455a615395d0`.
+2. Board booted from stick; QSPI capsule accepted (`Y`), firmware 39.02.00 → 39.02.01
+   (ESRT `0x270201`, banner `39.2.1-gcid-46758480`).
+3. GRUB `Install Jetson ISO r39.2.1` → `Install on NVMe`; preseeded autoinstall 13/13.
+4. First boot then failed (see §3). The installer had produced a correct rootfs but
+   non-bootable extlinux configuration.
+
+## 3. Problems found and fixes
+
+### 3.1 L4TLauncher cannot boot extlinux (firmware bug)
+
+Symptom (serial):
+```
+L4TLauncher: Attempting GRUB Boot
+L4TLauncher: Attempting Direct Boot
+ExtLinuxBoot: Failed to get platform addition arguments
+L4TLauncher: Unable to boot via extlinux: Device Error
+L4TLauncher: Attempting Kernel Boot        # boot.img, root=/dev/mmcblk0p1 -> recovery loop
+```
+
+Root cause (from NVIDIA edk2-nvidia sources, tag uefi-202608.0 / main):
+- `Silicon/NVIDIA/Application/L4TLauncher/L4TLauncher.c`: `ExtLinuxBoot()` allocates
+  `ArgSize = StrSize(BootArgs) + MAX_CBOOTARG_SIZE` where `MAX_CBOOTARG_SIZE = 256 bytes`
+  (= 128 UTF-16 chars of headroom), then calls
+  `gNVIDIAPlatformKernelArgsProtocolGuid->Append(NewArgs, ArgSize)`.
+- `Silicon/NVIDIA/Drivers/TegraPlatformBootManager/TegraPlatformBootManagerDxe.c`:
+  `PlatformAppendKernelArgs()` → `UpdateKernelCommandLine()` appends every provider's
+  argument (`bl_prof_dataptr=… bl_prof_ro_ptr=…`, display/PCIe args, …) and returns
+  `EFI_DEVICE_ERROR` if `StrSize(NewArgs) > Size`.
+- On this board the appended platform args are ~139 chars (e.g.
+  `bl_prof_dataptr=2031616@0x267210000 bl_prof_ro_ptr=65536@0x267200000 …`), i.e. more
+  than the fixed 128-char headroom. Shortening `APPEND` in extlinux.conf cannot help,
+  because the headroom is independent of the APPEND length.
+- The documented UEFI variables (`RootfsStatusSlotA=0`, `L4TDefaultBootMode=1`) were
+  applied as specified in the r39.2.1 Developer Guide ("Set the System to Normal Boot
+  from the Recovery Kernel Boot") — the extlinux failure remained, confirming the bug is
+  not a stale-variable issue.
+
+Fix used: NVIDIA's documented **GRUB support** alternative (Developer Guide, UEFI
+Adaptation → "Grub support"):
+
+```bash
+sudo mv /boot/efi/EFI/BOOT/BOOTAA64.efi /boot/efi/EFI/BOOT/Backup_BOOTAA64.efi
+sudo apt-get update
+sudo apt-get install -y grub-efi-arm64-bin
+sudo grub-install --bootloader-id=Ubuntu --efi-directory=/boot/efi --target=arm64-efi
+# /etc/grub.d/40_custom:
+#   menuentry 'Jetson Linux' {
+#     search --no-floppy --fs-uuid --set=root c19b8212-8c37-45f5-a581-bfcb266b44e1
+#     linux /boot/Image root=PARTUUID=03728467-323f-4282-b759-66bfdccca9b5 rw rootwait \
+#       rootfstype=ext4 console=ttyTCU0,115200 mminit_loglevel=4 efi=runtime
+#     initrd /boot/initrd
+#   }
+sudo sed -i 's/^GRUB_TIMEOUT_STYLE=/#GRUB_TIMEOUT_STYLE=/' /etc/default/grub
+sudo sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=10/' /etc/default/grub
+echo 'GRUB_TERMINAL=console' | sudo tee -a /etc/default/grub
+sudo mv /etc/grub.d/30_uefi-firmware /etc/grub.d/42_uefi-firmware
+sudo grub-mkconfig -o /boot/grub/grub.cfg
+```
+
+Result: `BootOrder: 000A (Ubuntu/GRUB) …`; boots standalone with the stick removed.
+
+### 3.2 Installer wrote the wrong ESP UUID into /etc/fstab
+
+`/etc/fstab` had `UUID=5D7A-96F0 /boot/efi vfat defaults 0 1` — the **USB stick's** ESP
+(or the ESP visible during install), not the NVMe ESP (`5286-E71D`). Effect: GRUB files
+could land on the stick, and /boot/efi disappeared without the stick.
+
+Fix:
+```bash
+sudo sed -i 's/UUID=5D7A-96F0/UUID=5286-E71D/' /etc/fstab
+sudo umount /boot/efi && sudo mount /boot/efi    # now /dev/nvme0n1p10
+```
+
+Also discovered: `/boot/efi` FAT was dirty ("Volume was not properly unmounted"),
+harmless but worth an `fsck.vfat` at some point.
+
+### 3.3 ESP is only 64 MB — too small for the fwupd QSPI capsule
+
+`apt dist-upgrade` to 39.2.2 fails at `nvidia-l4t-bootloader` (and leaves
+`nvidia-l4t-bsp` unconfigured):
+```
+INFO. Enable fwupd no-esp-backup quirk for bf0d4599-20d4-414e-b2c5-3595b1cda402.
+ERROR. fwupdtool install-blob failed.
+```
+`fwupdtool install-blob` says:
+```
+/boot/efi does not have sufficient space, required 62.9 MB, need additional 2.6 MB
+```
+The board capsule itself is only 12 MB (`/opt/ota_package/t23x/TEGRA_BL_3767_nanoe8gb_super.Cap`,
+11,924,066 bytes), but fwupd decompresses to ~62.9 MB before writing to the ESP. The
+installer creates a 64 MB ESP (63 MB usable, 5.5 MB used by GRUB) — short by ~1 MB.
+
+Workaround in progress (no repartition): use the installer stick's 512 MB ESP, which the
+firmware's `PreIsoInstaller` already used for the 39.02.00 → 39.02.01 capsule. Copy the
+39.2.2 capsule over the stick's copy, boot the stick once (`BootNext`), let PreIsoInstaller
+apply it, then finish `dpkg --configure -a`.
+
+Long-term fix: repartition to an ESP of at least 512 MB (e.g. take the space currently used
+by `recovery_alt`/`recovery-dtb_alt`/`esp_alt`, partitions 11–13, with rootfs redundancy
+level 0), then reinstall GRUB and keep both bootloaders updated.
+
+Outcome on 2026-12-21: the 39.2.2 capsule was staged through the stick's large ESP and the
+installer's PreIsoInstaller path (bumping the stick's `EFI/version` to `0x270202` +
+recomputed `EFI/ISO_ID`), accepted at the "NVIDIA QSPI Firmware Update Required" prompt,
+and flashed — the bootloader slot switched A→B, but the UEFI banner and ESRT stayed
+`39.2.1`/`0x270201`, and PreIsoInstaller hit its "Capsule staged 5 times but version not
+bumped" guard. The capsule does contain `0x270202` stamps, so the firmware update itself
+does not take on this board/ESP combination. To finish the package upgrade, the documented
+skip marker was used:
+
+```bash
+sudo mkdir -p /opt/nvidia/l4t-packages
+sudo touch /opt/nvidia/l4t-packages/.nv-l4t-disable-boot-fw-update-in-preinstall
+sudo dpkg --configure -a
+```
+
+Both `nvidia-l4t-bootloader` and `nvidia-l4t-bsp` then configured cleanly at 39.2.2, with
+the QSPI firmware remaining at 39.02.01. Revisit the firmware update only after enlarging
+the ESP, or by booting a genuine 39.2.2 ISO (not available at the time), and always keep the
+GRUB boot files and a recovery stick.
+
+Stick artifacts: the original `EFI/version` and `EFI/ISO_ID` were backed up to
+`/root/stick-version.bak` and `/root/stick-ISO_ID.bak` on the Jetson. Restore them before
+booting the stick again, otherwise PreIsoInstaller will retry the capsule and halt on the
+boot-loop guard.
+
+### 3.4 nv-oobe only listens on the USB device-mode port
+
+`nv-oobe.service` runs `/etc/systemd/nv-oobe.sh`, which reads the OOBE UART from
+`/etc/nv-oem-config.conf`:
+```
+nv-oem-config-uart-port=ttyGS0
+```
+With no host attached to the Jetson USB device port, the OOBE waits forever on
+`/dev/ttyGS0` (systemd shows `Job nv-oobe.service/start running (… / no limit)`), and the
+normal serial console never reaches a login prompt.
+
+Fix (used to complete the official OOBE on the STLink UART):
+```bash
+sudo sed -i 's/^nv-oem-config-uart-port=.*/nv-oem-config-uart-port=ttyTCU0/' /etc/nv-oem-config.conf
+sudo reboot
+```
+OOBE then ran on `ttyTCU0`: license → language → locale (US) → timezone → UTC question →
+full name `enochroot` → username `enochroot` → password `jetson` (weak password accepted)
+→ network interface → hostname `jetson` → install/cloud-init.
+
+Caveats: the OOBE chose a US timezone; it was corrected to `Asia/Ho_Chi_Minh` afterwards
+(`sudo timedatectl set-timezone Asia/Ho_Chi_Minh`).
+
+### 3.5 modprobe tpm_ftpm hangs in OP-TEE (boot/shutdown delay)
+
+`modprobe --ignore-install tpm_ftpm` goes to `D` state:
+```
+optee_notif_wait+0x198/0x1b0
+optee_rpc_cmd …
+```
+This blocks `nv-tee-supplicant.service`, delaying boot and shutdown by minutes
+(systemd job timeouts 1m33s → 3m03s → …).
+
+Mitigation applied:
+```bash
+echo 'blacklist tpm_ftpm' | sudo tee /etc/modprobe.d/blacklist-tpm-ftpm.conf
+sudo systemctl mask nv-ftpm-device-provision.service
+```
+(Verify after the capsule update/reboot; if the hang persists, also check
+`nv-ftpm-device-provision` in `/etc/systemd/system/multi-user.target.wants`.)
+
+Also seen (benign, OOBE leftovers): `dnsmasq.service`, `isc-dhcp-server.service`,
+`isc-dhcp-server6.service` failed. They only matter if `l4tbr0`/USB device-mode DHCP is
+wanted.
+
+## 4. Current boot configuration (for recovery)
+
+- Serial console: `ttyTCU0`, 115200 8N1 (STLink VCP). **Important:** the STLink VCP only
+  delivers data with DTR/RTS **low**; with them high the port is silent.
+- GRUB menu (10 s timeout) on `ttyTCU0`; entry `Jetson Linux` boots
+  `root=PARTUUID=03728467-…`.
+- If GRUB is broken: boot the r39.2.1 stick, press `c`, then:
+  ```
+  set root=(hd1,gpt1)
+  linux /boot/Image root=PARTUUID=03728467-323f-4282-b759-66bfdccca9b5 rw rootwait rootfstype=ext4 console=ttyTCU0,115200 mminit_loglevel=4 efi=runtime
+  initrd /boot/initrd
+  boot
+  ```
+- Recovery initrd shell (only with L4TLauncher active, i.e. `Backup_BOOTAA64.efi` restored):
+  `Press [ENTER] to start bash in 30 seconds…` → `bash-5.1#`; mount rootfs:
+  `mount /dev/nvme0n1p1 /x` (NVMe modules are loaded by that initrd).
+- UEFI variables: GUID `781e084c-a330-417c-b678-38e696380cb9`; efivarfs write format is
+  4-byte attributes `07 00 00 00` + value.
+
+## 5. Remaining work
+
+1. Restore data from the 256 GB exFAT drive (drive must be attached; keep models excluded):
+   ```bash
+   sudo mkdir -p /mnt/usb256
+   sudo mount /dev/sdX1 /mnt/usb256        # exFAT; check `lsblk`
+   cd /mnt/usb256/jetson-backup-20261221
+   sudo tar -xpf home.tar       -C /
+   sudo tar -xpf opt-gemma.tar  -C /
+   sudo tar -xpf usr-local.tar  -C /
+   sudo tar -xpf var-state.tar  -C /
+   # system.tar only for selected /etc + /root files, review before extracting
+   ```
+2. Reinstall models/debs/snaps listed in `metadata.txt`, then append
+   `jetson-upgrade-notes-append.md` notes to this document.
+3. Optional hardening: enlarge ESP (§3.3), fsck the ESP, review the failed OOBE DHCP
+   services, decide whether to keep GDM/graphical target on a headless box, and restore the
+   stick's `EFI/version`/`EFI/ISO_ID` backups before ever booting it again.
+
+The QSPI firmware stays at 39.02.01 by design of the skip marker; rootfs/kernel/userspace
+are fully 39.2.2.
+
+## 6. Backups
+
+On the 256 GB exFAT drive (`/mnt/usb256/jetson-backup-20261221/`):
+
+| File | Content |
+|---|---|
+| `home.tar` | `/home` (20.1 GB) |
+| `opt-gemma.tar` | `/opt/jetson-gemma4-assistant`, models excluded (816 MB) |
+| `usr-local.tar` | `/usr/local` (5.2 GB) |
+| `system.tar` | `/etc`, `/root` and selected system files (210 MB) |
+| `var-state.tar` | `/var` state (266 KB) |
+| `esp.tar` | old ESP contents (64 MB) |
+| `SHA256SUMS`, `metadata.txt`, `README.txt` | integrity + inventory |
+
+Model weights and caches were intentionally excluded from the backup.
+
+## 7. Data restore (completed 2026-12-21)
+
+The 256 GB exFAT drive was mounted read-only at `/mnt/usb256` and restored with
+`tar -xpf` directly to `/`, in this order:
+
+| Archive | Restored | Notes |
+|---|---|---|
+| `home.tar` | `/home/enochroot` | 19 GB; ownership already `enochroot:enochroot` (uid/gid 1000) |
+| `opt-gemma.tar` | `/opt/jetson-gemma4-assistant` | 779 MB, models excluded by design |
+| `usr-local.tar` | `/usr/local` | 4.9 GB incl. CUDA 13.2 toolchain |
+| `var-state.tar` | `/var/lib/tailscale` | Tailscale state only; tailscale package not yet installed |
+| `system.tar` | `/root` only | merged; old `/etc` deliberately NOT extracted |
+
+`system.tar` was **not** extracted over `/etc`: it contains the installer-bugged fstab
+(`UUID=5D7A-96F0`), the old GRUB defaults, old `nv-oem-config.conf` (`ttyGS0`), host keys and
+timezone. After restore the critical files were re-verified unchanged:
+
+```text
+/etc/fstab                          UUID=5286-E71D /boot/efi (NVMe ESP)
+/etc/nv-oem-config.conf             nv-oem-config-uart-port=ttyTCU0
+timedatectl                         Asia/Ho_Chi_Minh (+07)
+/boot/grub/grub.cfg                 Jetson Linux entry present
+nvidia-l4t-bootloader / -bsp        ii, 39.2.2
+```
+
+Post-restore fixes:
+
+- `home.tar` replaced `~/.ssh/authorized_keys` with an old key set; the fresh key was
+  re-appended from `/root/pre-restore/authorized_keys` and verified with
+  `ssh -o IdentitiesOnly=yes`.
+- `/etc/alternatives/cuda` was dangling on the fresh image; recreated:
+  `sudo ln -sfn /usr/local/cuda-13 /etc/alternatives/cuda`
+  (`/usr/local/cuda-13` → `/etc/alternatives/cuda-13` → `/usr/local/cuda-13.2`).
+  `nvcc` now reports V13.2.86.
+- Restored user systemd units (will start on graphical login):
+  `hermes-gateway.service`, `paseo.service`, `sync-wiki.service`/`.timer`,
+  `com.zhipu.zcode.server.<id>.service`; `~/.hermes/hermes-agent/.hermes/bin/hermes` exists.
+- The backup drive was unmounted after restore (`umount /mnt/usb256`).
+- OpenCode was not installed on the fresh rootfs. Reinstalled the version found in the
+  restored logs (1.18.32, `curl -fsSL https://opencode.ai/install | bash -s -- --version 1.18.32`),
+  symlinked for all shells:
+  `sudo ln -sfn /home/enochroot/.opencode/bin/opencode /usr/local/bin/opencode`.
+  Restored data: `~/.config/opencode` (opencode.jsonc, node_modules),
+  `~/.local/share/opencode/opencode.db` (47 MB sessions DB), `auth.json`, `storage/`,
+  `snapshot/`, `repos/`, `~/.cache/opencode`. A pre-upgrade copy of the DB was kept as
+  `~/.local/share/opencode/opencode.db.pre-20261221` (plus the pre-existing `opencode.db.bak`).
+
+
+Still missing by design: model weights (excluded from `opt-gemma.tar`), the `tailscale`
+package (state only was saved), and any packages that were only present in the old rootfs
+(see `metadata.txt` for the recorded list).
+
+## 8. Qwen4-35B-A3B / Nano-Engine trial (2026-12-22)
+
+Full report: `jetson-qwen4-nano-engine-report.md` (on the Jetson; copy in the stick's
+`qwen4-offline/` folder). Condensed:
+
+- Offline package `qwen4-offline/` (29 GB) on the 256 GB stick → unmounted during reboot,
+  remounted at `/mnt/usb256`; both GGUF SHA-256 OK.
+- Installer bugs fixed in a copy (`~/qwen4-offline-fixed/`, stick untouched):
+  1. `avail_of(): df -PB1 --output=avail` → coreutils 9.4 rejects `-P` with `--output`;
+     fixed to `df -B1 --output=avail`.
+  2. `copy_gguf(): local name="$1" expected="$2" src="$GGUF_SRC/$name" dst="$GGUF_DST/$name"`
+     → bash 5.2 under `set -u`: `name: unbound variable`; split into separate `local` lines.
+- Prep: `nvpmodel -m 2 --force` → reboot into MAXN_SUPER, `jetson_clocks`; already
+  `multi-user.target`, no swap.
+- Install OK: `~/Nano-Engine` built; `~/models/qwen4/qwen4_fixed.bin` 2.6 GiB (30.95 s) +
+  `qwen4_experts.bin` 15.453 GiB (41 layers × 256 experts, 252.08 s) — total 283.08 s.
+  Both GGUFs copied to `~/Downloads` (kept; Shard 2 must stay for PLE streaming).
+  Disk: 85 GiB used / 25 GiB free.
+- Server: `qwen4_cli --serve --host 0.0.0.0 --port 8080 --ctx 65536 --kv q8 --batch 1024
+  --mtp 1 --exp-min-ratio 0.25` → `http://192.168.8.233:8080/v1` (no firewall).
+  While loaded: 6.9 GiB RAM used; expert cache 2,065 MiB (13.4% of experts), KV 748 MiB.
+- Tests via LAN API (needle = code hidden at 50% depth):
+  - 2K calibration: prompt 1,989 tok, 50.07 s (44.8 tok/s prefill, 1.4 tok/s gen).
+  - 4K: prompt 3,950 tok, **323.9 s** total (18.1 tok/s prefill, 0.1 tok/s gen — first
+    request after restart) → exact reply `TANGERINE-4821-OSPREY`.
+  - 62K: stopped after ~31 min unfinished; NVMe reads observed ~375 MB/s (I/O-bound).
+- **Conclusion: functional but too slow for interactive use on Orin Nano 8GB.** Model
+  unloaded 2026-12-22 (server stopped, port 8080 free, RAM 2.3 GiB used / 5.0 GiB
+  available). No GGUF deleted. Restart command and file list are in the report.
+
+## 9. Gemma 4 E4B QAT restored (2026-12-23)
+
+- `opt-gemma.tar` restored `/opt/jetson-gemma4-assistant/` binaries only; its `models/`
+  directory was excluded from the backup. Re-downloaded from HF
+  `unsloth/gemma-4-E4B-it-qat-GGUF` into `/opt/jetson-gemma4-assistant/models/`:
+  - `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` — 4,215,695,776 B; SHA-256
+    `df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3` OK
+  - `mmproj-BF16.gguf` — 991,552,320 B; SHA-256
+    `7c9bafa27f82d658eda805c1d82ef62bb0368e1ff75f64f77de58ad318beaaf9` OK
+  - Disk after download: 90 GiB used / 20 GiB free.
+- Service `/etc/systemd/system/gemma4-llama.service` (enabled, active):
+  `bin-turboquant/llama-server -m .../gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf
+  --mmproj .../mmproj-BF16.gguf --host 0.0.0.0 --port 8089 -ngl auto -c 131072 -np 1
+  --jinja --tools all --cache-ram 0 --no-cache-prompt --no-cache-idle-slots
+  -ctk turbo3 -ctv turbo3`, env
+  `LD_LIBRARY_PATH=/opt/jetson-gemma4-assistant/bin-turboquant:/usr/local/cuda-13.2/targets/sbsa-linux/lib`
+  (JetPack 7.2 does not have CUDA runtime in ldconfig; the old baseline `bin/llama-server`
+  CUDA 12 build won't start without `libcudart.so.12`).
+- API `http://192.168.8.233:8089/v1`; `/health` ok; `/v1/models` lists
+  `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` (capabilities completion + multimodal, n_ctx 131072).
+  Startup ~24 s incl. warmup; journal shows `loaded multimodal model ... mmproj-BF16.gguf`.
+- Tests: LAN text "Reply with just: ok" → `ok`, 24.8 tok/s gen; vision test (PNG red
+  circle) → `Red` (123 thinking tokens, 12.1 s). Loaded RAM: 6.0 GiB used / 1.3 GiB
+  available (RSS 5.2 GiB). No warnings/errors. Qwen4 remains unloaded (port 8080 free).
+- **Qwen4 GGUFs removed 2026-12-23** from `~/Downloads/` (both shards, ~28.8 GiB);
+  packed `~/models/qwen4/` (19 GiB) removed the same day; root disk now 43 GiB used /
+  67 GiB free. Stick `/mnt/usb256/qwen4-offline/` (29 GiB incl. both GGUFs) also removed
+  2026-12-23 (stick now 196G used / 38G free). Only small leftovers kept: `~/Nano-Engine`,
+  `~/qwen4-offline-fixed`, `~/nano-test`, logs, and `jetson-backup-20261221/` on the stick.
+
+## 10. Connecting from the Windows host (schra)
+
+Quick reference (full copy: `C:\Users\schra\jetson\CONNECTION.md`):
+
+- `ssh jetson` — host alias in `C:\Users\schra\.ssh\config`
+  (`Host 192.168.8.233 jetson`, `User enochroot`, `IdentityFile C:/Users/schra/.ssh/jetson`,
+  `IdentitiesOnly yes`).
+- Jetson: `192.168.8.233` (DHCP, `enP8p1s0`, MAC `3c:6d:66:1e:a7:b7`), port 22, hostname
+  `jetson`, user `enochroot`, password `jetson`; key ED25519 fingerprint
+  `SHA256:jDj+xdSuZ0R3qabuuGFAHmD8cc2p+2rF77vsKUOgMCo`.
+- Windows host LAN IP `192.168.8.218`. known_hosts updated 2026-12-21 for the new rootfs
+  (backup `known_hosts.bak-20261221`); reset with `ssh-keygen -R 192.168.8.233` if needed.
+- `scp file jetson:~/` works; `ssh -o BatchMode=yes jetson '<cmd>'` for scripts.
+- From PowerShell use `curl.exe` (not `curl`) for `http://192.168.8.233:8089/...`.
+- Gemma 4 E4B QAT API `http://192.168.8.233:8089/v1` (systemd `gemma4-llama.service`,
+  enabled); SSH 22 open, no firewall. Port 8080 unused (Qwen4 removed).
+- 256 GB stick unmounted; remount:
+  `ssh jetson 'echo jetson | sudo -S mount -t exfat -o uid=1000,gid=1000,umask=022 /dev/sda1 /mnt/usb256'`.
+
