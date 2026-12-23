@@ -283,6 +283,7 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
 - CLI: `python3 -m app.memory --persons [--unnamed]`, `--purge --unnamed --yes` deletes only NULL-name
   persons and events whose `speaker_id` references them (manual only; `--purge --yes` still purges everything).
 - Revert: `ENABLE_PRESENCE=0` (VAD-only; no ONNX models loaded) or `git revert`.
+- 30-min soak (Dec 24 2026): 57 samples, 3 scheduled restarts (all chat/cosmos HTTP 200), available 1084-1558 MiB, main RSS 308-361 MB, threads 41-48 (last 41), fds 26-29 (last 26), 0 log errors/OOM; live users produced 12 greetings, 2 new persons, 24 new events, and one real A2.5 follow-up (greeting -> 12 s silence -> follow-up -> user replied). Log: `~/soak_a2.log`.
 - Live validation (Dec 24 2026): face detected on real camera frames (score 1.0, cross-frame face cosine
   0.95-0.97; real speech same-speaker voice cosine 0.70/0.82 vs ~-0.05 for different speakers). Live service
   triggered on the real visitor, created person #1 + look description; the user's live utterance
@@ -307,8 +308,8 @@ after restart). Set `MEMORY_DB=0` to disable.
 ## Notes
 
 - zram is currently **disabled** on the Jetson (Swap 0B); steady-state available memory with CUDA
-  Whisper + Cosmos `-c 4096` is ~1.5-1.8 GiB (with A2 presence/voice models loaded: ~1.57 GiB measured).
-  Avoid loading extra models concurrently; see troubleshooting in the docs.
+  Whisper + Cosmos `-c 4096` is ~1.5-1.8 GiB (with A2 presence/voice models loaded: 30-min soak min 1084 /
+  avg 1408 / max 1558 MiB, idle 1608 MiB; 0 OOM). Avoid loading extra models concurrently; see troubleshooting in the docs.
 - Re-enable zram instructions are in `docs/Web-Vision-Chat-Documentation.md` §5.
 - Camera frames are JPEG q70 (was q80; measured live WS average 36,992 → 27,344 bytes, −26%) in both audio and minimal chats.
 - Cosmos VLM runs `-ngl 999 -c 4096 --image-min-tokens 512` (~2.0 GiB available with CUDA Whisper worker + TTS loaded).

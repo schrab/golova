@@ -282,6 +282,22 @@ Different speakers (WeSpeaker test wavs) scored −0.05; synthetic chirp vs tone
 
 **During-STT memory (live, Dec 24 2026):** the same 60 s mic-tap window sampled `/proc/meminfo` every 0.1 s (607 samples) while the live service was running with presence + face/voice models loaded and the CUDA STT worker resident. Live service processed "Hello, what's my name?" during the tap (event 46). Measured `MemAvailable`: whole capture minimum **1463.6 MiB**; speech window minimum 1463.6 MiB; after speech end + 3 s (VAD tail + CUDA STT + VLM start) minimum **1474.2 MiB**; pre-speech ~1481 MiB. During-STT available is therefore **~1.44 GiB (1474 MiB)**, comfortably above the 800 MiB gate. Idle soak samples over the same period were 1481–1497 MiB (available fluctuates ~1.45–1.60 GiB with live VLM/TTS/CT2 use). Soak results: see §4 below / `~/soak_a2.log`.
 
+**30-minute A2 presence soak (Dec 24 2026):** unattended `~/soak_a2.sh` sampled the live service every 30 s for 1800 s (57 samples; log `~/soak_a2.log`, 17,149 B) and restarted the chat service at elapsed 615 s / 1226 s / 1682 s (three return-visit/trigger cycles; all `chat_http=200` after 8 s).
+
+| Metric | Min | Avg | Max | First → Last | Notes |
+|---|---|---|---|---|---|
+| Available memory (MiB) | **1084** | 1407.7 | 1558 | 1485 → 1458 | all 57 samples > 800 MiB gate, even during live use |
+| Main process RSS (MB) | 308 | 320.5 | 361 | 311 → 312 | includes ONNX face/voice sessions; no upward trend/leak |
+| CUDA STT worker RSS (MB) | 1554 | 1558.1 | 1562 | 1556 → 1556 | stable |
+| Piper worker RSS (MB) | 192 | 264.1 | 347 | 253 → 240 | load-dependent |
+| llama-server RSS (MB) | 3452 | 3456.0 | 3462 | 3462 → 3459 | stable |
+| Main threads | 41 | 42.4 | 48 | 41 → 41 | transient +7 max, returns to baseline (no thread leak) |
+| Main fds | 26 | 26.7 | 29 | 26 → 26 | stable |
+| Persons / Events | — | — | — | 1 → 3 / 45 → 69 | live exhibition use enrolled #2 (Golov) and #3 (unnamed), both with voice embeddings |
+| Presence greetings | — | — | — | 1 → 12 | real trigger/return cycles during soak |
+
+Health/errors: `chat_http=200` and `cosmos_http=200` in **all 57 samples**; `log_errors=0` and `oom=0` in all samples (dmesg OOM count 0); no `[presence] loop error`, description error, VLM error, traceback, or duplicate-face warning in the log. The three scheduled restarts loaded the latest code (final process started 05:12:24 on commit `5f02f63`). Live A2.5 re-engagement fired during the soak after the final restart: `[presence] greeting person=#1 ... met=11` then, after the silent window, `[presence] follow-up person=#1 en="Hm, so you're shirtless in this room—any discomfort or just a style choice?…"`; the user replied ("Let's start with the matrix.") which was logged as event 70 with `speaker_id=1` and answered with the Alexander context. No memory/thread/fd growth over 30 min; A2 gates hold at ≥800 MiB, OOM 0, HTTP 200.
+
 **Live trigger-and-return cycle (real service, real camera, real user):**
 1. First service start with `ENABLE_PRESENCE=1` (04:34): face detected on the live frame → person #1 created, `name_asked=1`; user spoke live "Hello, my name is Alexander" → event 41 logged with `speaker_id=1`, live name learned as **Alexander**, 256-d voice embedding enrolled; async description stored (trailing connector trimmed to "A man with a shaved head and a mustache, wearing a red flag"). Greeting VLM calls are visible in `journalctl -u cosmos-llama` (~1.9 s each at 512 image tokens).
 2. Service restart/return visit (04:36): presence logged `[presence] greeting person=#1 new=False name=Alexander met=2 en="Hello, I see you've stopped in front of me. I notice a red flag with a yellow star…"`; shown system prompt included `Speaking with Alexander (met 2x)` + stored look description; `encounter_count=2`. (Afterward the live user said "Good evening, I'm Dispatcher" → event 42 with `speaker_id=1`, name stayed Alexander because "I'm X" is not in the regex phrase list; VLM fallback only runs for "name/call/имя" attempts — a possible future regex extension.)
@@ -503,7 +519,7 @@ sudo systemctl enable --now zramswap
 ### Memory budget (measured, all components running)
 ```
 With A2 presence (face models loaded + lazy WeSpeaker voice embedder loaded), all resident:
-Mem: 7.3Gi total, ~5.7Gi used, ~1.57Gi available (1608 MiB measured Dec 24 2026)
+Mem: 7.3Gi total, ~5.7-6.0Gi used, ~1.4-1.6Gi available (30-min soak: min 1084 / avg 1408 / max 1558 MiB; idle 1608 MiB)
 Swap: 0B (zram disabled)
 ```
 Process RSS (A2 live): `llama-server` 3452 MB (`-ngl 999 -c 4096 --image-min-tokens 512`), CUDA STT worker `stt_cuda_worker.py` 1567 MB, Piper worker 246 MB, audio chat main process 313 MB (now includes UltraFace + InsightFace ONNX sessions + lazily loaded WeSpeaker ResNet34; ~80-100 MB more than pre-A2), CPU CT2 translator loads lazily (~0.3-0.4 GB on first translation). Earlier pre-A2 idle with CUDA worker + Cosmos was ~1.5-1.9 GiB available.
@@ -710,6 +726,7 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 - **Remote:** `git@github.com:schrab/golova.git` (HTTPS: `https://github.com/schrab/golova.git`), branch `main`
 - **Auth:** repo-local `core.sshCommand = ssh -i /home/enochroot/.ssh/id_ed25519_enticore -o IdentitiesOnly=yes` (the default key authenticates as a different account; the enticore key authenticates as `schrab`)
 - **Committed:** sources, app modules, configs, UI, launchers, scripts (`download_models.py`, `smoke_test.py`, tests), docs, deploy unit template, voice `.onnx.json`. **Not committed** (see `.gitignore`): `voices/*.onnx` (63 MB), `models/` (A2 ONNX models, ~41 MB), Whisper/CT2 model caches under `~/models` and `~/.cache/huggingface`, `__pycache__`, logs, backups.
+- **Soak evidence:** `~/soak_a2.log` (30-min A2 soak, 57 samples, 3 scheduled restarts, 0 errors/OOM, available 1084-1558 MiB).
 - **Large models at runtime:**
   - `~/models/Cosmos-Reason2-2B-GGUF/` (VLM GGUF + mmproj) — not downloaded by the script; see `deploy/cosmos-llama.service`
   - `~/models/ct2/opus-mt-en-ru/` (82 MB) — `python3 scripts/download_models.py`
