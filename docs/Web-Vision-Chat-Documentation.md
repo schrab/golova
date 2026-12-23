@@ -213,10 +213,10 @@ sudo systemctl enable --now zramswap
 
 ### Memory budget (measured, all components running)
 ```
-Mem: 7.3Gi total, ~5.5Gi used, ~1.8Gi available
-Swap: 0B (zram disabled; steady state after restart: 5.5Gi used / 1.8Gi available)
+Mem: 7.3Gi total, ~5.5-6.1Gi used, ~1.4-2.0Gi available (≈1.9Gi after cold restart; ≈1.4Gi after warmup + live queries)
+Swap: 0B (zram disabled)
 ```
-Process RSS: `llama-server` ~4.26 GB; audio chat (Whisper small int8 + CT2 translator) ~650 MB; Piper worker ~135 MB.
+Process RSS: `llama-server` ~4.26 GB; audio chat (Whisper small int8 + CT2 translator, post-warmup + live queries) ~1.1 GB; Piper worker ~0.3 GB.
 
 **Memory gates after each phase:** available >= 500 MiB, `curl :8090/health` = 200, no real OOM-killer entries in `dmesg` (the boot line about `systemd-oomd.socket` being skipped is not an OOM event). All passed.
 
