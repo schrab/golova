@@ -250,13 +250,24 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 | Command | Result |
 |---|---|
 | `python3 scripts/test_recognition.py` | **5/5 PASS** — detector blank frame returns []; embedder same=1.0000 diff=0.2247; voice embedder same=1.0000 diff=0.2166; pick_best filters small/low-score and picks central large; cosine sanity |
-| `python3 scripts/test_presence.py` | **9/9 PASS** — sustained 3 s triggers once; present <3 s no trigger; absent >5 s resets and re-triggers; busy skip then trigger; matched face increments encounter; new face creates row with first_seen; near-face (cos ~0.4) duplicate logged; current_person_id set/cleared; ru greeting translation; threaded run triggers once; 12 repeated new-person triggers spawn 12 async descriptions with all workers exiting (no thread leak); name regex (my name/I'm X/I am X/This is X/X here/me X/Russian) + VLM fallback rejects non-names |
+| `python3 scripts/test_presence.py` | **16/16 PASS** — sustained 3 s triggers once; present <3 s no trigger; absent >5 s resets and re-triggers; busy skip then trigger; matched face increments encounter; new face creates row with first_seen; near-face (cos ~0.4) duplicate logged; current_person_id set/cleared; ru greeting translation; threaded run triggers once; 12 repeated new-person triggers spawn 12 async descriptions with all workers exiting (no thread leak); A2.5 follow-up: silent ≥12 s fires once, MAX=1 stops further, utterance before timeout delays, utterance after follow-up resets budget, face-absent clears follow-up state, busy skips then fires, follow-up prompt includes previous greeting; name regex (my name/I'm X/I am X/This is X/X here/me X/Russian) + VLM fallback rejects non-names |
 | `python3 scripts/test_memory.py` | **12/12 PASS** — previous 9 + persons schema/CRUD/find/purge_unnamed + embedding round-trip + prompt branches/budget (332/337) + process_utterance voice enrollment/name/VLM fallback/speaker_id/busy clean-up |
 | `python3 scripts/test_streaming.py` / `test_stt_config.py` | 4/4 PASS / PASS (unchanged) |
 | `STT_DEVICE=cuda python3 scripts/smoke_test.py` | **6/6 PASS** — includes `a2_presence_assets` (face detector blank, voice embedder loads, persons columns, launcher ENABLE_PRESENCE default 1) |
 | `GOLOVA_MODELS_DIR=/tmp/a2_dl_test python3 scripts/download_models.py` | downloads UltraFace (1,121,822 B), extracts w600k_mbf (13,616,099 B), downloads WeSpeaker (26,534,127 B); SHA256 matches the live models; idempotent skip on live dir |
 
 **Real integration (temp DB, service stopped, Cosmos :8090 live, CUDA Whisper, real Piper synth, real VLM):** Russian audio "Меня зовут Иван. Что ты видишь на камере?" → Whisper translate "My name is Ivan. …" → VLM → RU answer; E2E 4.5 s; person row got voice embedding (256,) and name **Ivan**; event logged with `speaker_id=1`; prompt included the returning-visitor line + name hint; real `DescriptionWorker` produced "A man with short, light-colored hair and a beard, looking directly at the camera with" in 1.89 s; return-visit `PresenceLoop._trigger` greeting system prompt contained `Speaking with Ivan (met 2x). You remember them as: …`, spoke Russian via recording TTS, paused/resumed mic once; reopen persisted. `A2_INTEGRATION_OK`.
+
+**A2.5 silent-person re-engagement (Dec 24 2026):** A2's presence trigger is one-shot for the whole visit; if a visitor stops, gets greeted and stays silent, the host now asks one short follow-up from a different angle instead of standing silent until they leave.
+
+- **State (on `RuntimeState`, under `lock`):** `greeting_finished_at`, `last_utterance_at`, `follow_up_count`, `last_greeting_en`. `PresenceLoop` gets optional `silent_timeout_secs`, `max_follow_ups`, and `clock` (defaults `SILENT_TIMEOUT_SECS=12.0`, `MAX_FOLLOW_UPS=1`, `time.monotonic`).
+- **Lifecycle:** greeting/description/name_asked finish → after greeting TTS stops and mic resumes, `greeting_finished_at = clock()` and `last_greeting_en = <greeting EN>`. Each poll (`PRESENCE_POLL_SECS`, 2.5 s) while `triggered` and face is present: if not `pipeline_busy` and `now - max(greeting_finished_at, last_utterance_at or 0) >= SILENT_TIMEOUT_SECS` and `follow_up_count < MAX_FOLLOW_UPS`, fire **one** follow-up. `MAX_FOLLOW_UPS=1` → greeting → 12 s silence → follow-up 1 → stop until the visitor speaks or leaves; `MAX_FOLLOW_UPS=2` gives a second window after another 12 s (not default: risks pestering).
+- **Follow-up prompt:** reuses `_generate_and_speak()` (VLM → optional `tr_en2ru_safe` → Piper TTS → mic pause/resume) and the same person-aware system prompt; user prompt: *"The visitor hasn't replied to your previous question ('{last_greeting_en}'). Ask one short curious question from a different angle — about themselves, something you notice in the frame, or the space around you. Don't repeat the previous question."* Passing `last_greeting_en` prevents the VLM from re-asking the same question. After it fires: `follow_up_count += 1`, `greeting_finished_at = clock()`, `last_greeting_en = <follow-up EN>` (so a second window avoids repeating the follow-up too). No new models, threads, or pipeline components.
+- **Resets:** `process_utterance()` completion (in its `finally`) sets `runtime_state.last_utterance_at = time.monotonic()` and `follow_up_count = 0` — a visitor who replies before 12 s gets no follow-up at 12 s; after a follow-up, a reply resets the budget for a fresh silent window. Face absent ≥ `PRESENCE_ABSENT_RESET_SECS` (5 s) clears `current_person_id`, `greeting_finished_at`, `last_utterance_at`, `follow_up_count=0`, `last_greeting_en=None`, `triggered=False`. If `pipeline_busy` is set during the silent window (utterance or summary), the follow-up is skipped and fires on the next poll after busy clears. A new face/person is handled by the existing `pick_best`/single-trigger policy; no re-greeting.
+- **Env:** `SILENT_TIMEOUT_SECS` (12.0) and `MAX_FOLLOW_UPS` (1), exported by `scripts/start_minimal_audio.sh`. Why 12 s: ~2–3 s TTS + time for a person to register the host and decide to answer; 8 s risks cutting off a hesitant speaker, 20 s lets the moment pass.
+- **Tests:** `test_presence.py` now 16/16 PASS — new cases: silent ≥12 s fires exactly one follow-up; MAX=1 stops further silence windows; utterance before timeout delays follow-up by 12 s from the utterance; utterance after a follow-up resets budget and allows a new follow-up; face absent >5 s resets all follow-up fields; `pipeline_busy` skips then fires after clear; follow-up prompt contains the previous greeting and "different angle"/"Don't repeat"; `test_memory.py` `process_utterance` checks `last_utterance_at` set and `follow_up_count` reset.
+- **Real-VLM check:** `A25_INTEGRATION_OK` — saved live frame + real Cosmos VLM + real CT2 RU translation + recording TTS: greeting → fake clock +12.1 s → one follow-up; prompt contained the full previous greeting; TTS spoke both (RU); mic pause/resume ×2; `follow_up_count=1`; +25 s more → no second follow-up; `pipeline_busy` clear.
+- **Memory impact:** none (same VLM/TTS/translate path, no new models/threads). Live service soak continues in parallel; service restart loads A2.5 (see soak notes).
 
 **Voice-only return-visit validation (Dec 24 2026):** with person #1 (Alexander) already enrolled from a live utterance, a 60 s concurrent mic tap (`parecord` on the raw USB source while the service ran) captured the real user's return speech; no face data was used for the embedding comparison. `VoiceEmbedder` embeddings vs the stored `persons.voice_embedding` (256-d):
 
@@ -308,6 +319,8 @@ export ENABLE_PRESENCE="${ENABLE_PRESENCE:-1}"
 export PRESENCE_SUSTAINED_SECS="${PRESENCE_SUSTAINED_SECS:-3.0}"
 export PRESENCE_ABSENT_RESET_SECS="${PRESENCE_ABSENT_RESET_SECS:-5.0}"
 export PRESENCE_POLL_SECS="${PRESENCE_POLL_SECS:-2.5}"
+export SILENT_TIMEOUT_SECS="${SILENT_TIMEOUT_SECS:-12.0}"
+export MAX_FOLLOW_UPS="${MAX_FOLLOW_UPS:-1}"
 export FACE_MATCH_THRESHOLD="${FACE_MATCH_THRESHOLD:-0.5}"
 export VOICE_MATCH_THRESHOLD="${VOICE_MATCH_THRESHOLD:-0.55}"
 export VOICE_ENROLL_MIN_DURATION="${VOICE_ENROLL_MIN_DURATION:-1.5}"
@@ -346,6 +359,8 @@ tail -20 ~/run_web_vision_chat_audio.log
 | `PRESENCE_SUSTAINED_SECS` | `3.0` | sustained face duration before greeting |
 | `PRESENCE_ABSENT_RESET_SECS` | `5.0` | face-absent duration before reset / next visitor |
 | `PRESENCE_POLL_SECS` | `2.5` | presence camera poll cadence |
+| `SILENT_TIMEOUT_SECS` | `12.0` | silence (from last system speech or user utterance) before re-engagement follow-up |
+| `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (1 = one retry, then stop until they speak or leave) |
 | `FACE_MATCH_THRESHOLD` | `0.5` | cosine similarity for matching a face embedding |
 | `VOICE_MATCH_THRESHOLD` | `0.55` | cosine similarity for matching a voice embedding (real return utterances 0.575–0.668; different speakers ~−0.05) |
 | `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance duration for voice enrollment (seconds) |
@@ -512,7 +527,7 @@ Process RSS (A2 live): `llama-server` 3452 MB (`-ngl 999 -c 4096 --image-min-tok
 | `~/golova/app/recognition.py` | ONNX face detector/embedder + WeSpeaker voice embedder + pure NumPy Kaldi fbank (`FaceRecognizer`, `VoiceEmbedder`, `compute_fbank`) |
 | `~/golova/app/presence.py` | `PresenceLoop`, `RuntimeState`, `DescriptionWorker`, name regex/VLM extraction |
 | `~/golova/scripts/test_recognition.py` | Offline A2 ONNX recognition tests (5 cases) |
-| `~/golova/scripts/test_presence.py` | Offline A2 presence/enrollment/name tests with mocked camera/VLM (9 cases) |
+| `~/golova/scripts/test_presence.py` | Offline A2 presence/enrollment/follow-up/name tests with mocked camera/VLM (16 cases) |
 | `~/golova/models/face/version-RFB-320.onnx` | UltraFace RFB-320 face detector (1.1 MB, gitignored) |
 | `~/golova/models/face/w600k_mbf.onnx` | InsightFace MobileFaceNet embedder (13.6 MB, 512-d, gitignored) |
 | `~/golova/models/voice/wespeaker_resnet34.onnx` | WeSpeaker ResNet34 voice embedder (26.5 MB, 256-d, gitignored) |
@@ -602,7 +617,7 @@ Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russ
 ```bash
 cd ~/golova
 python3 scripts/test_recognition.py     # 5/5 offline ONNX face/voice tests
-python3 scripts/test_presence.py        # 9/9 offline presence/name tests
+python3 scripts/test_presence.py        # 16/16 offline presence/follow-up/name tests
 python3 scripts/test_memory.py          # 12/12 offline memory/persons/prompt tests
 GOLOVA_MODELS_DIR=/tmp/a2_models python3 scripts/download_models.py   # fetch A2 ONNX models (idempotent)
 python3 -m app.memory --persons --events 0        # list visitors (id, name, encounters, face/voice, look)
@@ -654,6 +669,7 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 | Live presence lines missing from log | Python stdout block-buffered when redirected | Launcher exports `PYTHONUNBUFFERED=1`; presence `log` flushes each line |
 | A2 look description looks cut mid-phrase | VLM exceeded 15 words | Stored max 15 words; trailing connectors (with/a/and…) are trimmed in `update_person_look_description`, e.g. "…wearing a red flag with a" → "…wearing a red flag" |
 | A2 name missed for "I'm Dispatcher" / "This is X" / "X here" | old regex only knew my name is / I'm called / I am / call me | Added `I'm X` / `I am X` / `This is X` / `X here` / `my name X` / `me X` patterns + fallback trigger for capitalized word after I'm/I am/This is; tests cover each form and negatives (`I am hungry`, `This is a flag`) |
+| A2.5 follow-up repeats the same question | VLM not told what it already asked | Follow-up prompt embeds `last_greeting_en` and asks for a different angle; `MAX_FOLLOW_UPS=1` limits to one retry; tune `SILENT_TIMEOUT_SECS`/`MAX_FOLLOW_UPS` |
 | A2 voice match just misses on a real return utterance | 0.6 threshold too strict for shorter/far-field speech | Default lowered to 0.55; measured real return cosines 0.575–0.668, different speakers ~−0.05; tune with `VOICE_MATCH_THRESHOLD` |
 | A2 duplicate persons from face false-negative | embedding below 0.5 creates a new row | Review log `[presence] possible duplicate face: new #id cosine=… with #old` when nearest existing cosine is 0.35–0.5; check `--persons` encounter_count=1 rows for review (no auto-merge) |
 

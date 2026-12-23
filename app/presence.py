@@ -9,11 +9,21 @@ async look-description worker. It will not re-trigger while the face stays in
 view; only after the face has been absent for FACE_ABSENT_RESET_SECS does the
 loop reset and become ready for the next visitor.
 
+A2.5 silent-person re-engagement: if the visitor stays in view and nobody has
+spoken SILENT_TIMEOUT_SECS after the system finished speaking (greeting or
+last follow-up) or after the visitor's last utterance, the loop asks one short
+follow-up question from a different angle (MAX_FOLLOW_UPS times per presence).
+The previous greeting text is included in the follow-up prompt to avoid
+repeating the same question. Any completed utterance resets the follow-up
+budget; face-absent reset clears all follow-up state.
+
 Env overrides (read at import, and overridable per PresenceLoop instance):
   ENABLE_PRESENCE=1              start the loop in run_web_vision_chat_audio.py
   PRESENCE_POLL_SECS=2.5         camera poll cadence
   PRESENCE_SUSTAINED_SECS=3.0    sustained face threshold
   PRESENCE_ABSENT_RESET_SECS=5.0 face-absent reset threshold
+  SILENT_TIMEOUT_SECS=12.0       silence before one re-engagement follow-up
+  MAX_FOLLOW_UPS=1               follow-up attempts per presence (1 = one retry)
   FACE_MATCH_THRESHOLD=0.5       cosine face match threshold (recognition.py)
   VOICE_MATCH_THRESHOLD=0.55     cosine voice match threshold (recognition.py)
   VOICE_ENROLL_MIN_DURATION=1.5  min utterance duration for voice enrollment
@@ -42,9 +52,18 @@ def _env_float(name: str, default: float) -> float:
         return float(default)
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(float(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return int(default)
+
+
 PRESENCE_POLL_SECS = _env_float("PRESENCE_POLL_SECS", 2.5)
 SUSTAINED_LOOK_SECS = _env_float("PRESENCE_SUSTAINED_SECS", 3.0)
 FACE_ABSENT_RESET_SECS = _env_float("PRESENCE_ABSENT_RESET_SECS", 5.0)
+SILENT_TIMEOUT_SECS = _env_float("SILENT_TIMEOUT_SECS", 12.0)
+MAX_FOLLOW_UPS = _env_int("MAX_FOLLOW_UPS", 1)
 
 
 class RuntimeState:
@@ -54,6 +73,10 @@ class RuntimeState:
         self.lock = threading.Lock()
         self.current_person_id: Optional[int] = None
         self.conversation_active: bool = False
+        self.greeting_finished_at: Optional[float] = None
+        self.last_utterance_at: Optional[float] = None
+        self.follow_up_count: int = 0
+        self.last_greeting_en: Optional[str] = None
 
 
 def frame_to_b64(frame, quality: int = 70) -> Optional[str]:
@@ -268,7 +291,10 @@ class PresenceLoop(threading.Thread):
         poll_secs: Optional[float] = None,
         sustained_secs: Optional[float] = None,
         absent_reset_secs: Optional[float] = None,
+        silent_timeout_secs: Optional[float] = None,
+        max_follow_ups: Optional[int] = None,
         face_threshold: Optional[float] = None,
+        clock=None,
         broadcaster=None,
         log=print,
     ):
@@ -289,7 +315,10 @@ class PresenceLoop(threading.Thread):
         self.poll_secs = PRESENCE_POLL_SECS if poll_secs is None else float(poll_secs)
         self.sustained_secs = SUSTAINED_LOOK_SECS if sustained_secs is None else float(sustained_secs)
         self.absent_reset_secs = FACE_ABSENT_RESET_SECS if absent_reset_secs is None else float(absent_reset_secs)
+        self.silent_timeout_secs = SILENT_TIMEOUT_SECS if silent_timeout_secs is None else float(silent_timeout_secs)
+        self.max_follow_ups = MAX_FOLLOW_UPS if max_follow_ups is None else int(max_follow_ups)
         self.face_threshold = FACE_MATCH_THRESHOLD if face_threshold is None else float(face_threshold)
+        self._clock = clock or time.monotonic
         self.broadcaster = broadcaster
         self._log = log
 
@@ -298,6 +327,7 @@ class PresenceLoop(threading.Thread):
         self.triggered = False
         self._desc_threads: list[DescriptionWorker] = []
         self._last_greeting = None
+        self._last_follow_up = None
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -315,7 +345,7 @@ class PresenceLoop(threading.Thread):
         while not self.stop_event.is_set():
             try:
                 frame = self._get_frame()
-                now = time.monotonic()
+                now = self._clock()
                 if frame is None:
                     self._handle_face_absent(now)
                 else:
@@ -333,13 +363,25 @@ class PresenceLoop(threading.Thread):
         self.last_face_seen = now
         if self.face_present_since is None:
             self.face_present_since = now
-        if (
-            not self.triggered
-            and now - self.face_present_since >= self.sustained_secs
-            and not self.pipeline_busy.is_set()
-        ):
-            self._trigger(face, frame, now)
-            self.triggered = True
+        if not self.triggered:
+            if now - self.face_present_since >= self.sustained_secs and not self.pipeline_busy.is_set():
+                self._trigger(face, frame, now)
+                self.triggered = True
+            return
+
+        # A2.5: face still present and post-greeting silence reached the timeout.
+        if self.pipeline_busy.is_set():
+            return
+        with self.runtime_state.lock:
+            finished = self.runtime_state.greeting_finished_at
+            last_utt = self.runtime_state.last_utterance_at
+            count = int(self.runtime_state.follow_up_count or 0)
+            last_greeting = self.runtime_state.last_greeting_en
+        if finished is None or count >= self.max_follow_ups:
+            return
+        reference = finished if last_utt is None else max(finished, last_utt)
+        if now - reference >= self.silent_timeout_secs:
+            self._send_follow_up(face, frame, now, last_greeting)
 
     def _handle_face_absent(self, now: float) -> None:
         if self.last_face_seen is not None and now - self.last_face_seen >= self.absent_reset_secs:
@@ -348,6 +390,39 @@ class PresenceLoop(threading.Thread):
             with self.runtime_state.lock:
                 self.runtime_state.current_person_id = None
                 self.runtime_state.conversation_active = False
+                self.runtime_state.greeting_finished_at = None
+                self.runtime_state.last_utterance_at = None
+                self.runtime_state.follow_up_count = 0
+                self.runtime_state.last_greeting_en = None
+
+    def _generate_and_speak(self, frame, system_prompt: str, prompt: str, *, max_tokens: int = 64, temperature: float = 0.7):
+        """Shared VLM -> optional ru translation -> Piper TTS path for greeting/follow-up."""
+        response_en = _query_vlm(
+            self.vlm,
+            prompt,
+            system_prompt=system_prompt,
+            frame=frame,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        spoken = ""
+        if response_en:
+            if self.ru_mode:
+                try:
+                    spoken = self.translator(response_en) or response_en
+                except Exception as exc:
+                    self._log(f"[trans] presence en2ru failed: {exc}; using English")
+                    spoken = response_en
+            else:
+                spoken = response_en
+            if self.tts is not None:
+                try:
+                    self.tts.speak(spoken)
+                except Exception as exc:
+                    self._log(f"[presence] TTS error: {exc}")
+            else:
+                self._log(f"[presence] (no TTS) {spoken[:160]!r}")
+        return response_en, spoken
 
     def _trigger(self, face, frame, now: float) -> None:
         if self.pipeline_busy.is_set():
@@ -393,6 +468,10 @@ class PresenceLoop(threading.Thread):
             with self.runtime_state.lock:
                 self.runtime_state.current_person_id = person_id
                 self.runtime_state.conversation_active = True
+                self.runtime_state.greeting_finished_at = None
+                self.runtime_state.last_utterance_at = None
+                self.runtime_state.follow_up_count = 0
+                self.runtime_state.last_greeting_en = None
 
             system_prompt = self.persona or ""
             if self.memory is not None and person_id is not None:
@@ -405,36 +484,18 @@ class PresenceLoop(threading.Thread):
                 "A visitor just stopped in front of you. Greet them briefly in one or two short sentences. "
                 "Ask the visitor one light question about themselves or what they notice around you."
             )
-            response_en = _query_vlm(
-                self.vlm,
-                greeting_prompt,
-                system_prompt=system_prompt,
-                frame=frame,
-                max_tokens=64,
-                temperature=0.7,
+            response_en, spoken = self._generate_and_speak(
+                frame, system_prompt, greeting_prompt, max_tokens=64, temperature=0.7
             )
             if response_en:
-                if self.ru_mode:
-                    try:
-                        spoken = self.translator(response_en) or response_en
-                    except Exception as exc:
-                        self._log(f"[trans] presence en2ru failed: {exc}; using English")
-                        spoken = response_en
-                else:
-                    spoken = response_en
                 self._last_greeting = (response_en, spoken)
                 self._log(
                     f"[presence] greeting person=#{person_id} new={is_new} "
                     f"name={(person or {}).get('name')} met={(person or {}).get('encounter_count')} "
                     f"en={response_en[:120]!r}"
                 )
-                if self.tts is not None:
-                    try:
-                        self.tts.speak(spoken)
-                    except Exception as exc:
-                        self._log(f"[presence] TTS error: {exc}")
-                else:
-                    self._log(f"[presence] (no TTS) {spoken[:160]!r}")
+                with self.runtime_state.lock:
+                    self.runtime_state.last_greeting_en = response_en
             else:
                 self._log("[presence] VLM returned an empty greeting")
 
@@ -454,13 +515,75 @@ class PresenceLoop(threading.Thread):
                     except Exception as exc:
                         self._log(f"[presence] name_asked update error: {exc}")
         finally:
-            with self.runtime_state.lock:
-                self.runtime_state.conversation_active = False
             if paused_mic and self.mic is not None:
                 try:
                     self.mic.resume()
                 except Exception:
                     pass
+            finished = self._clock()
+            with self.runtime_state.lock:
+                self.runtime_state.conversation_active = False
+                self.runtime_state.greeting_finished_at = finished
+            self.pipeline_busy.clear()
+
+    def _send_follow_up(self, face, frame, now: float, last_greeting: Optional[str]) -> bool:
+        """A2.5: one short curious follow-up after post-greeting silence."""
+        if self.pipeline_busy.is_set():
+            return False
+        self.pipeline_busy.set()
+        paused_mic = False
+        fired = False
+        try:
+            if self.mic is not None:
+                try:
+                    self.mic.pause()
+                    paused_mic = True
+                except Exception:
+                    pass
+            with self.runtime_state.lock:
+                person_id = self.runtime_state.current_person_id
+                self.runtime_state.conversation_active = True
+
+            system_prompt = self.persona or ""
+            if self.memory is not None and person_id is not None:
+                try:
+                    system_prompt = self.memory.build_prompt(system_prompt, person_id=person_id)
+                except Exception as exc:
+                    self._log(f"[presence] follow-up prompt build error: {exc}")
+
+            previous = " ".join((last_greeting or "").split())
+            prompt = (
+                f"The visitor hasn't replied to your previous question ('{previous}'). "
+                "Ask one short curious question from a different angle — about themselves, "
+                "something you notice in the frame, or the space around you. "
+                "Don't repeat the previous question."
+            )
+            response_en, spoken = self._generate_and_speak(
+                frame, system_prompt, prompt, max_tokens=64, temperature=0.7
+            )
+            fired = True
+            self._last_follow_up = (response_en, spoken)
+            if response_en:
+                with self.runtime_state.lock:
+                    self.runtime_state.last_greeting_en = response_en
+                self._log(
+                    f"[presence] follow-up person=#{person_id} en={response_en[:120]!r}"
+                )
+            else:
+                self._log("[presence] VLM returned an empty follow-up")
+            return True
+        finally:
+            if paused_mic and self.mic is not None:
+                try:
+                    self.mic.resume()
+                except Exception:
+                    pass
+            finished = self._clock()
+            with self.runtime_state.lock:
+                self.runtime_state.conversation_active = False
+                if fired:
+                    self.runtime_state.follow_up_count = int(self.runtime_state.follow_up_count or 0) + 1
+                    self.runtime_state.greeting_finished_at = finished
             self.pipeline_busy.clear()
 
     def join_description_workers(self, timeout: Optional[float] = None) -> None:

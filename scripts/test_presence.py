@@ -26,20 +26,27 @@ from app.recognition import Face  # noqa: E402
 class FakeVLM:
     system_prompt = "You are a curious gallery host."
 
-    def __init__(self, greeting="Hello! What is your name?", description="A tall man with a beard and a gray shirt."):
+    def __init__(self, greeting="Hello! What is your name?", description="A tall man with a beard and a gray shirt.",
+                 follow_up="What do you think of this room?"):
         self.greeting = greeting
         self.description = description
+        self.follow_up = follow_up
         self.calls = []
 
     def generate_stream(self, prompt, system_prompt=None, max_tokens=None, temperature=None, images_b64=None, **_):
         self.calls.append({"prompt": prompt, "system_prompt": system_prompt, "images_b64": images_b64})
         if "Describe the person" in prompt:
             yield (self.description, {})
+        elif "hasn't replied" in prompt:
+            yield (self.follow_up, {})
         else:
             yield (self.greeting, {})
 
     def greeting_calls(self):
         return [c for c in self.calls if "A visitor just stopped" in c["prompt"]]
+
+    def follow_up_calls(self):
+        return [c for c in self.calls if "hasn't replied" in c["prompt"]]
 
 
 class FakeTTS:
@@ -86,10 +93,22 @@ def make_face(embedding):
     return Face(bbox=(250.0, 140.0, 140.0, 160.0), score=0.95, embedding=np.asarray(embedding, dtype=np.float32))
 
 
-def make_loop(tmp, name, embedding=(1.0, 0.0, 0.0, 0.0), ru_mode=False, translator=None):
+class FakeClock:
+    def __init__(self, start=1000.0):
+        self.t = float(start)
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, secs):
+        self.t += float(secs)
+
+
+def make_loop(tmp, name, embedding=(1.0, 0.0, 0.0, 0.0), ru_mode=False, translator=None,
+              clock=None, silent_timeout_secs=None, max_follow_ups=None, vlm=None):
     db = os.path.join(tmp, name)
     mem = MemoryStore(db)
-    vlm = FakeVLM()
+    vlm = vlm or FakeVLM()
     tts = FakeTTS()
     mic = FakeMic()
     camera = FakeCamera()
@@ -101,7 +120,8 @@ def make_loop(tmp, name, embedding=(1.0, 0.0, 0.0, 0.0), ru_mode=False, translat
     loop = PresenceLoop(
         camera, ScriptedRecognizer(face), vlm, tts, mem, busy, state, stop_event,
         mic=mic, ru_mode=ru_mode, translator=translator, persona=vlm.system_prompt,
-        log=logs.append,
+        silent_timeout_secs=silent_timeout_secs, max_follow_ups=max_follow_ups,
+        clock=clock, log=logs.append,
     )
     return {
         "mem": mem, "vlm": vlm, "tts": tts, "mic": mic, "camera": camera,
@@ -298,6 +318,165 @@ def test_threaded_run_triggers_once(tmp):
         mem.close()
 
 
+def trigger_greeting(c, clock):
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    loop._handle_face_present(face, frame, clock.t)
+    clock.advance(3.1)
+    loop._handle_face_present(face, frame, clock.t)
+    loop.join_description_workers(timeout=2.0)
+
+
+def test_silent_timeout_fires_one_follow_up(tmp):
+    clock = FakeClock(1000.0)
+    c = make_loop(tmp, "p8.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        assert len(c["vlm"].greeting_calls()) == 1
+        assert c["state"].greeting_finished_at is not None
+        clock.advance(11.9)
+        loop._handle_face_present(face, frame, clock.t)
+        assert c["vlm"].follow_up_calls() == [] and c["state"].follow_up_count == 0
+        clock.advance(0.2)  # 12.1 s after greeting finished
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1
+        assert c["state"].follow_up_count == 1
+        assert len(c["tts"].spoken) == 2
+        assert c["mic"].pauses == 2 and c["mic"].resumes == 2
+        assert not c["busy"].is_set()
+        assert "follow-up" in "\n".join(c["logs"])
+    finally:
+        c["mem"].close()
+
+
+def test_follow_up_fires_once_then_stops(tmp):
+    clock = FakeClock(2000.0)
+    c = make_loop(tmp, "p9.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        clock.advance(12.1)
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1 and c["state"].follow_up_count == 1
+        clock.advance(30.0)
+        loop._handle_face_present(face, frame, clock.t)
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1
+        assert c["state"].follow_up_count == 1
+        assert len(c["tts"].spoken) == 2
+    finally:
+        c["mem"].close()
+
+
+def test_utterance_before_timeout_delays_follow_up(tmp):
+    clock = FakeClock(3000.0)
+    c = make_loop(tmp, "p10.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        clock.advance(5.0)
+        with c["state"].lock:
+            c["state"].last_utterance_at = clock.t
+            c["state"].follow_up_count = 0
+        clock.advance(8.0)  # 13 s after greeting, but only 8 s after utterance
+        loop._handle_face_present(face, frame, clock.t)
+        assert c["vlm"].follow_up_calls() == [] and c["state"].follow_up_count == 0
+        clock.advance(4.1)  # 12.1 s after utterance
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1
+        assert c["state"].follow_up_count == 1
+    finally:
+        c["mem"].close()
+
+
+def test_utterance_after_follow_up_resets_budget(tmp):
+    clock = FakeClock(4000.0)
+    c = make_loop(tmp, "p11.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        clock.advance(12.1)
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1 and c["state"].follow_up_count == 1
+        clock.advance(3.0)
+        with c["state"].lock:
+            c["state"].last_utterance_at = clock.t
+            c["state"].follow_up_count = 0
+        clock.advance(12.1)
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 2
+        assert c["state"].follow_up_count == 1
+        assert len(c["tts"].spoken) == 3
+        second_follow_up_prompt = c["vlm"].follow_up_calls()[1]["prompt"]
+        assert "What do you think of this room?" in second_follow_up_prompt
+    finally:
+        c["mem"].close()
+
+
+def test_absent_resets_follow_up_state(tmp):
+    clock = FakeClock(5000.0)
+    c = make_loop(tmp, "p12.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        clock.advance(12.1)
+        loop._handle_face_present(face, frame, clock.t)
+        assert c["state"].follow_up_count == 1 and c["state"].last_greeting_en
+        with c["state"].lock:
+            c["state"].last_utterance_at = clock.t
+        clock.advance(10.5)  # last face seen at trigger's follow-up time; > 5s absent
+        loop._handle_face_absent(clock.t)
+        assert not loop.triggered and loop.face_present_since is None
+        assert c["state"].current_person_id is None
+        assert c["state"].greeting_finished_at is None
+        assert c["state"].last_utterance_at is None
+        assert c["state"].follow_up_count == 0
+        assert c["state"].last_greeting_en is None
+    finally:
+        c["mem"].close()
+
+
+def test_busy_during_silent_window_skips_then_fires(tmp):
+    clock = FakeClock(6000.0)
+    c = make_loop(tmp, "p13.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        clock.advance(12.1)
+        c["busy"].set()
+        loop._handle_face_present(face, frame, clock.t)
+        assert c["vlm"].follow_up_calls() == [] and c["state"].follow_up_count == 0
+        c["busy"].clear()
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1
+        assert c["state"].follow_up_count == 1
+        assert not c["busy"].is_set()
+    finally:
+        c["mem"].close()
+
+
+def test_follow_up_prompt_includes_previous_greeting(tmp):
+    clock = FakeClock(7000.0)
+    vlm = FakeVLM(greeting="Nice to meet you! What do you like about art?", follow_up="Do you like the red flag?")
+    c = make_loop(tmp, "p14.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1, vlm=vlm)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        clock.advance(12.1)
+        loop._handle_face_present(face, frame, clock.t)
+        follow = vlm.follow_up_calls()
+        assert len(follow) == 1
+        prompt = follow[0]["prompt"]
+        assert "hasn't replied to your previous question" in prompt
+        assert "Nice to meet you! What do you like about art?" in prompt
+        assert "different angle" in prompt and "Don't repeat the previous question" in prompt
+        assert follow[0]["images_b64"] and len(follow[0]["images_b64"]) == 1
+        assert "curious gallery host" in follow[0]["system_prompt"]
+        assert c["tts"].spoken[-1] == "Do you like the red flag?"
+    finally:
+        c["mem"].close()
+
+
 def test_repeated_new_persons_no_thread_leak(tmp):
     db = os.path.join(tmp, "p7.db")
     mem = MemoryStore(db)
@@ -370,6 +549,13 @@ def main():
         test_state_transitions_and_reset,
         test_face_present_too_short_no_trigger,
         test_busy_skips_then_triggers,
+        test_silent_timeout_fires_one_follow_up,
+        test_follow_up_fires_once_then_stops,
+        test_utterance_before_timeout_delays_follow_up,
+        test_utterance_after_follow_up_resets_budget,
+        test_absent_resets_follow_up_state,
+        test_busy_during_silent_window_skips_then_fires,
+        test_follow_up_prompt_includes_previous_greeting,
         test_matched_and_new_person,
         test_near_face_duplicate_logged,
         test_ru_greeting_translation,

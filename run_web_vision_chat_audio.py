@@ -37,6 +37,7 @@ Environment variables:
   MEMORY_SUMMARY_INTERVAL_SECS  rolling day summary interval (default 3600)
   ENABLE_PRESENCE  1 to start face presence trigger/auto-enrollment (default 1; 0 reverts to VAD-only)
   PRESENCE_SUSTAINED_SECS, PRESENCE_ABSENT_RESET_SECS, PRESENCE_POLL_SECS  presence timing
+  SILENT_TIMEOUT_SECS (12.0), MAX_FOLLOW_UPS (1)  silent-person re-engagement after greeting
   FACE_MATCH_THRESHOLD, VOICE_MATCH_THRESHOLD, VOICE_ENROLL_MIN_DURATION  A2 recognition tuning
   GOLOVA_MODELS_DIR / FACE_DETECTOR_MODEL / FACE_EMBEDDER_MODEL / VOICE_EMBEDDER_MODEL  ONNX paths
 """
@@ -362,6 +363,13 @@ def process_utterance(
             if pipeline is not None:
                 pipeline.shutdown()
     finally:
+        if runtime_state is not None:
+            try:
+                with runtime_state.lock:
+                    runtime_state.last_utterance_at = time.monotonic()
+                    runtime_state.follow_up_count = 0
+            except Exception:
+                pass
         if pipeline_busy is not None:
             pipeline_busy.clear()
 

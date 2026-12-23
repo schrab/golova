@@ -38,6 +38,7 @@ Camera frame -> UltraFace RFB-320 -> pick_best -> sustained face 3s -> face embe
 -> utterance >=1.5s -> WeSpeaker ResNet34 voice embedding stored (lazy model load)
 -> post-response name extraction (regex + VLM fallback) -> persons.name
 -> face absent >5s -> ready for next visitor (leave/reset only, no repeat while present)
+-> silent >=12s while still present -> one follow-up question (different angle, previous greeting in prompt) -> stop
 ```
 
 English mode (`ASSISTANT_LANG=en`) skips translation and TTS and uses `base.en` STT.
@@ -70,7 +71,7 @@ golova/
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
-│   ├── test_presence.py            # offline presence/name tests with mocked camera/VLM (9 cases)
+│   ├── test_presence.py            # offline presence/follow-up/name tests with mocked camera/VLM (16 cases)
 │   └── test_memory.py              # offline memory tests (12 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
@@ -160,6 +161,8 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `PRESENCE_SUSTAINED_SECS` | `3.0` | sustained face duration before greeting |
 | `PRESENCE_ABSENT_RESET_SECS` | `5.0` | face-absent duration before reset / ready for next visitor |
 | `PRESENCE_POLL_SECS` | `2.5` | presence camera poll cadence |
+| `SILENT_TIMEOUT_SECS` | `12.0` | silence (from last system speech or user utterance) before one re-engagement follow-up |
+| `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (1 = one retry, then silent until they speak or leave) |
 | `FACE_MATCH_THRESHOLD` | `0.5` | cosine threshold for matching a face embedding |
 | `VOICE_MATCH_THRESHOLD` | `0.55` | cosine threshold for matching a voice embedding (real return utterances measured 0.575–0.668; different speakers ~−0.05) |
 | `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance seconds for voice enrollment |
@@ -187,7 +190,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
-python3 scripts/test_presence.py             # presence state machine / enrollment / names (9 cases)
+python3 scripts/test_presence.py             # presence state machine / follow-up / names (16 cases)
 python3 scripts/test_memory.py               # 12 offline memory tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
@@ -251,6 +254,12 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
 - Poll every 2.5 s, pick the largest/most-central face (min width 8% of frame, score ≥0.5).
 - Sustained face ≥3 s (and pipeline not busy) triggers exactly one greeting; a face that stays in view does
   not re-trigger. Face absent ≥5 s resets the loop and clears `RuntimeState.current_person_id`.
+- **Silent-person re-engagement (A2.5):** if the visitor stays in view and nobody speaks for
+  `SILENT_TIMEOUT_SECS` (12 s) after the system finished speaking (or after their last utterance), the loop
+  asks **one** short curious follow-up from a different angle (`MAX_FOLLOW_UPS=1`). The previous greeting
+  text is passed into the follow-up prompt so the VLM doesn't repeat the same question. A completed
+  utterance resets `follow_up_count` and updates `last_utterance_at`; face-absent reset clears all follow-up
+  state. No new models or threads; reuses the greeting VLM/translate/TTS/mic-pause path.
 - `_trigger`: match face by cosine (threshold 0.5) or create a `persons` row; increment encounter count;
   build the person-aware system prompt; greet with the VLM (real frame, manageable tokens), translate to RU
   and speak via Piper while the mic is paused; optionally start async `DescriptionWorker` for a ≤15-word

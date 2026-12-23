@@ -517,6 +517,8 @@ def test_process_utterance_voice_enroll_and_name(tmp):
         pid = mem.create_person(np.array([1.0, 0.0, 0.0], dtype=np.float32))
         state = RuntimeState()
         state.current_person_id = pid
+        state.follow_up_count = 1
+        state.last_utterance_at = None
         voice = FakeVoiceEmbedder()
         busy = threading.Event()
         llm = NameLLM()
@@ -535,6 +537,9 @@ def test_process_utterance_voice_enroll_and_name(tmp):
         assert ev["speaker_id"] == str(pid)
         assert "curious gallery host" in llm.calls[0]["system_prompt"]
         assert not busy.is_set()
+        # A2.5: completed utterance updates silent-timeout state and resets follow-up budget
+        assert state.follow_up_count == 0
+        assert state.last_utterance_at is not None and state.last_utterance_at > 0
 
         # short utterance: no voice enrollment; VLM fallback learns a lowercase name attempt
         state.current_person_id = pid + 1  # missing person; use a new unnamed person
