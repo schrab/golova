@@ -3,7 +3,7 @@
 **Date:** Thu Dec 24 2026  
 **Target:** NVIDIA Jetson Orin Nano 8GB (Super), JetPack 7.2 (L4T r38), Python 3.12  
 **Host:** `enochroot@jetson` (`/home/enochroot`)  
-**Project repo:** `/home/enochroot/golova` (git, branch `golova`/`main`, remote `https://github.com/schrab/golova.git`)  
+**Project repo:** `/home/enochroot/golova` (git, branch `main`, remote `git@github.com:schrab/golova.git` / https://github.com/schrab/golova.git; repo-local `core.sshCommand` selects `~/.ssh/id_ed25519_enticore` which authenticates as `schrab`)  
 **Docs:** in repo at `/home/enochroot/golova/docs/` and mirrored at `/home/enochroot/docs/` (all workspace `.md` files; keep in sync)
 
 ---
@@ -337,3 +337,29 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 - **VLM server API:** `http://<jetson-ip>:8090` (health `/health`, models `/v1/models`)
 - **Web Vision Chat + Audio (current, Russian):** `http://<jetson-ip>:8092` (WebSocket `ws://<jetson-ip>:8092/ws`)
 - **Minimal Web Vision Chat (vision only):** `http://<jetson-ip>:8091` (WebSocket `ws://<jetson-ip>:8091/ws`)
+
+---
+
+## 10. Git repository (golova)
+
+- **Location:** `/home/enochroot/golova` (self-contained; the runtime service now runs from here)
+- **Remote:** `git@github.com:schrab/golova.git` (HTTPS: `https://github.com/schrab/golova.git`), branch `main`
+- **Auth:** repo-local `core.sshCommand = ssh -i /home/enochroot/.ssh/id_ed25519_enticore -o IdentitiesOnly=yes` (the default key authenticates as a different account; the enticore key authenticates as `schrab`)
+- **Committed:** sources, app modules, configs, UI, launchers, scripts (`download_models.py`, `smoke_test.py`), docs, deploy unit template, voice `.onnx.json`. **Not committed** (see `.gitignore`): `voices/*.onnx` (63 MB, fetched by `scripts/download_models.py`), Whisper/CT2 model caches under `~/models` and `~/.cache/huggingface`, `__pycache__`, logs, backups.
+- **Large models at runtime:**
+  - `~/models/Cosmos-Reason2-2B-GGUF/` (VLM GGUF + mmproj) — not downloaded by the script; see `deploy/cosmos-llama.service`
+  - `~/models/ct2/opus-mt-en-ru/` (82 MB) — `python3 scripts/download_models.py`
+  - `~/golova/voices/ru_RU-dmitri-medium.onnx` (63 MB) — `python3 scripts/download_models.py`
+- **Launchers:** repo scripts `~/golova/scripts/start_minimal_audio.sh` (8092) and `start_minimal_ws.sh` (8091); home wrappers `~/start_minimal_audio.sh` and `~/start_minimal_ws.sh` just `exec` them.
+- **Old clone** `~/reachy-mini-jetson-assistant` is left untouched (upstream NVIDIA repo + backups `run_web_vision_chat_audio.py.bak`, `app/stt.py.bak`).
+- **Reproduce from scratch:**
+```bash
+git clone git@github.com:schrab/golova.git ~/golova
+cd ~/golova
+python3 scripts/download_models.py
+# place Cosmos-Reason2-2B GGUF + mmproj in ~/models/Cosmos-Reason2-2B-GGUF/
+# install deps: pip install --break-system-packages -r requirements.txt
+python3 scripts/smoke_test.py
+setsid nohup bash ~/start_minimal_audio.sh >> ~/run_web_vision_chat_audio.log 2>&1 < /dev/null &
+```
+- **Verify running instance after the move:** process cwd is `/home/enochroot/golova`, Piper worker cmdline uses `/home/enochroot/golova/app/piper_worker.py --model-dir /home/enochroot/golova/voices`; cold start HTTP 200 in ~10 s; smoke test 4/4 PASS; live WebSocket run (Russian speech -> `transcript` -> `token` -> `done`) OK with 1.8-1.95 GiB available and no OOM events (zram still disabled, Swap 0B).
