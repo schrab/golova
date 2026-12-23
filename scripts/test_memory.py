@@ -310,6 +310,29 @@ def test_memory_env_switch(tmp):
             os.environ["MEMORY_DB"] = old
 
 
+def test_wal_checkpoint(tmp):
+    db = os.path.join(tmp, "wal.db")
+    mem = MemoryStore(db)
+    assert mem._db.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1000
+    for i in range(20):
+        mem.log_event(text_en=f"question {i}", answer_en=f"answer {i}")
+    wal = db + "-wal"
+    assert os.path.exists(wal), "WAL file missing"
+    before = os.path.getsize(wal)
+    assert before > 0, before
+    res = mem.checkpoint()
+    assert res.get("busy") == 0, res
+    after = os.path.getsize(wal)
+    assert after == 0, f"WAL not truncated: {after} (before {before})"
+    assert mem.stats()["events"] == 20
+    mem.close()
+    mem2 = MemoryStore(db)
+    assert mem2.stats()["events"] == 20
+    assert [r["text_en"] for r in mem2.recent_events(20)] == [f"question {i}" for i in reversed(range(20))]
+    mem2.close()
+    print(f"  wal checkpoint: {before} -> {after} bytes", flush=True)
+
+
 def main():
     tests = [
         ("event_log_persistence", test_event_log_persistence),
@@ -320,6 +343,7 @@ def main():
         ("process_utterance_logging", test_process_utterance_logging),
         ("process_utterance_without_memory_unchanged", test_process_utterance_without_memory_unchanged),
         ("memory_env_switch", test_memory_env_switch),
+        ("wal_checkpoint", test_wal_checkpoint),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_mem_test_") as tmp:

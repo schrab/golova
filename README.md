@@ -53,7 +53,7 @@ golova/
 │   ├── smoke_test.py               # component smoke test (translator, Piper, STT, VLM health, SQLite memory)
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
-│   └── test_memory.py              # offline memory tests (8 cases, temp DBs)
+│   └── test_memory.py              # offline memory tests (9 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── docs/                           # project documentation (start with Web-Vision-Chat-Documentation.md)
 ├── voices/*.onnx.json              # Piper voice configs (large .onnx ignored, fetched by download_models.py)
@@ -153,7 +153,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 ```bash
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
-python3 scripts/test_memory.py               # 8 offline memory tests
+python3 scripts/test_memory.py               # 9 offline memory tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
 ```
@@ -194,7 +194,9 @@ pipeline waits for playback before `mic.resume()`.
   **1.88 s** for first audio, and **1.88 s** for total time (range 0.94-2.72 s). Single-sentence answers
   see ~0 gain; in the 4-sentence run first audio started before the VLM finished.
 - Always on in ru mode; no new dependency or env flag. Revert with `ASSISTANT_LANG=en` or git revert.
-- Offline tests: `python3 scripts/test_streaming.py` (4/4 PASS). Numbers and derivation are in
+- Offline tests: `python3 scripts/test_streaming.py` (4/4 PASS). The existing UI already appends tokens
+  (`textContent += msg.text`); rendered `static/index.html` with three sentence tokens and it showed the full
+  concatenated answer in one bubble (no frontend change needed). Numbers and derivation are in
   `docs/Web-Vision-Chat-Documentation.md` §4.
 
 ## Memory (Phase A1)
@@ -203,11 +205,14 @@ pipeline waits for playback before `mic.resume()`.
 utterance), `summaries` (rolling daily summary in EN + RU, regenerated hourly by the VLM with
 `max_tokens=120`, `temperature=0.2`) and `persons` (reserved for voice/face identity). Each question gets
 a bounded system prompt (≤330 tokens): persona + today's/yesterday's summary + up to 3 earlier events +
-speaker line; raw history is never replayed. Set `MEMORY_DB=0` to disable.
+speaker line; raw history is never replayed. WAL is bounded with `wal_autocheckpoint=1000`,
+`journal_size_limit=4 MB`, and `PRAGMA wal_checkpoint(TRUNCATE)` on startup, `close()`, and each hourly
+summary tick (live WAL 222 KB → 0 B after restart). Set `MEMORY_DB=0` to disable.
 
 ## Notes
 
 - zram is currently **disabled** on the Jetson (Swap 0B); steady-state available memory with CUDA
   Whisper + Cosmos `-c 4096` is ~1.5-1.8 GiB. Avoid loading extra models concurrently; see troubleshooting in the docs.
 - Re-enable zram instructions are in `docs/Web-Vision-Chat-Documentation.md` §5.
+- Camera frames are JPEG q70 (was q80; measured live WS average 36,992 → 27,344 bytes, −26%) in both audio and minimal chats.
 - Log rotation: weekly `truncate -s 0` via `/etc/cron.d/jetson-vision-chat` (outside the repo).

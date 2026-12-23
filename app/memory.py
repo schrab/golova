@@ -155,11 +155,31 @@ class MemoryStore:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=NORMAL")
             self._db.execute("PRAGMA busy_timeout=5000")
+            self._db.execute("PRAGMA wal_autocheckpoint=1000")
+            self._db.execute("PRAGMA journal_size_limit=4194304")
             self._db.executescript(SCHEMA)
             self._db.commit()
 
+    def checkpoint(self) -> dict:
+        """Truncate the WAL file so it cannot grow unbounded between restarts."""
+        with self._lock:
+            try:
+                row = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                self._db.commit()
+                return {
+                    "busy": int(row[0]) if row else 0,
+                    "log": int(row[1]) if row else 0,
+                    "checkpointed": int(row[2]) if row else 0,
+                }
+            except Exception as e:
+                return {"error": str(e)}
+
     def close(self) -> None:
         with self._lock:
+            try:
+                self.checkpoint()
+            except Exception:
+                pass
             try:
                 self._db.close()
             except Exception:
@@ -436,6 +456,10 @@ class SummaryWorker(threading.Thread):
     def run(self) -> None:
         while not self._stop.wait(self.interval):
             self.run_once()
+            try:
+                self.memory.checkpoint()
+            except Exception as e:
+                self._log(f"[mem] wal checkpoint error: {e}")
 
     def run_once(
         self,

@@ -83,7 +83,7 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:8090")
     args = ap.parse_args()
 
-    cam = Camera(device=0, width=640, height=480, jpeg_quality=80)
+    cam = Camera(device=0, width=640, height=480, jpeg_quality=70)
     if not cam.start():
         print("Camera not available")
         sys.exit(1)

@@ -109,6 +109,7 @@ def open_memory_from_env():
         db_path = raw
     try:
         mem = MemoryStore(os.path.expanduser(db_path))
+        mem.checkpoint()
         st = mem.stats()
         print(
             f"[mem] db={st['db_path']} events={st['events']} "
@@ -355,7 +356,7 @@ def main():
     silero_model = load_silero(console)
 
     # ── Camera setup ───────────────────────────────────────────
-    cam = Camera(device=0, width=640, height=480, jpeg_quality=80)
+    cam = Camera(device=0, width=640, height=480, jpeg_quality=70)
     if not cam.start():
         print("Camera failed")
         sys.exit(1)

@@ -103,7 +103,7 @@ Question: on Orin's unified memory, does partial CPU offload beat full GPU offlo
 
 ## 3. Minimal Web Vision Chat — `run_web_vision_chat_minimal.py` (port 8091)
 
-- Live camera feed from `/dev/video0` (640x480, JPEG q80) as `frame` WS messages at 10 fps
+- Live camera feed from `/dev/video0` (640x480, JPEG q70) as `frame` WS messages at 10 fps
 - Periodic VLM queries (every 20 s) using the latest frame
 - Single accumulated `token` + `done` messages
 - **No audio, no Reachy, no face tracking**
@@ -149,6 +149,8 @@ setsid nohup bash ~/start_minimal_ws.sh > ~/run_web_vision_chat_minimal.log 2>&1
 Serial estimates use the same run's measured VLM time + measured translation total + measured Piper synth/playback time (the old pipeline's order). Single-sentence answers see ~0 gain (nothing to overlap; mixed first set confirmed one 3-sentence answer saved 2.232 s and two single-sentence answers saved ~0). VLM TTFT was 2.55-2.77 s; first translated sentence arrived at 3.46-3.78 s and first audio at 4.10-4.30 s, in the 4-sentence run before the VLM even finished (5.07 s). No new env flag/dependency; revert with `ASSISTANT_LANG=en` or git revert. Results: `~/p1_stream_results_multi.json`, log `~/p1_stream_bench.log`.
 
 **Unit tests:** `python3 scripts/test_streaming.py` — 4/4 PASS (chunk boundaries/decimals/newlines, TTS starts while stream open, ordered tokens/TTS, translator error fallback + shutdown idempotence, `process_utterance` integration).
+
+**UI rendering check (Dec 24 2026):** the live `static/index.html` was loaded in the OpenCode browser with a temporary WebSocket shim delivering `transcript` + three sentence `token` messages (`Первое предложение.`, ` Второе предложение.`, ` Третье предложение.`) + `done`. The assistant bubble rendered the full concatenated three-sentence answer in order (`TTFT 2.5s · VLM 4.1s · 12 tok`), with no console errors. The UI's `onToken` already appends (`textContent += msg.text`), so per-sentence tokens need no frontend change (this differs from raw per-fragment VLM tokens, which were never sent).
 
 ### Launcher: repo `~/golova/scripts/start_minimal_audio.sh` (wrapper `~/start_minimal_audio.sh` execs it)
 ```bash
@@ -229,18 +231,25 @@ How it works:
 - **Hourly summary:** a background `SummaryWorker` thread runs every `MEMORY_SUMMARY_INTERVAL_SECS` (default 3600 s), waits while an utterance is being processed, sends the previous summary + new events (text only, no image) to Cosmos VLM with `max_tokens=120`, `temperature=0.2`, then translates the summary to Russian via CT2 and saves a new `day` row. No new events -> no VLM call.
 - **Prompt injection:** each question gets a fresh system prompt built from persona (≤70 tok) + today's summary (≤95 tok) + yesterday's summary (≤45 tok) + top-3 earlier events before today (≤75 tok) + speaker line (≤15 tok). Raw history is never replayed. `build_prompt()` asserts the prompt is ≤**330 tokens** (4 chars/token estimate); the service logs the first 200 chars of the injected memory context.
 - **CLI:** `python3 -m app.memory --stats --events 5`, `--summarize` (one manual summary run via VLM), `--purge --yes` (delete all memory).
+- **WAL checkpoint:** `MemoryStore` sets explicit `PRAGMA wal_autocheckpoint=1000` and `PRAGMA journal_size_limit=4194304`; `checkpoint()` runs `PRAGMA wal_checkpoint(TRUNCATE)` and is called on service startup (`open_memory_from_env`), on `close()`, and after each hourly summary tick in `SummaryWorker`. Measured: live WAL 222,512 bytes before restart → 0 bytes after startup checkpoint (DB 40 KB); `test_wal_checkpoint` confirms 210,152 → 0 bytes with all 20 events preserved after reopen.
 - **Disable / revert:** `MEMORY_DB=0` (or `off`) skips opening the DB; the prompt stays byte-identical to the pre-memory persona.
 
 ### A1 verification (Dec 24 2026)
 
 | Check | Result |
 |---|---|
-| `python3 scripts/test_memory.py` (offline: persistence, summarize/merge, prompt budget incl. worst-case ≤330 tok, worker busy-skip, `process_utterance` logging with/without memory, env switch) | 8/8 PASS |
+| `python3 scripts/test_memory.py` (offline: persistence, summarize/merge, prompt budget incl. worst-case ≤330 tok, worker busy-skip, `process_utterance` logging with/without memory, env switch; `wal_checkpoint` added later) | 8/8 PASS (9/9 with `wal_checkpoint`) |
 | `python3 scripts/smoke_test.py` (adds `memory_sqlite` check) | 5/5 PASS |
 | Integration via real Cosmos VLM + live camera frame (temp DB) | answer 3.68 s logged with EN transcript + EN/RU answers; summary generated in 0.81 s (RU translation present); next-day prompt contained `Yesterday: …` + earlier moments |
 | Service restart with memory (cold start HTTP 200 ~10 s) | startup log `[mem] db=/home/enochroot/golova-memory.db events=0 summaries=0 persons=0`, `summary job every 3600s`; 2.0 GiB available, Swap 0B, OOM 0 |
 
 Note: synthetic TTS playback through the speakers cannot serve as a live mic test while WebRTC AEC is enabled — the echo canceller cancels speaker output in `reachy_aec_source` by design (raw mic also barely couples to the speaker: RMS ~0.014 vs ~0.010 ambient even at 100% volume). Live `/ws` voice checks still need a real voice; `process_utterance` was validated directly against the real VLM/camera.
+
+### Low-risk tail items (Dec 24 2026)
+
+- **SQLite WAL checkpointing** — see Memory System above: `PRAGMA wal_autocheckpoint=1000` is active and explicit, `journal_size_limit=4 MB`, and `PRAGMA wal_checkpoint(TRUNCATE)` runs on service startup, `close()`, and every hourly summary tick. Verified live WAL 222,512 B → 0 B after restart; test added (`scripts/test_memory.py` now 9 cases).
+- **Camera JPEG quality q80 → q70** — both `run_web_vision_chat_audio.py` and `run_web_vision_chat_minimal.py` now open `Camera(..., jpeg_quality=70)`. Measured on live WS frames: avg JPEG 36,992 → **27,344 bytes** (−26.1%, median 36,883 → 27,406; 22 frames each), reducing WS/host decode bandwidth and JPEG encode CPU with no visible change to VLM inputs. Revert: set `jpeg_quality=80` in the two `Camera(...)` calls.
+- **Service restart with both changes:** HTTP 200 after 9 s, `Config: lang=ru ru_mode=True stt=small/cuda/float16 ... tts=True memory=True`, chat/Cosmos 200, available ~1.69 GiB, Swap 0B, OOM 0.
 
 ---
 
@@ -362,7 +371,7 @@ Process RSS: `llama-server` ~3.7 GB (`-c 4096`), CUDA STT worker `stt_cuda_worke
 | `~/backups/ctranslate2-4.9.4-cpu.tgz` | Backup of the CPU CTranslate2 package |
 | `/etc/ld.so.conf.d/cuda-13-2.conf` | CUDA 13.2 library path for ldconfig |
 | `~/golova/app/memory.py` | SQLite memory store + `SummaryWorker` + bounded prompt builder (CLI) |
-| `~/golova/scripts/test_memory.py` | Offline memory tests (8 cases, temp DBs, no models/mic/camera) |
+| `~/golova/scripts/test_memory.py` | Offline memory tests (9 cases, temp DBs, no models/mic/camera) |
 | `~/golova-memory.db` | Live SQLite memory DB (WAL; created at first start; `MEMORY_DB` overrides) |
 | `~/golova/app/piper_worker.py` | Piper TTS JSON-lines subprocess worker |
 | `~/golova/app/piper_tts_client.py` | `PiperTTS` client + sentence splitting + `paplay` + respawn |
@@ -436,7 +445,7 @@ Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russ
 ### Memory checks
 ```bash
 cd ~/golova
-python3 scripts/test_memory.py          # 8/8 offline tests
+python3 scripts/test_memory.py          # 9/9 offline tests
 python3 -m app.memory --stats --events 5 # counts + recent events
 python3 -m app.memory --summarize       # manual hourly summary run (real VLM)
 MEMORY_DB=0 bash ~/start_minimal_audio.sh  # memory off (revertible)
