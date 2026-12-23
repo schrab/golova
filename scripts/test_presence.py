@@ -236,6 +236,24 @@ def test_matched_and_new_person(tmp):
         mem.close()
 
 
+def test_near_face_duplicate_logged(tmp):
+    c = make_loop(tmp, "p4b.db", embedding=(0.4, 0.9165, 0.0, 0.0))
+    mem, loop = c["mem"], c["loop"]
+    try:
+        existing = mem.create_person(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), first_seen=100.0)
+        loop._handle_face_present(c["face"], c["frame"], 0.0)
+        loop._handle_face_present(c["face"], c["frame"], 3.1)
+        persons = mem.list_persons()
+        assert len(persons) == 2, persons
+        assert c["state"].current_person_id != existing
+        logged = "\n".join(c["logs"])
+        assert "possible duplicate face" in logged, logged
+        assert f"with #{existing}" in logged, logged
+        loop.join_description_workers(timeout=2.0)
+    finally:
+        mem.close()
+
+
 def test_ru_greeting_translation(tmp):
     c = make_loop(tmp, "p5.db", ru_mode=True, translator=lambda s: "RU: " + s)
     loop, mem = c["loop"], c["mem"]
@@ -284,7 +302,16 @@ def test_name_extraction(_tmp=None):
     assert extract_name_from_text("My name is Ivan.") == "Ivan"
     assert extract_name_from_text("Hi, I'm called Maria.") == "Maria"
     assert extract_name_from_text("Call me Alex, please.") == "Alex"
+    assert extract_name_from_text("Hi, I'm Dispatcher.") == "Dispatcher"
+    assert extract_name_from_text("Hello, I am Ivan.") == "Ivan"
+    assert extract_name_from_text("This is Maria.") == "Maria"
+    assert extract_name_from_text("Alexander here.") == "Alexander"
+    assert extract_name_from_text("my name Ivan") == "Ivan"
+    assert extract_name_from_text("me Ivan") == "Ivan"
     assert extract_name_from_text("I am hungry.") is None
+    assert extract_name_from_text("I'm Tired.") is None
+    assert extract_name_from_text("This is a flag.") is None
+    assert extract_name_from_text("This is Golova.") is None
     assert extract_name_from_text("What is your name?") is None
     assert extract_name_from_text("Меня зовут Иван.") == "Иван"
 
@@ -306,6 +333,7 @@ def main():
         test_face_present_too_short_no_trigger,
         test_busy_skips_then_triggers,
         test_matched_and_new_person,
+        test_near_face_duplicate_logged,
         test_ru_greeting_translation,
         test_threaded_run_triggers_once,
         test_name_extraction,

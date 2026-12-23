@@ -222,21 +222,21 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 **Recognition (`app/recognition.py`):**
 - `FaceRecognizer.detect(frame_bgr) -> list[Face]` returns `Face(bbox=(x,y,w,h), score, embedding)`; NMS IoU 0.3, score threshold 0.5. `pick_best(faces, frame_shape)` filters score ≥0.5 and bbox width ≥ `MIN_FACE_WIDTH_RATIO` (0.08) and ranks `0.6*centrality + 0.4*normalized_area` (area reaches 1 at 25% of frame; ties prefer larger). `pick_best` is a pure geometry helper, unit-tested with fake faces.
 - `VoiceEmbedder.embed(audio_f32, sample_rate) -> 256-d` (resamples to 16 kHz mono if needed; lazy `load()`).
-- `cosine_similarity(a,b)`; constants `FACE_MATCH_THRESHOLD=0.5`, `VOICE_MATCH_THRESHOLD=0.6` (env-overridable).
+- `cosine_similarity(a,b)`; constants `FACE_MATCH_THRESHOLD=0.5`, `VOICE_MATCH_THRESHOLD=0.55` (env-overridable; lowered from 0.6 after real return utterances scored 0.575–0.668 while different speakers score ~−0.05).
 - Measured on live frames (real user, 640×480 q70): detector found the face at score 1.0; 512-d cosine between frames 0.95–0.97 (same person), synthetic solid-vs-noise 0.22. Real speech (WeSpeaker test wavs): same speaker 0.697 / 0.822, different speakers −0.05 (threshold 0.6 separates cleanly). Note: the speech-trained voice model maps two pure sine tones to cosine ~0.75; the unit test therefore uses a chirp vs a tone (~0.22) for the distinct-signal check.
 
 **Presence (`app/presence.py`):**
 - `RuntimeState` (`lock`, `current_person_id`, `conversation_active`), shared by `PresenceLoop` and `process_utterance`.
 - `PresenceLoop` (daemon thread): polls camera raw frame (`Camera.get_frame()` / `latest_raw()`) every `PRESENCE_POLL_SECS` (2.5 s). Face present: records `face_present_since`; triggers once when sustained ≥ `PRESENCE_SUSTAINED_SECS` (3.0 s) and `pipeline_busy` is clear. Face absent ≥ `PRESENCE_ABSENT_RESET_SECS` (5.0 s): resets `triggered`, clears `face_present_since` and `current_person_id`. No cooldown timer and no repeat trigger while the face stays present.
-- `_trigger(face, frame, now)`: sets `pipeline_busy` and pauses the mic; matches/creates person (new → `create_person(first_seen)`, known → `increment_encounter`); sets `RuntimeState.current_person_id`; builds the person-aware system prompt; asks VLM for a short greeting (current frame, `max_tokens=64`, "Ask the visitor one light question about themselves or what they notice around you."); translates en→ru via `tr_en2ru_safe` in ru mode; speaks via Piper while mic is paused; logs `[presence] greeting person=#id new=… name=… met=Nx en=…`; starts async `DescriptionWorker` if no look description yet (one-shot VLM call "Describe the person in this frame in ≤15 words. Output only the description.", `max_tokens=32`, `temperature=0.2`, non-blocking); increments `name_asked` for unnamed persons; clears `pipeline_busy` and resumes the mic in `finally`. Broadcasts nothing to the UI (greeting is audio-only).
+- `_trigger(face, frame, now)`: sets `pipeline_busy` and pauses the mic; matches/creates person (new → `create_person(first_seen)`, known → `increment_encounter`); when creating a new row it also checks `nearest_person_by_face()` and if the best existing cosine is 0.35–0.5 logs `[presence] possible duplicate face: new #id cosine=… with #old (below 0.5 threshold; review with --persons)` — review-only, no auto-merge; sets `RuntimeState.current_person_id`; builds the person-aware system prompt; asks VLM for a short greeting (current frame, `max_tokens=64`, "Ask the visitor one light question about themselves or what they notice around you."); translates en→ru via `tr_en2ru_safe` in ru mode; speaks via Piper while mic is paused; logs `[presence] greeting person=#id new=… name=… met=Nx en=…`; starts async `DescriptionWorker` if no look description yet (one-shot VLM call "Describe the person in this frame in ≤15 words. Output only the description.", `max_tokens=32`, `temperature=0.2`, non-blocking); increments `name_asked` for unnamed persons; clears `pipeline_busy` and resumes the mic in `finally`. Broadcasts nothing to the UI (greeting is audio-only).
 - `DescriptionWorker` stores ≤15 words via `update_person_look_description`, trimming trailing connectors/prepositions (e.g. "…wearing a red flag with a" → "…wearing a red flag").
-- `learn_person_name()`: regex `(?i:my name is|i'm called|i am called|i am|call me)\s+([A-Z][a-z]{2,20})` (plus Russian `меня зовут / моё имя / моё имя`), stopword filter; if no regex match but transcript has a name attempt (`name/called/call me/имя/зовут`), text-only VLM fallback (`max_tokens=16`, `temperature=0`, reply just the name or `none`, one or two capitalized words, rejects `no idea at all` etc.). Called after event logging in `process_utterance`.
+- `learn_person_name()`: regex patterns covering `my name is / my name / i'm called / i am called / call me / me`, `i'm X / i am X`, `this is X`, `X here` (name capture requires uppercase; plus Russian `меня зовут / моё имя`), stopword filter; if no regex match but transcript has a name attempt (`name/called/call me/имя/зовут` or a capitalized word after I'm/I am/This is), text-only VLM fallback (`max_tokens=16`, `temperature=0`, reply just the name or `none`, one or two capitalized words, rejects `no idea at all` etc.). Called after event logging in `process_utterance`.
 
 **Wiring (`run_web_vision_chat_audio.py`):** `ENABLE_PRESENCE` default on; models from `GOLOVA_MODELS_DIR` (default `~/golova/models`) with `FACE_DETECTOR_MODEL` / `FACE_EMBEDDER_MODEL` / `VOICE_EMBEDDER_MODEL` overrides. If face models fail to load, logs `[presence] disabled: …` and continues VAD-only (bot never crashes). Missing voice model disables voice enrollment only. `pipeline_busy` is shared by the presence loop, `process_utterance`, and `SummaryWorker`; the VAD loop skips a segment if a presence greeting owns the pipeline. `process_utterance()` accepts `runtime_state`, `voice_embedder`, `pipeline_busy`, `voice_enroll_min_duration`, reads `runtime_state.current_person_id`, enrolls voice once if `voice_embedding IS NULL`, passes `person_id` to `build_prompt()`, logs `speaker_id=str(person_id)`, and learns names. `Camera.get_frame()` was added as an alias of `latest_raw()`. Launcher exports all A2 env vars and `PYTHONUNBUFFERED=1` (presence/greeting lines flush immediately to the log).
 
 **Memory / prompt changes (`app/memory.py`):**
 - New `persons` schema: `id INTEGER PRIMARY KEY AUTOINCREMENT, name, look_description, face_embedding BLOB, voice_embedding BLOB, first_seen NOT NULL, last_seen, encounter_count DEFAULT 1, name_asked DEFAULT 0` + `idx_persons_last_seen`; legacy unused `persons(id TEXT, name, last_seen, notes)` is dropped/recreated on init. `schema_meta(key,value)` records `face_embedding_dim`/`voice_embedding_dim`. Embeddings are raw `float32.tobytes()` via `_serialize_embedding` / `_deserialize_embedding(blob, dim)`.
-- API: `create_person(face_embedding, first_seen)`, `get_person(id)`, `find_person_by_face(emb, threshold=0.5)`, `find_person_by_voice(emb, threshold=0.6)`, `update_person_look_description`, `update_person_voice_embedding`, `update_person_name`, `increment_encounter(id, now)`, `mark_name_asked(id)`, `list_persons(unnamed_only=False)`, `purge_unnamed() -> int` (deletes NULL-name persons and events whose `speaker_id = str(id)`).
+- API: `create_person(face_embedding, first_seen)`, `get_person(id)`, `nearest_person_by_face(emb) -> (id|None, score)`, `find_person_by_face(emb, threshold=0.5)`, `find_person_by_voice(emb, threshold=0.55)`, `update_person_look_description`, `update_person_voice_embedding`, `update_person_name`, `increment_encounter(id, now)`, `mark_name_asked(id)`, `list_persons(unnamed_only=False)`, `purge_unnamed() -> int` (deletes NULL-name persons and events whose `speaker_id = str(id)`).
 - `build_prompt(persona, now=…, speaker=…, person_id=…) -> str`: speaker context branches:
   - unknown (no `person_id`): `Speaking with a visitor you have not met before.` (legacy explicit `speaker=…` still works as `Current speaker: …`)
   - known, unnamed: `Speaking with a returning visitor (met Nx). You remember them as: {desc}.` (description clause omitted if NULL) + hint line `You have not learned their name yet — ask casually.` when `name_asked < 2`
@@ -250,13 +250,26 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 | Command | Result |
 |---|---|
 | `python3 scripts/test_recognition.py` | **5/5 PASS** — detector blank frame returns []; embedder same=1.0000 diff=0.2247; voice embedder same=1.0000 diff=0.2166; pick_best filters small/low-score and picks central large; cosine sanity |
-| `python3 scripts/test_presence.py` | **7/7 PASS** — sustained 3 s triggers once; present <3 s no trigger; absent >5 s resets and re-triggers; busy skip then trigger; matched face increments encounter; new face creates row with first_seen; current_person_id set/cleared; ru greeting translation; threaded run triggers once; name regex including Russian + VLM fallback rejects non-names |
+| `python3 scripts/test_presence.py` | **8/8 PASS** — sustained 3 s triggers once; present <3 s no trigger; absent >5 s resets and re-triggers; busy skip then trigger; matched face increments encounter; new face creates row with first_seen; near-face (cos ~0.4) duplicate logged; current_person_id set/cleared; ru greeting translation; threaded run triggers once; name regex (my name/I'm X/I am X/This is X/X here/me X/Russian) + VLM fallback rejects non-names |
 | `python3 scripts/test_memory.py` | **12/12 PASS** — previous 9 + persons schema/CRUD/find/purge_unnamed + embedding round-trip + prompt branches/budget (332/337) + process_utterance voice enrollment/name/VLM fallback/speaker_id/busy clean-up |
 | `python3 scripts/test_streaming.py` / `test_stt_config.py` | 4/4 PASS / PASS (unchanged) |
 | `STT_DEVICE=cuda python3 scripts/smoke_test.py` | **6/6 PASS** — includes `a2_presence_assets` (face detector blank, voice embedder loads, persons columns, launcher ENABLE_PRESENCE default 1) |
 | `GOLOVA_MODELS_DIR=/tmp/a2_dl_test python3 scripts/download_models.py` | downloads UltraFace (1,121,822 B), extracts w600k_mbf (13,616,099 B), downloads WeSpeaker (26,534,127 B); SHA256 matches the live models; idempotent skip on live dir |
 
 **Real integration (temp DB, service stopped, Cosmos :8090 live, CUDA Whisper, real Piper synth, real VLM):** Russian audio "Меня зовут Иван. Что ты видишь на камере?" → Whisper translate "My name is Ivan. …" → VLM → RU answer; E2E 4.5 s; person row got voice embedding (256,) and name **Ivan**; event logged with `speaker_id=1`; prompt included the returning-visitor line + name hint; real `DescriptionWorker` produced "A man with short, light-colored hair and a beard, looking directly at the camera with" in 1.89 s; return-visit `PresenceLoop._trigger` greeting system prompt contained `Speaking with Ivan (met 2x). You remember them as: …`, spoke Russian via recording TTS, paused/resumed mic once; reopen persisted. `A2_INTEGRATION_OK`.
+
+**Voice-only return-visit validation (Dec 24 2026):** with person #1 (Alexander) already enrolled from a live utterance, a 60 s concurrent mic tap (`parecord` on the raw USB source while the service ran) captured the real user's return speech; no face data was used for the embedding comparison. `VoiceEmbedder` embeddings vs the stored `persons.voice_embedding` (256-d):
+
+| Captured speech | Cosine vs stored Alexander | Matches at 0.55 | Matches at 0.60 |
+|---|---|---|---|
+| 2.0 s utterance (45.4–47.4 s) | **0.6683** | yes (#1) | yes (#1) |
+| 1.8 s live utterance "Hello, what's my name?" (56.8–58.6 s; live service logged it as event 46) | **0.5751** | yes (#1) | **no** |
+| 1.2 s sub-segment | 0.5980 | yes | no (0.598 < 0.60) |
+| 0.6 s sub-segment | 0.4642 | no | no |
+
+Different speakers (WeSpeaker test wavs) scored −0.05; synthetic chirp vs tone 0.22. The 0.6 default would have missed a real 1.8 s return utterance, so **default lowered to 0.55** (`VOICE_MATCH_THRESHOLD=0.55`, also the default in `find_person_by_voice` and the launcher); `test_memory.py` now asserts a 0.57 cosine matches at default 0.55 but not at explicit 0.60. Note: voice matching is a direct `find_person_by_voice` validation — the live pipeline still identifies by face and only enrolls voice (continuous voice-only identification remains out of scope per the A2 plan).
+
+**During-STT memory (live, Dec 24 2026):** the same 60 s mic-tap window sampled `/proc/meminfo` every 0.1 s (607 samples) while the live service was running with presence + face/voice models loaded and the CUDA STT worker resident. Live service processed "Hello, what's my name?" during the tap (event 46). Measured `MemAvailable`: whole capture minimum **1463.6 MiB**; speech window minimum 1463.6 MiB; after speech end + 3 s (VAD tail + CUDA STT + VLM start) minimum **1474.2 MiB**; pre-speech ~1481 MiB. During-STT available is therefore **~1.44 GiB (1474 MiB)**, comfortably above the 800 MiB gate. Idle soak samples over the same period were 1481–1497 MiB (available fluctuates ~1.45–1.60 GiB with live VLM/TTS/CT2 use). Soak results: see §4 below / `~/soak_a2.log`.
 
 **Live trigger-and-return cycle (real service, real camera, real user):**
 1. First service start with `ENABLE_PRESENCE=1` (04:34): face detected on the live frame → person #1 created, `name_asked=1`; user spoke live "Hello, my name is Alexander" → event 41 logged with `speaker_id=1`, live name learned as **Alexander**, 256-d voice embedding enrolled; async description stored (trailing connector trimmed to "A man with a shaved head and a mustache, wearing a red flag"). Greeting VLM calls are visible in `journalctl -u cosmos-llama` (~1.9 s each at 512 image tokens).
@@ -296,7 +309,7 @@ export PRESENCE_SUSTAINED_SECS="${PRESENCE_SUSTAINED_SECS:-3.0}"
 export PRESENCE_ABSENT_RESET_SECS="${PRESENCE_ABSENT_RESET_SECS:-5.0}"
 export PRESENCE_POLL_SECS="${PRESENCE_POLL_SECS:-2.5}"
 export FACE_MATCH_THRESHOLD="${FACE_MATCH_THRESHOLD:-0.5}"
-export VOICE_MATCH_THRESHOLD="${VOICE_MATCH_THRESHOLD:-0.6}"
+export VOICE_MATCH_THRESHOLD="${VOICE_MATCH_THRESHOLD:-0.55}"
 export VOICE_ENROLL_MIN_DURATION="${VOICE_ENROLL_MIN_DURATION:-1.5}"
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"
 ```
@@ -334,7 +347,7 @@ tail -20 ~/run_web_vision_chat_audio.log
 | `PRESENCE_ABSENT_RESET_SECS` | `5.0` | face-absent duration before reset / next visitor |
 | `PRESENCE_POLL_SECS` | `2.5` | presence camera poll cadence |
 | `FACE_MATCH_THRESHOLD` | `0.5` | cosine similarity for matching a face embedding |
-| `VOICE_MATCH_THRESHOLD` | `0.6` | cosine similarity for matching a voice embedding |
+| `VOICE_MATCH_THRESHOLD` | `0.55` | cosine similarity for matching a voice embedding (real return utterances 0.575–0.668; different speakers ~−0.05) |
 | `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance duration for voice enrollment (seconds) |
 | `GOLOVA_MODELS_DIR` | `~/golova/models` | root directory for A2 ONNX models |
 | `FACE_DETECTOR_MODEL`, `FACE_EMBEDDER_MODEL`, `VOICE_EMBEDDER_MODEL` | `models/face/…`, `models/voice/…` | optional per-model path overrides |
@@ -499,7 +512,7 @@ Process RSS (A2 live): `llama-server` 3452 MB (`-ngl 999 -c 4096 --image-min-tok
 | `~/golova/app/recognition.py` | ONNX face detector/embedder + WeSpeaker voice embedder + pure NumPy Kaldi fbank (`FaceRecognizer`, `VoiceEmbedder`, `compute_fbank`) |
 | `~/golova/app/presence.py` | `PresenceLoop`, `RuntimeState`, `DescriptionWorker`, name regex/VLM extraction |
 | `~/golova/scripts/test_recognition.py` | Offline A2 ONNX recognition tests (5 cases) |
-| `~/golova/scripts/test_presence.py` | Offline A2 presence/enrollment/name tests with mocked camera/VLM (7 cases) |
+| `~/golova/scripts/test_presence.py` | Offline A2 presence/enrollment/name tests with mocked camera/VLM (8 cases) |
 | `~/golova/models/face/version-RFB-320.onnx` | UltraFace RFB-320 face detector (1.1 MB, gitignored) |
 | `~/golova/models/face/w600k_mbf.onnx` | InsightFace MobileFaceNet embedder (13.6 MB, 512-d, gitignored) |
 | `~/golova/models/voice/wespeaker_resnet34.onnx` | WeSpeaker ResNet34 voice embedder (26.5 MB, 256-d, gitignored) |
@@ -589,7 +602,7 @@ Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russ
 ```bash
 cd ~/golova
 python3 scripts/test_recognition.py     # 5/5 offline ONNX face/voice tests
-python3 scripts/test_presence.py        # 7/7 offline presence/name tests
+python3 scripts/test_presence.py        # 8/8 offline presence/name tests
 python3 scripts/test_memory.py          # 12/12 offline memory/persons/prompt tests
 GOLOVA_MODELS_DIR=/tmp/a2_models python3 scripts/download_models.py   # fetch A2 ONNX models (idempotent)
 python3 -m app.memory --persons --events 0        # list visitors (id, name, encounters, face/voice, look)
@@ -636,10 +649,13 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 | OOM pressure | No swap/zram currently (disabled on request); ~1.57 GiB available headroom with A2 presence loaded (1608 MiB). Mitigate with `ENABLE_PRESENCE=0`, `-c 4096`, `STT_MODEL=base`, `ENABLE_TTS=0`, or re-enable zram as above |
 | A2 presence models missing / load error | `models/face/*.onnx` absent or ONNX Runtime failure | `[presence] disabled: …` logged, service continues VAD-only; run `python3 scripts/download_models.py` (missing voice model only disables voice enrollment) |
 | A2 face never triggers / triggers too early | face too small/off-center, threshold or sustained timing | Tune `PRESENCE_SUSTAINED_SECS`, `FACE_MATCH_THRESHOLD`; `pick_best` requires bbox width ≥8% of frame and score ≥0.5 |
-| A2 voice enrollment too strict/loose | speaker embedding domain / threshold | Tune `VOICE_MATCH_THRESHOLD` (0.6 default; same speaker measured 0.70–0.82, different speakers ~-0.05) and `VOICE_ENROLL_MIN_DURATION` (1.5 s) |
+| A2 voice enrollment too strict/loose | speaker embedding domain / threshold | Tune `VOICE_MATCH_THRESHOLD` (0.55 default; same speaker 0.70–0.82 on test wavs, real return utterances 0.575–0.668, different speakers ~-0.05) and `VOICE_ENROLL_MIN_DURATION` (1.5 s) |
 | WeSpeaker ONNX `feats` shape/type error | model expects `[B,T,80]` Kaldi fbank, not waveform | Use `recognition.compute_fbank()` / `VoiceEmbedder.embed()`; do not feed raw audio to the ONNX graph |
 | Live presence lines missing from log | Python stdout block-buffered when redirected | Launcher exports `PYTHONUNBUFFERED=1`; presence `log` flushes each line |
 | A2 look description looks cut mid-phrase | VLM exceeded 15 words | Stored max 15 words; trailing connectors (with/a/and…) are trimmed in `update_person_look_description`, e.g. "…wearing a red flag with a" → "…wearing a red flag" |
+| A2 name missed for "I'm Dispatcher" / "This is X" / "X here" | old regex only knew my name is / I'm called / I am / call me | Added `I'm X` / `I am X` / `This is X` / `X here` / `my name X` / `me X` patterns + fallback trigger for capitalized word after I'm/I am/This is; tests cover each form and negatives (`I am hungry`, `This is a flag`) |
+| A2 voice match just misses on a real return utterance | 0.6 threshold too strict for shorter/far-field speech | Default lowered to 0.55; measured real return cosines 0.575–0.668, different speakers ~−0.05; tune with `VOICE_MATCH_THRESHOLD` |
+| A2 duplicate persons from face false-negative | embedding below 0.5 creates a new row | Review log `[presence] possible duplicate face: new #id cosine=… with #old` when nearest existing cosine is 0.35–0.5; check `--persons` encounter_count=1 rows for review (no auto-merge) |
 
 ---
 

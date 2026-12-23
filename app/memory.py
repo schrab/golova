@@ -425,13 +425,14 @@ class MemoryStore:
             row = self._db.execute("SELECT * FROM persons WHERE id = ?", (int(person_id),)).fetchone()
         return self._row_to_person(row) if row else None
 
-    def find_person_by_face(self, face_embedding: np.ndarray, threshold: float = 0.5) -> Optional[int]:
+    def nearest_person_by_face(self, face_embedding: np.ndarray) -> tuple[Optional[int], float]:
+        """Best face match regardless of threshold: (person_id or None, cosine score)."""
         query = np.asarray(face_embedding, dtype=np.float32).reshape(-1)
         with self._lock:
             rows = self._db.execute(
                 "SELECT id, face_embedding FROM persons WHERE face_embedding IS NOT NULL"
             ).fetchall()
-        best_id, best_score = None, float(threshold)
+        best_id, best_score = None, -1.0
         for row in rows:
             blob = row["face_embedding"]
             if blob is None or len(blob) % 4 != 0:
@@ -440,13 +441,17 @@ class MemoryStore:
             if vec is None or vec.size != query.size:
                 continue
             score = _cosine(query, vec)
-            if score >= best_score:
-                # strictly greater required after the first candidate to keep ties deterministic
-                if best_id is None or score > best_score:
-                    best_id, best_score = int(row["id"]), score
-        return best_id
+            if best_id is None or score > best_score:
+                best_id, best_score = int(row["id"]), score
+        return best_id, best_score
 
-    def find_person_by_voice(self, voice_embedding: np.ndarray, threshold: float = 0.6) -> Optional[int]:
+    def find_person_by_face(self, face_embedding: np.ndarray, threshold: float = 0.5) -> Optional[int]:
+        best_id, best_score = self.nearest_person_by_face(face_embedding)
+        if best_id is not None and best_score >= float(threshold):
+            return best_id
+        return None
+
+    def find_person_by_voice(self, voice_embedding: np.ndarray, threshold: float = 0.55) -> Optional[int]:
         query = np.asarray(voice_embedding, dtype=np.float32).reshape(-1)
         with self._lock:
             rows = self._db.execute(

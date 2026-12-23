@@ -70,7 +70,7 @@ golova/
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
-│   ├── test_presence.py            # offline presence/name tests with mocked camera/VLM (7 cases)
+│   ├── test_presence.py            # offline presence/name tests with mocked camera/VLM (8 cases)
 │   └── test_memory.py              # offline memory tests (12 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
@@ -161,7 +161,7 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `PRESENCE_ABSENT_RESET_SECS` | `5.0` | face-absent duration before reset / ready for next visitor |
 | `PRESENCE_POLL_SECS` | `2.5` | presence camera poll cadence |
 | `FACE_MATCH_THRESHOLD` | `0.5` | cosine threshold for matching a face embedding |
-| `VOICE_MATCH_THRESHOLD` | `0.6` | cosine threshold for matching a voice embedding |
+| `VOICE_MATCH_THRESHOLD` | `0.55` | cosine threshold for matching a voice embedding (real return utterances measured 0.575–0.668; different speakers ~−0.05) |
 | `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance seconds for voice enrollment |
 | `GOLOVA_MODELS_DIR` | `<repo>/models` | root for A2 ONNX models |
 | `FACE_DETECTOR_MODEL`, `FACE_EMBEDDER_MODEL`, `VOICE_EMBEDDER_MODEL` | under `models/` | optional per-model path overrides |
@@ -187,7 +187,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
-python3 scripts/test_presence.py             # presence state machine / enrollment / names (7 cases)
+python3 scripts/test_presence.py             # presence state machine / enrollment / names (8 cases)
 python3 scripts/test_memory.py               # 12 offline memory tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
@@ -257,8 +257,16 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   look description (non-blocking); mark `name_asked`.
 - Utterances (`process_utterance`): if a face person is active and STT duration ≥1.5 s, enroll the 256-d
   voice embedding once; log events with `speaker_id = str(person_id)`; after the answer try name extraction
-  (regex: `my name is / I'm called / call me / меня зовут …`, then tiny VLM fallback when a name attempt is
-  detected). Name/id/description persist across restarts.
+  (regex: `my name is / my name / I'm called / I'm X / I am X / This is X / X here / call me / me X / меня зовут …`;
+  then tiny VLM fallback when a name attempt or capitalized word after I'm/I am/This is is detected).
+  Name/id/description persist across restarts.
+- Duplicate-face guard: when a new face row is created, a nearest-existing match with cosine ≥0.35 is logged
+  as `[presence] possible duplicate face: new #id cosine=… with #old (below 0.5 threshold; review with --persons)`
+  (review-only, no auto-merge).
+- Voice-only match: `find_person_by_voice` default threshold is now **0.55**. Real return utterances from the
+  enrolled user scored **0.668** (2.0 s) and **0.575** (1.8 s) against the stored embedding; the 0.6 default
+  would have missed the 1.8 s utterance (different speakers ~−0.05). Measured live during-STT available
+  memory: **~1.44 GiB (1474 MiB)** while the CUDA worker ran, above the 800 MiB gate.
 - Persona is now a curious gallery host (≤70 tokens / 280 chars), and `build_prompt()` speaker branches:
   unknown visitor, returning unnamed visitor (met Nx + description + name hint if `name_asked < 2`), or
   named visitor (met Nx + description). Budget is **≤350 tokens** (worst-case measured: unknown 332, known

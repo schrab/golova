@@ -378,13 +378,22 @@ def test_persons_schema_and_crud(tmp):
     assert mem.find_person_by_face(face, threshold=0.5) == pid
     assert mem.find_person_by_face(np.array([0.99, 0.1, 0.0, 0.0], dtype=np.float32), threshold=0.5) == pid
     assert mem.find_person_by_face(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32), threshold=0.5) is None
+    # near-miss (cosine ~0.4) is visible to duplicate review even though below threshold
+    near_face = np.array([0.4, 0.9165, 0.0, 0.0], dtype=np.float32)
+    nid, nscore = mem.nearest_person_by_face(near_face)
+    assert nid == pid and 0.39 <= nscore <= 0.41, (nid, nscore)
+    assert mem.find_person_by_face(near_face, threshold=0.5) is None
 
     # voice embedding update/find
     voice = np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
     assert mem.update_person_voice_embedding(pid, voice)
     assert np.allclose(mem.get_person(pid)["voice_embedding"], voice)
     assert mem.find_person_by_voice(voice, threshold=0.6) == pid
-    assert mem.find_person_by_voice(np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), threshold=0.6) is None
+    # real return utterances scored 0.575-0.668; default 0.55 accepts ~0.57 but 0.6 would not
+    near = np.array([0.8216, 0.57, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    assert mem.find_person_by_voice(near) == pid
+    assert mem.find_person_by_voice(near, threshold=0.6) is None
+    assert mem.find_person_by_voice(np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)) is None
     assert mem.get_meta("voice_embedding_dim") == "8"
 
     # updates and encounter counters

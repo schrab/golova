@@ -15,7 +15,7 @@ Env overrides (read at import, and overridable per PresenceLoop instance):
   PRESENCE_SUSTAINED_SECS=3.0    sustained face threshold
   PRESENCE_ABSENT_RESET_SECS=5.0 face-absent reset threshold
   FACE_MATCH_THRESHOLD=0.5       cosine face match threshold (recognition.py)
-  VOICE_MATCH_THRESHOLD=0.6      cosine voice match threshold (recognition.py)
+  VOICE_MATCH_THRESHOLD=0.55     cosine voice match threshold (recognition.py)
   VOICE_ENROLL_MIN_DURATION=1.5  min utterance duration for voice enrollment
 """
 
@@ -104,29 +104,38 @@ def _query_vlm(
     return ""
 
 
-_NAME_RE = re.compile(
-    r"(?i:my name is|i'?m called|i am called|i am|call me)\s+([A-Z][a-z]{2,20})\b"
-)
+# Phrase is case-insensitive, captured name requires an uppercase first letter.
+_NAME_RES = [
+    re.compile(
+        r"\b(?i:my name is|my name's|my name|i'?m called|i am called|call me|me)\s+([A-Z][a-z]{2,20})\b"
+    ),
+    re.compile(r"(?i:\bi'?m|\bi am)\s+([A-Z][a-z]{2,20})\b"),
+    re.compile(r"(?i:\bthis is)\s+([A-Z][a-z]{2,20})\b"),
+    re.compile(r"\b([A-Z][a-z]{2,20})\s+here\b"),
+]
 _NAME_RE_RU = re.compile(r"(?:меня зовут|моё имя|мое имя)\s+([А-ЯЁ][а-яё]{2,20})\b", re.IGNORECASE)
 _NAME_STOPWORDS = {
     "hungry", "tired", "fine", "good", "here", "ready", "sorry", "from", "looking",
     "happy", "sad", "just", "not", "the", "this", "that", "russian", "english",
-    "golova", "fine", "okay", "sure", "done", "back", "still", "also", "very",
+    "golova", "okay", "sure", "done", "back", "still", "also", "very", "going",
+    "here", "really", "working", "wearing", "curious", "nice", "great", "ok",
 }
 _NAME_ATTEMPT_RE = re.compile(
-    r"(?i)(?:\bname\b|\bnamed\b|\bcalled\b|call me|меня зовут|мо[её] имя|звать|зовут)"
+    r"(?i:\bname\b|\bnamed\b|\bcalled\b|call me|меня зовут|мо[её] имя|звать|зовут)"
+    r"|(?i:\bi'?m|\bi am|\bthis is)\s+[A-ZА-ЯЁ][a-zа-яё]{2,}"
 )
 
 
 def extract_name_from_text(text: str) -> Optional[str]:
-    """Regex name extraction: 'my name is Ivan', "I'm called Ivan", 'I am Ivan'."""
+    """Regex name extraction for 'my name is Ivan', "I'm Ivan", 'This is Ivan', 'Ivan here'."""
     if not text:
         return None
-    m = _NAME_RE.search(text)
-    if m:
-        candidate = m.group(1).strip()
-        if candidate.lower() not in _NAME_STOPWORDS:
-            return candidate
+    for pattern in _NAME_RES:
+        m = pattern.search(text)
+        if m:
+            candidate = m.group(1).strip()
+            if candidate.lower() not in _NAME_STOPWORDS:
+                return candidate
     m = _NAME_RE_RU.search(text)
     if m:
         return m.group(1).strip()
@@ -359,12 +368,21 @@ class PresenceLoop(threading.Thread):
             person = None
             if self.memory is not None and getattr(face, "embedding", None) is not None:
                 try:
-                    person_id = self.memory.find_person_by_face(
-                        face.embedding, threshold=self.face_threshold
+                    nearest_id, nearest_score = self.memory.nearest_person_by_face(face.embedding)
+                    person_id = (
+                        nearest_id
+                        if nearest_id is not None and nearest_score >= self.face_threshold
+                        else None
                     )
                     if person_id is None:
                         person_id = self.memory.create_person(face.embedding, first_seen=wall)
                         is_new = True
+                        if nearest_id is not None and nearest_score >= 0.35:
+                            self._log(
+                                f"[presence] possible duplicate face: new #{person_id} "
+                                f"cosine={nearest_score:.3f} with #{nearest_id} "
+                                f"(below {self.face_threshold:.2f} threshold; review with --persons)"
+                            )
                     else:
                         self.memory.increment_encounter(person_id, wall)
                     person = self.memory.get_person(person_id)
