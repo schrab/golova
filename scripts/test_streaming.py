@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Offline tests for streaming EN->RU translation + TTS pipeline (no models)."""
+
+import sys
+import threading
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from app.streaming import SentenceStream, StreamingRuPipeline  # noqa: E402
+
+
+class FakeBroadcaster:
+    def __init__(self):
+        self.messages = []
+        self._lock = threading.Lock()
+
+    def send(self, msg):
+        with self._lock:
+            self.messages.append(dict(msg))
+
+    def tokens(self):
+        with self._lock:
+            return [m["text"] for m in self.messages if m.get("type") == "token"]
+
+
+class FakeTTS:
+    def __init__(self, started=None):
+        self.spoken = []
+        self._lock = threading.Lock()
+        self._started = started
+
+    def speak(self, text):
+        with self._lock:
+            self.spoken.append(text)
+        if self._started is not None:
+            self._started.set()
+        time.sleep(0.02)
+
+
+def test_sentence_stream():
+    s = SentenceStream()
+    assert s.feed("Hel") == []
+    assert s.feed("lo. Wor") == ["Hello."]
+    assert s.feed("ld? Ok") == ["World?"]
+    assert s.flush() == ["Ok"]
+    assert s.flush() == []
+
+    # Decimal points are not sentence boundaries; newlines are.
+    s = SentenceStream()
+    assert s.feed("Pi is 3.") == []
+    assert s.feed("14 today. Next") == ["Pi is 3.14 today."]
+    assert s.feed("\nLast line") == ["Next"]
+    assert s.flush() == ["Last line"]
+
+
+def test_pipeline_overlap_and_order():
+    broadcaster = FakeBroadcaster()
+    tts_started = threading.Event()
+    tts = FakeTTS(started=tts_started)
+    calls = []
+
+    def translate(sentence):
+        calls.append(sentence)
+        return {
+            "First sentence.": "Первое предложение.",
+            "Second sentence?": "Второе предложение?",
+        }[sentence]
+
+    started = time.perf_counter()
+    pipe = StreamingRuPipeline(
+        broadcaster=broadcaster,
+        translate_fn=translate,
+        tts=tts,
+        vlm_started=started,
+    )
+    try:
+        pipe.feed("First sentence. ")
+        # Translation and TTS must begin while the VLM stream is still open.
+        assert tts_started.wait(2.0), "TTS did not start before stream finished"
+        pipe.feed("Second sentence?")
+        answer, translate_time, first_ru_time = pipe.finish_translation()
+        pipe.wait_tts()
+    finally:
+        pipe.shutdown()
+
+    assert calls == ["First sentence.", "Second sentence?"], calls
+    assert answer == "Первое предложение. Второе предложение?", answer
+    assert broadcaster.tokens() == [
+        "Первое предложение.",
+        " Второе предложение?",
+    ], broadcaster.tokens()
+    assert tts.spoken == [
+        "Первое предложение.",
+        "Второе предложение?",
+    ], tts.spoken
+    assert translate_time >= 0.0
+    assert first_ru_time is not None and first_ru_time >= 0.0
+
+
+def test_translate_fallback_and_shutdown():
+    broadcaster = FakeBroadcaster()
+
+    def broken_translate(sentence):
+        raise RuntimeError("translator unavailable")
+
+    pipe = StreamingRuPipeline(
+        broadcaster=broadcaster,
+        translate_fn=broken_translate,
+        tts=None,
+    )
+    try:
+        pipe.feed("Fallback works.")
+        answer, _, _ = pipe.finish_translation()
+    finally:
+        pipe.shutdown()
+    assert answer == "Fallback works.", answer
+    assert broadcaster.tokens() == ["Fallback works."], broadcaster.tokens()
+
+    # shutdown() without finish_translation() must still terminate workers.
+    pipe2 = StreamingRuPipeline(
+        broadcaster=FakeBroadcaster(),
+        translate_fn=lambda s: s,
+        tts=None,
+    )
+    pipe2.feed("Partial")
+    pipe2.shutdown()
+    assert not pipe2._translator_thread.is_alive()
+    pipe2.shutdown()  # idempotent
+
+
+def test_process_utterance_streaming_ru():
+    import numpy as np
+    import run_web_vision_chat_audio as chat
+
+    class FakeSTT:
+        def transcribe(self, audio, sample_rate=16000, task=None):
+            return {"text": "What is on the table?", "duration": 1.2}
+
+    class FakeCam:
+        def read_live(self):
+            return None
+
+    class FakeLLM:
+        system_prompt = "You are Golova."
+
+        def generate_stream(self, question, system_prompt=None, images_b64=None):
+            yield ("There is a red cup. ", {})
+            time.sleep(0.01)
+            yield ("It sits on the table.", {})
+
+    translations = {
+        "There is a red cup.": "Там красная чашка.",
+        "It sits on the table.": "Она стоит на столе.",
+    }
+    original = chat.tr_en2ru_safe
+    chat.tr_en2ru_safe = lambda s: translations[s]
+    broadcaster = FakeBroadcaster()
+    tts = FakeTTS()
+    try:
+        answer = chat.process_utterance(
+            np.zeros(1600, dtype=np.float32),
+            stt=FakeSTT(),
+            llm=FakeLLM(),
+            cam=FakeCam(),
+            broadcaster=broadcaster,
+            ru_mode=True,
+            tts=tts,
+            memory=None,
+        )
+    finally:
+        chat.tr_en2ru_safe = original
+
+    assert answer == "Там красная чашка. Она стоит на столе.", answer
+    assert broadcaster.tokens() == [
+        "Там красная чашка.",
+        " Она стоит на столе.",
+    ], broadcaster.tokens()
+    done = [m for m in broadcaster.messages if m.get("type") == "done"][-1]
+    assert done["en"] == "There is a red cup. It sits on the table.", done
+    assert done["ru"] == answer, done
+    assert done["first_ru_time"] is not None, done
+    assert tts.spoken == [
+        "Там красная чашка.",
+        "Она стоит на столе.",
+    ], tts.spoken
+
+
+def main():
+    tests = [
+        test_sentence_stream,
+        test_pipeline_overlap_and_order,
+        test_translate_fallback_and_shutdown,
+        test_process_utterance_streaming_ru,
+    ]
+    for fn in tests:
+        t0 = time.perf_counter()
+        fn()
+        print(f"PASS {fn.__name__} ({time.perf_counter() - t0:.2f}s)", flush=True)
+
+
+if __name__ == "__main__":
+    main()

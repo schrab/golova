@@ -56,6 +56,7 @@ from app.llm import LLM
 from app.memory import MemoryStore, SummaryWorker
 from app.pipeline import SAMPLE_RATE, MicRecorder, load_silero, vad_loop, warmup_stt
 from app.stt import STT, resolve_stt_config
+from app.streaming import StreamingRuPipeline
 from app.translate import tr_en2ru, tr_en2ru_safe  # re-exported for tests
 from app.web import Broadcaster, start_web_server
 
@@ -202,80 +203,108 @@ def process_utterance(
     ttft = None
     vlm_error = None
     t_vlm = time.perf_counter()
+    pipeline = None
+    if ru_mode:
+        pipeline = StreamingRuPipeline(
+            broadcaster=broadcaster,
+            translate_fn=tr_en2ru_safe,
+            tts=tts,
+            console=console,
+            vlm_started=t_vlm,
+        )
     try:
-        for content, meta in llm.generate_stream(
-            question, system_prompt=system_prompt,
-            images_b64=[frame] if frame else None
-        ):
-            if content:
-                if ttft is None:
-                    ttft = time.perf_counter() - t_vlm
-                full += content
-                console.print(content, end="")
-    except Exception as e:
-        vlm_error = str(e)
-        print(f"VLM query error: {e}")
-    vlm_time = time.perf_counter() - t_vlm
-    console.print()
+        try:
+            for content, meta in llm.generate_stream(
+                question, system_prompt=system_prompt,
+                images_b64=[frame] if frame else None
+            ):
+                if content:
+                    if ttft is None:
+                        ttft = time.perf_counter() - t_vlm
+                    full += content
+                    if pipeline is not None:
+                        pipeline.feed(content)
+                    console.print(content, end="")
+        except Exception as e:
+            vlm_error = str(e)
+            print(f"VLM query error: {e}")
+        vlm_time = time.perf_counter() - t_vlm
+        console.print()
 
-    en_answer = full.strip()
-    if not en_answer:
-        broadcaster.send({
+        en_answer = full.strip()
+        if pipeline is not None:
+            answer, translate_time, first_ru_time = pipeline.finish_translation()
+        else:
+            answer = en_answer
+            translate_time = 0.0
+            first_ru_time = None
+
+        if not en_answer:
+            broadcaster.send({
+                "type": "done",
+                "ttft": round(ttft, 2) if ttft else None,
+                "vlm_time": round(vlm_time, 2),
+                "tokens": 0,
+                "error": vlm_error or "empty VLM response",
+            })
+            return ""
+
+        if pipeline is None:
+            broadcaster.send({"type": "token", "text": answer})
+        else:
+            if answer != en_answer:
+                console.print(f"[dim]RU: {answer}[/dim]")
+            else:
+                print("[trans] en2ru passthrough (untranslated English answer)")
+            if first_ru_time is not None:
+                print(
+                    f"[stream] first RU sentence at {first_ru_time:.2f}s, "
+                    f"translation total {translate_time:.2f}s"
+                )
+
+        done_msg = {
             "type": "done",
             "ttft": round(ttft, 2) if ttft else None,
             "vlm_time": round(vlm_time, 2),
-            "tokens": 0,
-            "error": vlm_error or "empty VLM response",
-        })
-        return ""
+            "tokens": len(en_answer.split()),
+        }
+        if ru_mode:
+            done_msg.update({
+                "en": en_answer,
+                "ru": answer,
+                "stt_time": round(stt_time, 2),
+                "translate_time": round(translate_time, 2),
+                "first_ru_time": (
+                    round(first_ru_time, 2) if first_ru_time is not None else None
+                ),
+            })
+        broadcaster.send(done_msg)
 
-    answer = en_answer
-    translate_time = 0.0
-    if ru_mode:
-        t_tr = time.perf_counter()
-        answer = tr_en2ru_safe(en_answer)
-        translate_time = time.perf_counter() - t_tr
-        if answer != en_answer:
-            console.print(f"[dim]RU: {answer}[/dim]")
-        else:
-            print("[trans] en2ru passthrough (untranslated English answer)")
+        if memory is not None:
+            try:
+                memory.log_event(
+                    kind="utterance",
+                    speaker_id=None,
+                    text_ru="",
+                    text_en=question,
+                    answer_ru=answer if ru_mode else "",
+                    answer_en=en_answer,
+                    frame_b64_ref=None,
+                )
+            except Exception as e:
+                print(f"[mem] log_event error: {e}")
 
-    broadcaster.send({"type": "token", "text": answer})
-    done_msg = {
-        "type": "done",
-        "ttft": round(ttft, 2) if ttft else None,
-        "vlm_time": round(vlm_time, 2),
-        "tokens": len(en_answer.split()),
-    }
-    if ru_mode:
-        done_msg.update({
-            "en": en_answer,
-            "ru": answer,
-            "stt_time": round(stt_time, 2),
-            "translate_time": round(translate_time, 2),
-        })
-    broadcaster.send(done_msg)
-
-    if memory is not None:
-        try:
-            memory.log_event(
-                kind="utterance",
-                speaker_id=None,
-                text_ru="",
-                text_en=question,
-                answer_ru=answer if ru_mode else "",
-                answer_en=en_answer,
-                frame_b64_ref=None,
-            )
-        except Exception as e:
-            print(f"[mem] log_event error: {e}")
-
-    if tts is not None:
-        try:
-            tts.speak(answer)
-        except Exception as e:
-            print(f"TTS error: {e}")
-    return answer
+        if pipeline is not None:
+            pipeline.wait_tts()
+        elif tts is not None:
+            try:
+                tts.speak(answer)
+            except Exception as e:
+                print(f"TTS error: {e}")
+        return answer
+    finally:
+        if pipeline is not None:
+            pipeline.shutdown()
 
 
 def main():

@@ -24,11 +24,13 @@ Mic (USB Audio) -> Silero VAD (vad_loop) -> faster-whisper small (CUDA fp16 work
 English transcript (shown in UI as `transcript`, printed on console)
     + Camera frame (/dev/video0) -> Cosmos VLM (llama.cpp :8090)
     v
-English VLM answer
-    |  CT2 opus-mt-en-ru int8 (in-process, lazy-loaded, app/translate.py)
+English VLM answer (streamed token by token)
+    |  complete English sentence boundary detected -> CT2 opus-mt-en-ru int8
+    |  immediately in a translator worker (app/streaming.py), in order
     v
-Russian answer -> WebSocket `token` (Russian text) + `done` (en + ru + timings)
-    -> Piper TTS worker (ru_RU-dmitri-medium) -> `paplay` (sentence by sentence)
+Russian sentence -> WebSocket `token` (one per translated sentence) + `done` (en + ru + timings)
+    -> Piper TTS worker (ru_RU-dmitri-medium) -> `paplay` sentence by sentence
+    -> translation and TTS overlap the ongoing VLM stream
     -> mic.resume() only after playback finishes (no feedback loop)
 ```
 
@@ -123,13 +125,30 @@ setsid nohup bash ~/start_minimal_ws.sh > ~/run_web_vision_chat_minimal.log 2>&1
 - Silero VAD (`vad_loop`) segments utterances; mic is paused during STT/VLM/TTS and resumed afterwards
 - faster-whisper STT: `STT_DEVICE=cuda` default (`float16` in resident worker subprocess) or `STT_DEVICE=cpu` (`int8`), `beam_size=1`, `language=ru`, `task="translate"` (Russian mode)
 - Filler filter: any question kept; otherwise >=2 meaningful words in ru mode (>=3 in en mode), both Russian/English filler lists
-- Per utterance: capture latest camera frame -> Cosmos VLM (English prompt in ru mode: system prompt asks for 1-2 short plain-English sentences, no markdown)
-- Russian mode: English answer -> CT2 en->ru -> WebSocket messages:
+- Per utterance: capture latest camera frame -> Cosmos VLM (English prompt in ru mode: system prompt asks for 1-2 short plain-English sentences, no markdown); the VLM answer is consumed as a stream
+- Russian mode (streaming, always on in ru mode): complete English sentences are detected on the VLM stream and translated immediately in order by a background translator worker; each translated sentence is broadcast as a `token` and queued to a sequential TTS worker while the VLM keeps generating. Any trailing fragment is translated at stream end.
   - `{"type":"transcript","text":"<EN translated>","translated":true,"stt_time":..,"duration":..}`
-  - `{"type":"token","text":"<RU answer>"}`
-  - `{"type":"done","ttft":..,"vlm_time":..,"tokens":..,"stt_time":..,"translate_time":..,"en":"<EN answer>","ru":"<RU answer>"}`
-- TTS (when `ENABLE_TTS=1`): `PiperTTS.speak(ru_answer)` splits text into sentences, synthesizes each in the worker, writes a temp WAV (22.05 kHz) and plays via `paplay`; runs before `mic.resume()`
-- Errors never crash the loop: translation failure -> English passthrough; VLM failure -> `done` with `error` (mic resumes); Piper worker crash -> respawned on next sentence, text-only continues if it cannot
+  - one `{"type":"token","text":"<RU sentence>"}` per complete translated sentence (subsequent chunks carry a leading space; UI concatenates them)
+  - `{"type":"done","ttft":..,"vlm_time":..,"tokens":..,"stt_time":..,"translate_time":..,"first_ru_time":..,"en":"<EN answer>","ru":"<RU answer>"}`
+- TTS (when `ENABLE_TTS=1`): the streaming TTS worker calls `PiperTTS.speak(sentence)` per translated sentence; Piper synthesizes it in the worker, writes a temp WAV (22.05 kHz) and plays via `paplay`, starting while the VLM is still generating. `wait_tts()` drains playback before `mic.resume()`.
+- Errors never crash the loop: translation failure -> English passthrough (merged into the stream); VLM failure -> `done` with `error` (mic resumes); Piper worker crash -> respawned on next sentence, text-only continues if it cannot; pipeline threads are always shut down in a `finally` block
+
+### Streaming sentence translation + TTS (P1, Dec 24 2026)
+
+**Implementation:** `app/streaming.py` — `SentenceStream` splits VLM output on sentence-final punctuation followed by whitespace (or newline), keeping trailing punctuation/decimal points safe across chunks; `StreamingRuPipeline` runs one ordered translator thread and one sequential TTS thread. `process_utterance()` feeds VLM content into `feed()`, calls `finish_translation()` at stream end, sends `done`/logs memory, then `wait_tts()` before returning; `shutdown()` in `finally` joins both workers on any error. The old code translated the completed answer and only then started TTS.
+
+**Benchmark (real Cosmos :8090, real camera frame, real CPU CT2 en->ru, real Piper worker + `paplay` to a temporary PulseAudio null sink; 3 prompts asking for 2-4 sentences, chat service stopped during run, restored afterwards):**
+
+| Run (answer sentences) | VLM total | Translate total | First RU token | First audio | Serial first-text est. | Serial first-audio est. | Serial total est. | Streaming total | Saved (first text / first audio / total) |
+|---|---|---|---|---|---|---|---|---|---|
+| 3 sentences | 3.97 s | 1.37 s | 3.458 s | 4.210 s | 5.34 s | 6.092 s | 17.886 s | 16.005 s | **1.882 s / 1.882 s / 1.881 s** |
+| 2 sentences | 3.88 s | 0.74 s | 3.684 s | 4.100 s | 4.62 s | 5.036 s | 13.695 s | 12.759 s | **0.936 s / 0.936 s / 0.936 s** |
+| 4 sentences | 5.07 s | 1.43 s | 3.782 s | 4.304 s | 6.50 s | 7.023 s | 24.112 s | 21.394 s | **2.718 s / 2.718 s / 2.718 s** |
+| **median** | **3.97 s** | **1.37 s** | **3.684 s** | **4.210 s** | **5.34 s** | **6.092 s** | **17.886 s** | **16.005 s** | **1.882 s / 1.882 s / 1.881 s** |
+
+Serial estimates use the same run's measured VLM time + measured translation total + measured Piper synth/playback time (the old pipeline's order). Single-sentence answers see ~0 gain (nothing to overlap; mixed first set confirmed one 3-sentence answer saved 2.232 s and two single-sentence answers saved ~0). VLM TTFT was 2.55-2.77 s; first translated sentence arrived at 3.46-3.78 s and first audio at 4.10-4.30 s, in the 4-sentence run before the VLM even finished (5.07 s). No new env flag/dependency; revert with `ASSISTANT_LANG=en` or git revert. Results: `~/p1_stream_results_multi.json`, log `~/p1_stream_bench.log`.
+
+**Unit tests:** `python3 scripts/test_streaming.py` — 4/4 PASS (chunk boundaries/decimals/newlines, TTS starts while stream open, ordered tokens/TTS, translator error fallback + shutdown idempotence, `process_utterance` integration).
 
 ### Launcher: repo `~/golova/scripts/start_minimal_audio.sh` (wrapper `~/start_minimal_audio.sh` execs it)
 ```bash
@@ -245,7 +264,7 @@ Cosmos-Reason2-2B is English-only and there is no RAM for a second big VLM, so R
 | CT2 en->ru (warm, per sentence) | ~0.12-0.35 s (first load ~0.4-0.7 s) |
 | Piper load / synth 2.4 s speech | ~1.0 s / ~0.26 s |
 | Cosmos VLM with frame (1-2 sentences) | ~2.7-4.1 s |
-| Live pipeline: STT -> UI token+done | ~6.5-8 s total (text appears before TTS starts) |
+| Live pipeline: STT -> UI first token / first audio | first sentence ~3.5-3.8 s after VLM start (overlaps VLM); total audio still includes VLM + speech playback; single-sentence answers start TTS right after VLM (see §4 streaming benchmark) |
 
 ### Dependencies installed on the Jetson
 ```bash
@@ -332,9 +351,11 @@ Process RSS: `llama-server` ~3.7 GB (`-c 4096`), CUDA STT worker `stt_cuda_worke
 | `~/golova/run_web_vision_chat_audio.py` | Audio Web Vision Chat with Russian sandwich + TTS (8092) |
 | `~/golova/app/` | Needed app modules (`audio`, `camera`, `config`, `llm`, `pipeline`, `stt`, `web`, `translate`, `piper_tts_client`, `piper_worker`) |
 | `~/golova/app/translate.py` | Inline CT2 en->ru translator (`tr_en2ru`, `tr_en2ru_safe`) |
+| `~/golova/app/streaming.py` | Incremental sentence splitter + streaming translator/TTS pipeline (`SentenceStream`, `StreamingRuPipeline`) |
 | `~/golova/app/stt.py` | STT class (device/compute from env, CUDA worker client, CPU fallback, per-call `task=`/`language=`) |
 | `~/golova/app/stt_cuda_worker.py` | Resident CUDA Whisper worker (JSON-lines protocol, isolated CUDA CT2) |
 | `~/golova/scripts/test_stt_config.py` | Offline `STT_DEVICE`/`STT_COMPUTE` resolution tests |
+| `~/golova/scripts/test_streaming.py` | Offline tests for sentence streaming, translation/TTS overlap, shutdown and `process_utterance` integration |
 | `~/golova/scripts/setup_cuda_stt.sh` | cuDNN + ldconfig + isolated CUDA CT2 wheel setup (`--check` verifies) |
 | `~/golova-cuda/ct2/` | Isolated CUDA CTranslate2 `4.8.1+reachy.jp72.cu132.sm87` wheel extraction |
 | `~/wheels/ctranslate2-4.8.1+reachy.jp72.cu132.sm87-cp312-cp312-linux_aarch64.whl` | Downloaded CUDA CT2 wheel (SHA256 `cd553ca1932127d16e4c2d2e38599b2e70a2a4ee8b7d06b1ec0eb37a1d38185a`) |
@@ -388,6 +409,14 @@ bash scripts/setup_cuda_stt.sh --check
 cd ~/golova
 python3 -c "from app.translate import tr_en2ru; print(tr_en2ru('The person is wearing a black top. Two sentences here. What is on the camera?'))"
 ```
+
+### Streaming translation + TTS checks (P1)
+```bash
+cd ~/golova
+python3 scripts/test_streaming.py          # 4/4 PASS, no models/mic/camera
+cat ~/p1_stream_results_multi.json        # real VLM/CT2/Piper benchmark from Dec 24 2026
+```
+In the live log, multiline answers show `[stream] first RU sentence at <n>s, translation total <n>s`; UI receives one `token` per translated sentence and audible speech starts before the VLM completes.
 
 ### Piper voice smoke test
 ```bash
@@ -455,7 +484,7 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 | `cosmos-llama` restart loop: `couldn't bind HTTP server socket ... port: 8090` | an older manually started `llama-server` still owns port 8090 | `sudo systemctl stop cosmos-llama`, kill the old `llama-server` PID, `sudo systemctl start cosmos-llama`; confirm `/props` shows `n_ctx 4096` |
 | `[stt] CUDA CTranslate2 site not found` / `CUDA worker init failed` | isolated wheel not extracted, bad cuDNN/ldconfig, or GPU unavailable | Run `bash scripts/setup_cuda_stt.sh`; service falls back to CPU int8 automatically |
 | WebSocket rejected / wrong path | wrong path or missing WS deps | `ws://<host>:<port>/ws`; install `uvicorn[standard] websockets wsproto` |
-| Token fragmentation (word salad UI) | one `token` per streamed fragment | Accumulate full answer, send single `token` + `done` |
+| Token fragmentation (word salad UI) | one `token` per streamed VLM fragment | Keep sentence-boundary chunks: `StreamingRuPipeline` sends one `token` per complete translated sentence (not per word) in order, then one `done` |
 | Camera "can't open by index" | another process holds `/dev/video0` | Stop the other vision-chat instance first |
 | TTS feedback loop | mic active during playback | `speak()` runs before `mic.resume()`; optional `TTS_SINK` to route elsewhere |
 | Deprecation warning `import piper` | piper-tts 1.9.2 renamed package | Use `from piper_tts import PiperVoice, SynthesisConfig` |

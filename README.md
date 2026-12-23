@@ -3,7 +3,8 @@
 Minimal, self-contained web vision chat for an NVIDIA Jetson Orin Nano with a USB webcam:
 live camera feed in the browser, Silero VAD, faster-whisper STT (CUDA fp16 worker, CPU fallback),
 Cosmos-Reason2-2B VLM served by `llama-server`, and a Russian "translation sandwich"
-(Whisper translate ru→en → VLM → CTranslate2 opus-mt-en-ru) with Piper Russian TTS.
+(Whisper translate ru→en → VLM → CTranslate2 opus-mt-en-ru) with Piper Russian TTS. In Russian mode
+complete VLM sentences are translated and sent to the UI/Piper as they stream, overlapping TTS with VLM generation.
 
 No Reachy robot control, no face tracking, no wake word.
 
@@ -20,9 +21,9 @@ No Reachy robot control, no face tracking, no wake word.
 
 ```
 Mic (USB Audio) -> Silero VAD -> faster-whisper (language=ru, task=translate; CUDA fp16 worker, CPU fallback) -> EN transcript (UI/log)
-Camera (/dev/video0) + EN transcript -> Cosmos-Reason2-2B (:8090) -> EN answer
-EN answer -> CT2 opus-mt-en-ru int8 (in-process, app/translate.py) -> RU answer (WS token/done)
-RU answer -> Piper TTS worker (ru_RU-dmitri-medium) -> paplay -> mic.resume()
+Camera (/dev/video0) + EN transcript -> Cosmos-Reason2-2B (:8090) -> EN answer (streamed)
+complete EN sentence -> CT2 opus-mt-en-ru int8 (app/translate.py via app/streaming.py) -> RU sentence -> WS token + Piper TTS queue
+Piper TTS worker (ru_RU-dmitri-medium) -> paplay (starts while VLM still generating) -> mic.resume() after playback
 ```
 
 English mode (`ASSISTANT_LANG=en`) skips translation and TTS and uses `base.en` STT.
@@ -38,6 +39,7 @@ golova/
 │   ├── stt.py                      # faster-whisper wrapper (STT_DEVICE/STT_COMPUTE, CUDA worker client, CPU fallback)
 │   ├── stt_cuda_worker.py          # resident CUDA Whisper subprocess (isolated CUDA CTranslate2 wheel)
 │   ├── translate.py                # CT2 en->ru MarianMT translator (lazy-loaded, CPU int8)
+│   ├── streaming.py                # incremental sentence splitter + streaming translation/TTS pipeline
 │   ├── piper_tts_client.py         # Piper worker client + sentence splitting + paplay
 │   ├── piper_worker.py             # Piper subprocess worker (JSON lines)
 │   └── memory.py                   # SQLite memory (events, daily summaries, persons) + prompt builder + summary worker
@@ -50,6 +52,7 @@ golova/
 │   ├── setup_cuda_stt.sh           # isolated CUDA CTranslate2 + cuDNN setup / --check
 │   ├── smoke_test.py               # component smoke test (translator, Piper, STT, VLM health, SQLite memory)
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
+│   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   └── test_memory.py              # offline memory tests (8 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── docs/                           # project documentation (start with Web-Vision-Chat-Documentation.md)
@@ -141,14 +144,15 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 
 - `frame` — camera JPEG base64 stream (10 fps)
 - `transcript` — `{"text": "...", "translated": true, "stt_time": ..., "duration": ...}` (English in ru mode)
-- `token` — full answer text (Russian in ru mode), sent once
-- `done` — `{"ttft": ..., "vlm_time": ..., "tokens": ..., "stt_time": ..., "translate_time": ..., "en": "...", "ru": "..."}` (in ru mode)
+- `token` — in Russian mode, one message per complete translated sentence, streamed in order (chunks after the first start with a space; the UI concatenates them)
+- `done` — `{"ttft": ..., "vlm_time": ..., "tokens": ..., "stt_time": ..., "translate_time": ..., "first_ru_time": ..., "en": "...", "ru": "..."}` (in ru mode)
 - `info` — models/config at startup (includes `stt_device`/`stt_compute_type`, `memory`); `ptt_state`, `speaker_state` — existing minimal UI messages
 
 ## Testing
 
 ```bash
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
+python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_memory.py               # 8 offline memory tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
@@ -177,6 +181,21 @@ the worker; the main environment keeps CPU `ctranslate2==4.9.4` for the en→ru 
 - VLM `-ngl` sweep (real image, 3 prompts × 2 runs): full offload `-ngl 999` (all 28 layers) is fastest
   (TTFT 2.51 s, 36.6 tok/s decode) vs 24/20/16/12/0 layers (3.18-5.63 s, 25.8-15.4 tok/s). The current
   llama.cpp build (`b2-60fb491`, sm_87) already includes the Orin MMVQ `small_k` kernel.
+
+## Streaming translation + TTS (P1)
+
+In Russian mode `app/streaming.py` detects complete English sentences on the VLM stream and translates
+them on a worker thread immediately; a second worker sends each translated sentence to Piper/paplay
+while the VLM is still generating. `done` and memory logging happen after VLM+translation, then the
+pipeline waits for playback before `mic.resume()`.
+
+- Real benchmark (Cosmos :8090, real camera frame, CPU CT2, real Piper + `paplay` to a null sink; 3 prompts
+  with 2-4 sentence answers): median savings vs the serialized pipeline were **1.88 s** for first UI text,
+  **1.88 s** for first audio, and **1.88 s** for total time (range 0.94-2.72 s). Single-sentence answers
+  see ~0 gain; in the 4-sentence run first audio started before the VLM finished.
+- Always on in ru mode; no new dependency or env flag. Revert with `ASSISTANT_LANG=en` or git revert.
+- Offline tests: `python3 scripts/test_streaming.py` (4/4 PASS). Numbers and derivation are in
+  `docs/Web-Vision-Chat-Documentation.md` §4.
 
 ## Memory (Phase A1)
 
