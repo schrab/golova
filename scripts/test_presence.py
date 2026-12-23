@@ -13,7 +13,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from app.memory import MemoryStore  # noqa: E402
+from app.memory import MemoryStore, estimate_tokens as memory_mod_tokens  # noqa: E402
 from app.presence import (  # noqa: E402
     FOLLOW_UP_TEMPLATE,
     GREETING_VARIANTS,
@@ -544,6 +544,11 @@ def test_return_visit_uses_return_hint(tmp):
 
 def test_prompt_strings_no_banned_location_words(tmp):
     banned = ("exhibition", "gallery", "museum", "visitor")
+    low_persona = HOST_PERSONA.lower()
+    assert "friendly and appropriate" in low_persona
+    assert "bodies or appearance" in low_persona
+    assert "clothing" not in low_persona
+    assert len(HOST_PERSONA) <= 320 and memory_mod_tokens(HOST_PERSONA) <= 80
     strings = [HOST_PERSONA, FOLLOW_UP_TEMPLATE, RETURN_VISIT_HINT, *GREETING_VARIANTS]
     for s in strings:
         low = s.lower()

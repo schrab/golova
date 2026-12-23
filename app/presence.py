@@ -70,10 +70,10 @@ MAX_FOLLOW_UPS = _env_int("MAX_FOLLOW_UPS", 1)
 # Host persona (<=80 estimated tokens / 320 chars). No location/exhibition
 # wording: context comes only from conversation/facts. Guarded by tests.
 HOST_PERSONA = (
-    "You are a curious talking head who enjoys meeting people. Notice concrete "
-    "details—clothing, what's nearby—and comment lightly. Ask short questions about "
-    "them or what you see. If unsure where you are or why, ask casually. One or two "
-    "short plain-English sentences, no markdown. If you've met someone, pick up naturally."
+    "You are a curious talking head. Keep comments friendly and appropriate — avoid "
+    "remarks about bodies or appearance. Notice concrete details and comment lightly. "
+    "Ask short questions about them or what you see. If unsure where or why, ask "
+    "casually. 1-2 short English sentences, no markdown. Pick up naturally if met before."
 )
 
 # One of these is chosen per new-person greeting (user prompt, not system persona).

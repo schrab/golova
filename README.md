@@ -288,11 +288,15 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   enrolled user scored **0.668** (2.0 s) and **0.575** (1.8 s) against the stored embedding; the 0.6 default
   would have missed the 1.8 s utterance (different speakers ~−0.05). Measured live during-STT available
   memory: **~1.44 GiB (1474 MiB)** while the CUDA worker ran, above the 800 MiB gate.
-- Persona is a curious talking head (≤80 tokens / 320 chars; no location-specific wording), and
-  `build_prompt()` speaker branches: unknown ("Speaking with someone you have not met before."), known
+- Persona is a curious talking head (≤80 tokens / 320 chars; no location-specific wording) that explicitly says
+  "Keep comments friendly and appropriate — avoid remarks about bodies or appearance" and no longer mentions
+  "clothing" (the 30-min soak produced an awkward "shirtless in this room" follow-up). Guard test enforces the
+  clause and the banned-word list. `build_prompt()` speaker branches: unknown ("Speaking with someone you have not met before."), known
   unnamed ("Speaking with someone you have met before (met Nx)." + description + name hint if
   `name_asked < 2`), or named ("Speaking with {name} (met Nx)." + description). Budget is **≤380 tokens**
-  (worst-case measured: unknown 342, known unnamed 349, known + facts 374, named + facts 356).
+  (worst-case measured: unknown 342, known unnamed 349, known + facts 374, named + facts 356). **380 is a ceiling,
+  not a target:** 374 leaves just 6 tokens of margin and the 4-chars/token estimate has ~5% error — re-measure
+  before adding another prompt line.
 - CLI: `python3 -m app.memory --persons [--unnamed]`, `--purge --unnamed --yes` deletes only NULL-name
   persons and events whose `speaker_id` references them (does not touch facts); `--facts`, `--facts-add "..."`,
   `--facts-purge --yes`, `--purge --yes` (all memory incl. facts).

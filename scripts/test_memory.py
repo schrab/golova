@@ -186,7 +186,7 @@ def test_worst_case_prompt_budget(tmp):
         )
     prompt = mem.build_prompt(("p " * 5000), now=today0 + 60, speaker=("speaker " * 50))
     tokens = estimate_tokens(prompt)
-    assert tokens <= 380, f"{tokens} tokens > 380"
+    assert tokens <= 380, f"{tokens} tokens > 380 (380 is the ceiling, not a target; current worst case is 374 with 6 tok margin; re-measure before adding prompt lines)"
     assert tokens <= memory_mod.MAX_PROMPT_TOKENS
 
     # Worst case with a known but unnamed person (speaker line + look + name hint).
@@ -196,7 +196,7 @@ def test_worst_case_prompt_budget(tmp):
     assert "someone you have met before" in prompt_known
     assert "ask casually" in prompt_known
     tokens_known = estimate_tokens(prompt_known)
-    assert tokens_known <= 380, f"{tokens_known} tokens > 380 (known unnamed)"
+    assert tokens_known <= 380, f"{tokens_known} tokens > 380 (known unnamed; 380 is the ceiling; current worst case is 374, 6 tok margin)"
     assert tokens_known <= memory_mod.MAX_PROMPT_TOKENS
 
     # Full worst case: known unnamed person + 3 long facts + summaries + recall.
@@ -206,13 +206,13 @@ def test_worst_case_prompt_budget(tmp):
     prompt_facts = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
     assert "Things you've been told about yourself:" in prompt_facts
     tokens_facts = estimate_tokens(prompt_facts)
-    assert tokens_facts <= 380, f"{tokens_facts} tokens > 380 (known + facts)"
+    assert tokens_facts <= 380, f"{tokens_facts} tokens > 380 (known + facts; 380 is the ceiling; current worst case is 374, 6 tok margin; re-measure before adding prompt lines)"
     assert tokens_facts <= memory_mod.MAX_PROMPT_TOKENS
     # Named variant with facts also stays inside the cap.
     mem.update_person_name(pid, "Alexander")
     prompt_named = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
     tokens_named = estimate_tokens(prompt_named)
-    assert tokens_named <= 380, f"{tokens_named} tokens > 380 (named + facts)"
+    assert tokens_named <= 380, f"{tokens_named} tokens > 380 (named + facts; 380 is the ceiling; current worst case is 374, 6 tok margin)"
     print(f"  prompt budget worst-case: unknown={tokens}, known_unnamed={tokens_known}, known_facts={tokens_facts}, named_facts={tokens_named}", flush=True)
     mem.close()
 
