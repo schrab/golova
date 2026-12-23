@@ -11,8 +11,17 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+import numpy as np
+
 import app.memory as memory_mod
-from app.memory import MemoryStore, SummaryWorker, estimate_tokens, local_day_start
+from app.memory import (
+    MemoryStore,
+    SummaryWorker,
+    _deserialize_embedding,
+    _serialize_embedding,
+    estimate_tokens,
+    local_day_start,
+)
 
 
 class FakeLLM:
@@ -146,7 +155,7 @@ def test_prompt_context_and_budget(tmp):
     assert "Old question 4" in prompt and "Old question 3" in prompt and "Old question 2" in prompt
     assert "Old question 1" not in prompt
     assert "Today raw question" not in prompt
-    assert "Current speaker: unknown." in prompt
+    assert "Speaking with a visitor you have not met before." in prompt
     assert estimate_tokens(prompt) <= memory_mod.MAX_PROMPT_TOKENS
 
     # today's summary present: clamped, both today + yesterday kept within budget
@@ -176,8 +185,19 @@ def test_worst_case_prompt_budget(tmp):
         )
     prompt = mem.build_prompt(("p " * 5000), now=today0 + 60, speaker=("speaker " * 50))
     tokens = estimate_tokens(prompt)
-    assert tokens <= 330, f"{tokens} tokens > 330"
+    assert tokens <= 350, f"{tokens} tokens > 350"
     assert tokens <= memory_mod.MAX_PROMPT_TOKENS
+
+    # Worst case with a known but unnamed visitor (speaker line + name hint).
+    pid = mem.create_person(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), first_seen=now)
+    mem.update_person_look_description(pid, "a tall person in a dark coat holding a red cup near the door")
+    prompt_known = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
+    assert "returning visitor" in prompt_known
+    assert "ask casually" in prompt_known
+    tokens_known = estimate_tokens(prompt_known)
+    assert tokens_known <= 350, f"{tokens_known} tokens > 350 (known unnamed)"
+    assert tokens_known <= memory_mod.MAX_PROMPT_TOKENS
+    print(f"  prompt budget worst-case: unknown={tokens}, known_unnamed={tokens_known}", flush=True)
     mem.close()
 
 
@@ -333,6 +353,200 @@ def test_wal_checkpoint(tmp):
     print(f"  wal checkpoint: {before} -> {after} bytes", flush=True)
 
 
+
+def test_persons_schema_and_crud(tmp):
+    db = os.path.join(tmp, "persons.db")
+    mem = MemoryStore(db)
+    cols = {r["name"] for r in mem._db.execute("PRAGMA table_info(persons)").fetchall()}
+    assert {"id", "name", "look_description", "face_embedding", "voice_embedding",
+            "first_seen", "last_seen", "encounter_count", "name_asked"}.issubset(cols), cols
+    idx = [r["name"] for r in mem._db.execute("PRAGMA index_list(persons)").fetchall()]
+    assert "idx_persons_last_seen" in idx, idx
+
+    face = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    now = time.time()
+    pid = mem.create_person(face, first_seen=now)
+    assert isinstance(pid, int) and pid > 0
+    p = mem.get_person(pid)
+    assert p["name"] is None and p["look_description"] is None
+    assert p["voice_embedding"] is None
+    assert np.allclose(p["face_embedding"], face)
+    assert p["first_seen"] == now and p["encounter_count"] == 1
+    assert mem.get_meta("face_embedding_dim") == "4"
+
+    # face matching round-trip and wrong embedding
+    assert mem.find_person_by_face(face, threshold=0.5) == pid
+    assert mem.find_person_by_face(np.array([0.99, 0.1, 0.0, 0.0], dtype=np.float32), threshold=0.5) == pid
+    assert mem.find_person_by_face(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32), threshold=0.5) is None
+
+    # voice embedding update/find
+    voice = np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    assert mem.update_person_voice_embedding(pid, voice)
+    assert np.allclose(mem.get_person(pid)["voice_embedding"], voice)
+    assert mem.find_person_by_voice(voice, threshold=0.6) == pid
+    assert mem.find_person_by_voice(np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), threshold=0.6) is None
+    assert mem.get_meta("voice_embedding_dim") == "8"
+
+    # updates and encounter counters
+    long_desc = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"
+    assert mem.update_person_look_description(pid, long_desc)
+    desc = mem.get_person(pid)["look_description"]
+    assert len(desc.split()) == 15 and desc.split()[-1] == "fifteen"
+    assert mem.update_person_name(pid, "Ivan")
+    assert mem.get_person(pid)["name"] == "Ivan"
+    assert mem.mark_name_asked(pid) == 1
+    assert mem.mark_name_asked(pid) == 2
+    assert mem.increment_encounter(pid, now + 10) == 2
+    assert mem.get_person(pid)["last_seen"] == now + 10
+
+    # unnamed vs named listing and purge_unnamed
+    pid2 = mem.create_person(np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32), first_seen=now + 1)
+    assert [p["id"] for p in mem.list_persons(unnamed_only=True)] == [pid2]
+    assert {p["id"] for p in mem.list_persons()} == {pid, pid2}
+    mem.log_event(text_en="unnamed q", speaker_id=str(pid2), answer_en="a")
+    mem.log_event(text_en="named q", speaker_id=str(pid), answer_en="a")
+    mem.log_event(text_en="no speaker", speaker_id=None, answer_en="a")
+    assert mem.purge_unnamed() == 1
+    assert mem.get_person(pid2) is None and mem.get_person(pid) is not None
+    remaining = [e["text_en"] for e in mem.recent_events(10)]
+    assert "unnamed q" not in remaining and "named q" in remaining and "no speaker" in remaining
+    mem.close()
+
+
+def test_embedding_serialization_and_prompt_branches(tmp):
+    vec = np.array([0.25, -1.5, 3.0, 0.0], dtype=np.float32)
+    blob = _serialize_embedding(vec)
+    assert isinstance(blob, bytes) and len(blob) == 16
+    back = _deserialize_embedding(blob, dim=4)
+    assert back.dtype == np.float32 and np.array_equal(back, vec)
+    try:
+        _deserialize_embedding(blob, dim=5)
+        raise AssertionError("expected dimension error")
+    except ValueError:
+        pass
+
+    db = os.path.join(tmp, "branches.db")
+    mem = MemoryStore(db)
+    try:
+        persona = "You are a curious gallery host."
+        unknown = mem.build_prompt(persona)
+        assert "Speaking with a visitor you have not met before." in unknown
+        assert estimate_tokens(unknown) <= 350
+
+        pid = mem.create_person(np.array([1.0, 0.0, 0.0], dtype=np.float32))
+        known = mem.build_prompt(persona, person_id=pid)
+        assert "Speaking with a returning visitor (met 1x)." in known
+        assert "You remember them as:" not in known
+        assert "ask casually" in known  # name_asked=0 < 2
+
+        mem.update_person_look_description(pid, "man in a gray hoodie")
+        mem.mark_name_asked(pid)
+        mem.mark_name_asked(pid)
+        no_hint = mem.build_prompt(persona, person_id=pid)
+        assert "returning visitor (met 1x)" in no_hint
+        assert "You remember them as: man in a gray hoodie." in no_hint
+        assert "ask casually" not in no_hint
+
+        mem.update_person_name(pid, "Ivan")
+        mem.increment_encounter(pid)
+        named = mem.build_prompt(persona, person_id=pid)
+        assert "Speaking with Ivan (met 2x)." in named
+        assert "gray hoodie" in named
+        assert "ask casually" not in named
+    finally:
+        mem.close()
+
+
+def test_process_utterance_voice_enroll_and_name(tmp):
+    import run_web_vision_chat_audio as chat
+    from app.presence import RuntimeState
+
+    class FakeSTT:
+        def __init__(self, text, duration):
+            self.text, self.duration = text, duration
+
+        def transcribe(self, audio, sample_rate=16000, task=None, language=None):
+            return {"text": self.text, "language": "en", "duration": self.duration}
+
+    class NameLLM:
+        system_prompt = "You are a curious gallery host."
+
+        def __init__(self, reply="Nice to meet you!"):
+            self.calls = []
+            self.reply = reply
+
+        def generate_stream(self, prompt, system_prompt=None, max_tokens=None, temperature=None, images_b64=None, **_):
+            self.calls.append({"prompt": prompt, "system_prompt": system_prompt, "images_b64": images_b64})
+            if "did the person give a name" in prompt:
+                yield ("Ivan", {})
+            else:
+                yield (self.reply, {})
+
+    class FakeCam:
+        def read_live(self):
+            return None
+
+    class BC:
+        def __init__(self):
+            self.msgs = []
+
+        def send(self, m):
+            self.msgs.append(m)
+
+    class FakeVoiceEmbedder:
+        def __init__(self):
+            self.calls = 0
+
+        def embed(self, audio, sample_rate=16000):
+            self.calls += 1
+            return np.array([0.5, -0.5, 0.5, -0.5], dtype=np.float32)
+
+    db = os.path.join(tmp, "enroll.db")
+    mem = MemoryStore(db)
+    try:
+        persona = "You are a curious gallery host."
+        pid = mem.create_person(np.array([1.0, 0.0, 0.0], dtype=np.float32))
+        state = RuntimeState()
+        state.current_person_id = pid
+        voice = FakeVoiceEmbedder()
+        busy = threading.Event()
+        llm = NameLLM()
+        audio = np.zeros(32000, dtype=np.float32)
+        ans = chat.process_utterance(
+            audio, stt=FakeSTT("My name is Ivan.", 2.0), llm=llm, cam=FakeCam(),
+            broadcaster=BC(), ru_mode=False, memory=mem, runtime_state=state,
+            voice_embedder=voice, pipeline_busy=busy, console=__import__("rich.console", fromlist=["Console"]).Console(quiet=True),
+        )
+        assert ans == "Nice to meet you!"
+        assert voice.calls == 1
+        p = mem.get_person(pid)
+        assert p["voice_embedding"] is not None and np.allclose(p["voice_embedding"], [0.5, -0.5, 0.5, -0.5])
+        assert p["name"] == "Ivan"
+        ev = mem.recent_events(1)[0]
+        assert ev["speaker_id"] == str(pid)
+        assert "curious gallery host" in llm.calls[0]["system_prompt"]
+        assert not busy.is_set()
+
+        # short utterance: no voice enrollment; VLM fallback learns a lowercase name attempt
+        state.current_person_id = pid + 1  # missing person; use a new unnamed person
+        pid2 = mem.create_person(np.array([0.0, 0.0, 1.0], dtype=np.float32))
+        state.current_person_id = pid2
+        voice2 = FakeVoiceEmbedder()
+        llm2 = NameLLM(reply="Hello there!")
+        ans2 = chat.process_utterance(
+            np.zeros(16000, dtype=np.float32), stt=FakeSTT("my name is ivan", 1.0),
+            llm=llm2, cam=FakeCam(), broadcaster=BC(), ru_mode=False, memory=mem,
+            runtime_state=state, voice_embedder=voice2, pipeline_busy=busy,
+            console=__import__("rich.console", fromlist=["Console"]).Console(quiet=True),
+        )
+        assert ans2 == "Hello there!"
+        assert voice2.calls == 0  # duration 1.0 < 1.5
+        assert mem.get_person(pid2)["name"] == "Ivan"  # VLM fallback
+        assert any("did the person give a name" in c["prompt"] for c in llm2.calls)
+    finally:
+        mem.close()
+
+
 def main():
     tests = [
         ("event_log_persistence", test_event_log_persistence),
@@ -344,6 +558,9 @@ def main():
         ("process_utterance_without_memory_unchanged", test_process_utterance_without_memory_unchanged),
         ("memory_env_switch", test_memory_env_switch),
         ("wal_checkpoint", test_wal_checkpoint),
+        ("persons_schema_and_crud", test_persons_schema_and_crud),
+        ("embedding_serialization_and_prompt_branches", test_embedding_serialization_and_prompt_branches),
+        ("process_utterance_voice_enroll_and_name", test_process_utterance_voice_enroll_and_name),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_mem_test_") as tmp:

@@ -108,7 +108,7 @@ def test_memory():
             mem.log_event(text_en="Smoke question?", answer_en="Smoke answer.")
             prompt = mem.build_prompt("You are Golova.")
             assert "Today so far:" in prompt, "summary line missing from prompt"
-            assert "Current speaker: unknown." in prompt, "speaker line missing from prompt"
+            assert "Speaking with a visitor you have not met before." in prompt, "speaker line missing from prompt"
         finally:
             mem.close()
         mem2 = MemoryStore(db)
@@ -120,6 +120,34 @@ def test_memory():
             mem2.close()
 
 
+def test_a2_presence_assets():
+    import cv2
+    import numpy as np
+    from app.memory import MemoryStore
+    from app.recognition import FaceRecognizer, VoiceEmbedder
+
+    models = REPO / "models"
+    det = models / "face" / "version-RFB-320.onnx"
+    emb = models / "face" / "w600k_mbf.onnx"
+    voice = models / "voice" / "wespeaker_resnet34.onnx"
+    fr = FaceRecognizer(str(det), str(emb))
+    faces = fr.detect(np.zeros((480, 640, 3), dtype=np.uint8))
+    assert faces == [], f"blank frame returned faces: {faces}"
+    ve = VoiceEmbedder(str(voice))
+    assert ve.load(), "voice embedder failed to load"
+    with tempfile.TemporaryDirectory() as d:
+        mem = MemoryStore(os.path.join(d, "smoke-a2.db"))
+        try:
+            cols = {r["name"] for r in mem._db.execute("PRAGMA table_info(persons)").fetchall()}
+            assert {"face_embedding", "voice_embedding", "look_description", "encounter_count"}.issubset(cols)
+            assert mem.stats()["persons"] == 0
+        finally:
+            mem.close()
+    launcher = (REPO / "scripts" / "start_minimal_audio.sh").read_text()
+    assert 'ENABLE_PRESENCE="${ENABLE_PRESENCE:-1}"' in launcher, "launcher ENABLE_PRESENCE default is not 1"
+    return f"face_dim={fr.embedding_dim}, voice_dim={ve.embedding_dim}, presence_default=1"
+
+
 def main():
     tests = [
         ("vlm_health", test_vlm_health),
@@ -127,6 +155,7 @@ def main():
         ("piper_tts", test_piper),
         ("stt_translate" if os.getenv("ASSISTANT_LANG", "ru").lower().startswith("ru") else "stt", test_stt),
         ("memory_sqlite", test_memory),
+        ("a2_presence_assets", test_a2_presence_assets),
     ]
     ok = True
     for name, fn in tests:

@@ -35,6 +35,10 @@ Environment variables:
   TTS_SINK         optional paplay --device sink override
   MEMORY_DB        SQLite memory path (default ~/golova-memory.db; 0/off disables)
   MEMORY_SUMMARY_INTERVAL_SECS  rolling day summary interval (default 3600)
+  ENABLE_PRESENCE  1 to start face presence trigger/auto-enrollment (default 1; 0 reverts to VAD-only)
+  PRESENCE_SUSTAINED_SECS, PRESENCE_ABSENT_RESET_SECS, PRESENCE_POLL_SECS  presence timing
+  FACE_MATCH_THRESHOLD, VOICE_MATCH_THRESHOLD, VOICE_ENROLL_MIN_DURATION  A2 recognition tuning
+  GOLOVA_MODELS_DIR / FACE_DETECTOR_MODEL / FACE_EMBEDDER_MODEL / VOICE_EMBEDDER_MODEL  ONNX paths
 """
 
 import argparse
@@ -55,6 +59,8 @@ from app.config import VADConfig
 from app.llm import LLM
 from app.memory import MemoryStore, SummaryWorker
 from app.pipeline import SAMPLE_RATE, MicRecorder, load_silero, vad_loop, warmup_stt
+from app.presence import PresenceLoop, RuntimeState, learn_person_name
+from app.recognition import FaceRecognizer, VoiceEmbedder
 from app.stt import STT, resolve_stt_config
 from app.streaming import StreamingRuPipeline
 from app.translate import tr_en2ru, tr_en2ru_safe  # re-exported for tests
@@ -132,180 +138,232 @@ def process_utterance(
     ru_mode=False,
     tts=None,
     memory=None,
+    runtime_state=None,
+    voice_embedder=None,
+    pipeline_busy=None,
+    voice_enroll_min_duration=None,
 ):
     """Run one utterance through STT -> VLM -> (translation) -> UI -> TTS.
 
     The caller keeps the mic paused around this call. Always returns a string
     (the final answer text, or '' when skipped/failed) and never raises for
-    translation/TTS/VLM errors.
+    translation/TTS/VLM errors. A2 additions: enrolls the known visitor's voice
+    embedding on utterances >= VOICE_ENROLL_MIN_DURATION, uses person-aware
+    prompt context, tags events with speaker_id and learns a name if given.
     """
     t0 = time.perf_counter()
-    if ru_mode:
-        # Single STT pass: Whisper's translate task turns Russian speech into
-        # English (shown in the UI/log and sent to the English-only VLM).
-        res = stt.transcribe(audio, sample_rate=SAMPLE_RATE, task="translate")
-        en_text = (res.get("text") or "").strip()
-        stt_time = time.perf_counter() - t0
-        if res.get("error"):
-            print(f"STT translate error: {res['error']}")
-        if not en_text:
-            return ""
-        console.print(f'You (ru->en): "{en_text}"')
-        if not is_meaningful(en_text, "ru"):
-            return ""
-        broadcaster.send({
-            "type": "transcript",
-            "text": en_text,
-            "translated": True,
-            "stt_time": round(stt_time, 2),
-            "duration": res.get("duration"),
-        })
-        question = en_text
-    else:
-        res = stt.transcribe(audio, sample_rate=SAMPLE_RATE)
-        text = (res.get("text") or "").strip()
-        stt_time = time.perf_counter() - t0
-        if res.get("error"):
-            print(f"STT error: {res['error']}")
-        if not text:
-            return ""
-        console.print(f'You: "{text}"')
-        if not is_meaningful(text, "en"):
-            return ""
-        broadcaster.send({
-            "type": "transcript",
-            "text": text,
-            "stt_time": round(stt_time, 2),
-            "duration": res.get("duration"),
-        })
-        question = text
-
-    frame = None
-    try:
-        frame = capture_one_frame(cam)
-    except Exception as e:
-        print(f"Camera read error: {e}")
-
-    system_prompt = llm.system_prompt
-    if memory is not None:
-        try:
-            system_prompt = memory.build_prompt(llm.system_prompt)
-            context = (
-                system_prompt[len(llm.system_prompt):].strip()
-                if system_prompt.startswith(llm.system_prompt)
-                else system_prompt
-            )
-            print(f"[mem] prompt context: {context[:200]}...")
-        except Exception as e:
-            print(f"[mem] prompt build error: {e}")
-            system_prompt = llm.system_prompt
-
-    full = ""
-    ttft = None
-    vlm_error = None
-    t_vlm = time.perf_counter()
+    if pipeline_busy is not None:
+        pipeline_busy.set()
     pipeline = None
-    if ru_mode:
-        pipeline = StreamingRuPipeline(
-            broadcaster=broadcaster,
-            translate_fn=tr_en2ru_safe,
-            tts=tts,
-            console=console,
-            vlm_started=t_vlm,
-        )
+    person_id = None
+    if runtime_state is not None:
+        with runtime_state.lock:
+            person_id = runtime_state.current_person_id
     try:
-        try:
-            for content, meta in llm.generate_stream(
-                question, system_prompt=system_prompt,
-                images_b64=[frame] if frame else None
-            ):
-                if content:
-                    if ttft is None:
-                        ttft = time.perf_counter() - t_vlm
-                    full += content
-                    if pipeline is not None:
-                        pipeline.feed(content)
-                    console.print(content, end="")
-        except Exception as e:
-            vlm_error = str(e)
-            print(f"VLM query error: {e}")
-        vlm_time = time.perf_counter() - t_vlm
-        console.print()
-
-        en_answer = full.strip()
-        if pipeline is not None:
-            answer, translate_time, first_ru_time = pipeline.finish_translation()
-        else:
-            answer = en_answer
-            translate_time = 0.0
-            first_ru_time = None
-
-        if not en_answer:
+        duration = None
+        if ru_mode:
+            # Single STT pass: Whisper's translate task turns Russian speech into
+            # English (shown in the UI/log and sent to the English-only VLM).
+            res = stt.transcribe(audio, sample_rate=SAMPLE_RATE, task="translate")
+            en_text = (res.get("text") or "").strip()
+            stt_time = time.perf_counter() - t0
+            duration = res.get("duration")
+            if res.get("error"):
+                print(f"STT translate error: {res['error']}")
+            if not en_text:
+                return ""
+            console.print(f'You (ru->en): "{en_text}"')
+            if not is_meaningful(en_text, "ru"):
+                return ""
             broadcaster.send({
+                "type": "transcript",
+                "text": en_text,
+                "translated": True,
+                "stt_time": round(stt_time, 2),
+                "duration": res.get("duration"),
+            })
+            question = en_text
+        else:
+            res = stt.transcribe(audio, sample_rate=SAMPLE_RATE)
+            text = (res.get("text") or "").strip()
+            stt_time = time.perf_counter() - t0
+            duration = res.get("duration")
+            if res.get("error"):
+                print(f"STT error: {res['error']}")
+            if not text:
+                return ""
+            console.print(f'You: "{text}"')
+            if not is_meaningful(text, "en"):
+                return ""
+            broadcaster.send({
+                "type": "transcript",
+                "text": text,
+                "stt_time": round(stt_time, 2),
+                "duration": res.get("duration"),
+            })
+            question = text
+
+        # ── A2: voice enrollment for the face-identified visitor ──
+        if memory is not None and voice_embedder is not None and person_id is not None:
+            try:
+                min_dur = (
+                    float(os.getenv("VOICE_ENROLL_MIN_DURATION", "1.5"))
+                    if voice_enroll_min_duration is None
+                    else float(voice_enroll_min_duration)
+                )
+                if duration is None:
+                    try:
+                        duration = len(audio) / float(SAMPLE_RATE)
+                    except Exception:
+                        duration = 0.0
+                if float(duration) >= min_dur:
+                    person = memory.get_person(int(person_id))
+                    if person is not None and person.get("voice_embedding") is None:
+                        audio_np = np.asarray(audio, dtype=np.float32).reshape(-1)
+                        embedding = voice_embedder.embed(audio_np, SAMPLE_RATE)
+                        if embedding is not None and len(embedding) > 0:
+                            memory.update_person_voice_embedding(int(person_id), embedding)
+                            print(f"[mem] voice enrolled for person #{person_id}")
+            except Exception as e:
+                print(f"[mem] voice enroll error: {e}")
+
+        frame = None
+        try:
+            frame = capture_one_frame(cam)
+        except Exception as e:
+            print(f"Camera read error: {e}")
+
+        system_prompt = llm.system_prompt
+        if memory is not None:
+            try:
+                system_prompt = memory.build_prompt(llm.system_prompt, person_id=person_id)
+                context = (
+                    system_prompt[len(llm.system_prompt):].strip()
+                    if system_prompt.startswith(llm.system_prompt)
+                    else system_prompt
+                )
+                print(f"[mem] prompt context: {context[:200]}...")
+            except Exception as e:
+                print(f"[mem] prompt build error: {e}")
+                system_prompt = llm.system_prompt
+
+        full = ""
+        ttft = None
+        vlm_error = None
+        t_vlm = time.perf_counter()
+        if ru_mode:
+            pipeline = StreamingRuPipeline(
+                broadcaster=broadcaster,
+                translate_fn=tr_en2ru_safe,
+                tts=tts,
+                console=console,
+                vlm_started=t_vlm,
+            )
+        try:
+            try:
+                for content, meta in llm.generate_stream(
+                    question, system_prompt=system_prompt,
+                    images_b64=[frame] if frame else None
+                ):
+                    if content:
+                        if ttft is None:
+                            ttft = time.perf_counter() - t_vlm
+                        full += content
+                        if pipeline is not None:
+                            pipeline.feed(content)
+                        console.print(content, end="")
+            except Exception as e:
+                vlm_error = str(e)
+                print(f"VLM query error: {e}")
+            vlm_time = time.perf_counter() - t_vlm
+            console.print()
+
+            en_answer = full.strip()
+            if pipeline is not None:
+                answer, translate_time, first_ru_time = pipeline.finish_translation()
+            else:
+                answer = en_answer
+                translate_time = 0.0
+                first_ru_time = None
+
+            if not en_answer:
+                broadcaster.send({
+                    "type": "done",
+                    "ttft": round(ttft, 2) if ttft else None,
+                    "vlm_time": round(vlm_time, 2),
+                    "tokens": 0,
+                    "error": vlm_error or "empty VLM response",
+                })
+                return ""
+
+            if pipeline is None:
+                broadcaster.send({"type": "token", "text": answer})
+            else:
+                if answer != en_answer:
+                    console.print(f"[dim]RU: {answer}[/dim]")
+                else:
+                    print("[trans] en2ru passthrough (untranslated English answer)")
+                if first_ru_time is not None:
+                    print(
+                        f"[stream] first RU sentence at {first_ru_time:.2f}s, "
+                        f"translation total {translate_time:.2f}s"
+                    )
+
+            done_msg = {
                 "type": "done",
                 "ttft": round(ttft, 2) if ttft else None,
                 "vlm_time": round(vlm_time, 2),
-                "tokens": 0,
-                "error": vlm_error or "empty VLM response",
-            })
-            return ""
+                "tokens": len(en_answer.split()),
+            }
+            if ru_mode:
+                done_msg.update({
+                    "en": en_answer,
+                    "ru": answer,
+                    "stt_time": round(stt_time, 2),
+                    "translate_time": round(translate_time, 2),
+                    "first_ru_time": (
+                        round(first_ru_time, 2) if first_ru_time is not None else None
+                    ),
+                })
+            broadcaster.send(done_msg)
 
-        if pipeline is None:
-            broadcaster.send({"type": "token", "text": answer})
-        else:
-            if answer != en_answer:
-                console.print(f"[dim]RU: {answer}[/dim]")
-            else:
-                print("[trans] en2ru passthrough (untranslated English answer)")
-            if first_ru_time is not None:
-                print(
-                    f"[stream] first RU sentence at {first_ru_time:.2f}s, "
-                    f"translation total {translate_time:.2f}s"
-                )
+            if memory is not None:
+                try:
+                    memory.log_event(
+                        kind="utterance",
+                        speaker_id=str(person_id) if person_id is not None else None,
+                        text_ru="",
+                        text_en=question,
+                        answer_ru=answer if ru_mode else "",
+                        answer_en=en_answer,
+                        frame_b64_ref=None,
+                    )
+                except Exception as e:
+                    print(f"[mem] log_event error: {e}")
 
-        done_msg = {
-            "type": "done",
-            "ttft": round(ttft, 2) if ttft else None,
-            "vlm_time": round(vlm_time, 2),
-            "tokens": len(en_answer.split()),
-        }
-        if ru_mode:
-            done_msg.update({
-                "en": en_answer,
-                "ru": answer,
-                "stt_time": round(stt_time, 2),
-                "translate_time": round(translate_time, 2),
-                "first_ru_time": (
-                    round(first_ru_time, 2) if first_ru_time is not None else None
-                ),
-            })
-        broadcaster.send(done_msg)
+                if person_id is not None:
+                    try:
+                        maybe_learn_person_name = learn_person_name
+                        maybe_learn_person_name(
+                            memory, person_id, question, en_answer, llm, log=print
+                        )
+                    except Exception as e:
+                        print(f"[mem] name learning error: {e}")
 
-        if memory is not None:
-            try:
-                memory.log_event(
-                    kind="utterance",
-                    speaker_id=None,
-                    text_ru="",
-                    text_en=question,
-                    answer_ru=answer if ru_mode else "",
-                    answer_en=en_answer,
-                    frame_b64_ref=None,
-                )
-            except Exception as e:
-                print(f"[mem] log_event error: {e}")
-
-        if pipeline is not None:
-            pipeline.wait_tts()
-        elif tts is not None:
-            try:
-                tts.speak(answer)
-            except Exception as e:
-                print(f"TTS error: {e}")
-        return answer
+            if pipeline is not None:
+                pipeline.wait_tts()
+            elif tts is not None:
+                try:
+                    tts.speak(answer)
+                except Exception as e:
+                    print(f"TTS error: {e}")
+            return answer
+        finally:
+            if pipeline is not None:
+                pipeline.shutdown()
     finally:
-        if pipeline is not None:
-            pipeline.shutdown()
+        if pipeline_busy is not None:
+            pipeline_busy.clear()
 
 
 def main():
@@ -322,6 +380,7 @@ def main():
     stt_lang = os.getenv("STT_LANG") or ("ru" if ru_mode else "en")
     stt_device, stt_compute = resolve_stt_config()
     enable_tts = os.getenv("ENABLE_TTS", "0").strip().lower() in ("1", "true", "yes", "on")
+    enable_presence = os.getenv("ENABLE_PRESENCE", "1").strip().lower() in ("1", "true", "yes", "on")
     piper_voice = os.getenv("PIPER_VOICE", "ru_RU-dmitri-medium")
     memory = open_memory_from_env()
 
@@ -362,18 +421,13 @@ def main():
         sys.exit(1)
 
     # ── LLM (Cosmos Reason2 VLM) setup ─────────────────────────
-    if ru_mode:
-        system_prompt = (
-            "You are Golova, a vision assistant on an NVIDIA Jetson device with a live camera. "
-            "The user's question has been translated from Russian into English. "
-            "Answer in one or two short sentences of plain English suitable for speech. "
-            "Be direct and concise; no lists, no markdown."
-        )
-    else:
-        system_prompt = (
-            "You are Golova, a vision assistant on an NVIDIA Jetson device with a live camera. "
-            "Answer in one to two sentences. Be direct and concise."
-        )
+    # Curious exhibition host persona (<=70 estimated tokens / 280 chars so
+    # memory.build_prompt's persona clamp keeps it intact).
+    system_prompt = (
+        "You are a curious gallery host: a static talking head. Comment on the visitor's look, "
+        "shirt text or surroundings. Ask light questions: name, mood, or thoughts on the exhibition. "
+        "Reply in one or two short plain-English sentences, no markdown. If you know them, continue naturally."
+    )
     llm = LLM(
         model="",
         base_url="http://127.0.0.1:8090",
@@ -387,7 +441,7 @@ def main():
         print("LLM connection failed")
         sys.exit(1)
 
-    busy = threading.Event()
+    pipeline_busy = threading.Event()
     summary_worker = None
     if memory is not None:
         try:
@@ -395,7 +449,7 @@ def main():
         except ValueError:
             mem_interval = 3600.0
         summary_worker = SummaryWorker(
-            memory, llm, interval=mem_interval, busy_event=busy, log=print
+            memory, llm, interval=mem_interval, busy_event=pipeline_busy, log=print
         )
         summary_worker.start()
         print(f"[mem] summary job every {mem_interval:.0f}s")
@@ -413,9 +467,52 @@ def main():
             console.print("[yellow]TTS requested but Piper failed to load; continuing text-only[/yellow]")
             tts = None
 
+    # ── A2: presence trigger + auto-enrollment (ONNX, env-gated) ──
+    runtime_state = RuntimeState()
+    voice_embedder = None
+    presence = None
+    presence_models = None
+    if enable_presence:
+        try:
+            models_dir = Path(os.path.expanduser(os.getenv("GOLOVA_MODELS_DIR", "~/golova/models")))
+            det_path = os.getenv("FACE_DETECTOR_MODEL") or str(models_dir / "face" / "version-RFB-320.onnx")
+            emb_path = os.getenv("FACE_EMBEDDER_MODEL") or str(models_dir / "face" / "w600k_mbf.onnx")
+            voice_path = os.getenv("VOICE_EMBEDDER_MODEL") or str(models_dir / "voice" / "wespeaker_resnet34.onnx")
+            face_recognizer = FaceRecognizer(det_path, emb_path)
+            if os.path.isfile(voice_path):
+                voice_embedder = VoiceEmbedder(voice_path)  # lazy-loaded on first enrollment
+            else:
+                print(f"[presence] voice embedder model missing: {voice_path} (voice enrollment disabled)", flush=True)
+            try:
+                face_threshold = float(os.getenv("FACE_MATCH_THRESHOLD", "0.5"))
+            except ValueError:
+                face_threshold = 0.5
+            presence_stop = threading.Event()
+            presence = PresenceLoop(
+                cam, face_recognizer, llm, tts, memory, pipeline_busy, runtime_state,
+                presence_stop, mic=mic, ru_mode=ru_mode, console=console,
+                persona=system_prompt, face_threshold=face_threshold,
+                log=lambda msg: print(msg, flush=True),
+            )
+            presence.start()
+            presence_models = {
+                "face_detector": det_path,
+                "face_embedder": emb_path,
+                "voice_embedder": voice_path if voice_embedder is not None else None,
+            }
+            print(
+                f"[presence] enabled detector={os.path.basename(det_path)} "
+                f"embedder={os.path.basename(emb_path)} voice={'on' if voice_embedder else 'off'}",
+                flush=True,
+            )
+        except Exception as e:
+            print(f"[presence] disabled: {e}", flush=True)
+            presence = None
+            voice_embedder = None
+
     console.print(
         f"[dim]Config: lang={assistant_lang} ru_mode={ru_mode} stt={stt_model}/{stt.device}/{stt.compute_type} "
-        f"stt_lang={stt_lang} tts={bool(tts)} memory={bool(memory)}[/dim]"
+        f"stt_lang={stt_lang} tts={bool(tts)} memory={bool(memory)} presence={bool(presence)}[/dim]"
     )
 
     # ── Web server ─────────────────────────────────────────────
@@ -437,6 +534,8 @@ def main():
             "piper_voice": piper_voice if tts else None,
             "memory": bool(memory),
             "memory_db": memory.db_path if memory else None,
+            "presence": bool(presence),
+            "presence_models": presence_models,
         },
     })
 
@@ -452,8 +551,11 @@ def main():
     vad_cfg = VADConfig()
     try:
         for segment in vad_loop(mic, console, vad_cfg=vad_cfg, silero=silero_model):
+            if pipeline_busy.is_set():
+                print("[presence] busy with another turn; skipping utterance segment")
+                mic.resume()
+                continue
             try:
-                busy.set()
                 process_utterance(
                     segment.audio,
                     stt=stt,
@@ -464,13 +566,21 @@ def main():
                     ru_mode=ru_mode,
                     tts=tts,
                     memory=memory,
+                    runtime_state=runtime_state,
+                    voice_embedder=voice_embedder,
+                    pipeline_busy=pipeline_busy,
                 )
             except Exception as e:
                 print(f"Utterance processing error: {e}")
-            finally:
-                busy.clear()
             mic.resume()
     finally:
+        if presence is not None:
+            try:
+                presence.stop()
+                presence.join(timeout=5.0)
+                presence.join_description_workers(timeout=5.0)
+            except Exception:
+                pass
         if summary_worker is not None:
             summary_worker.stop()
         if memory is not None:

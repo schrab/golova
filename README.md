@@ -6,7 +6,11 @@ Cosmos-Reason2-2B VLM served by `llama-server`, and a Russian "translation sandw
 (Whisper translate ru→en → VLM → CTranslate2 opus-mt-en-ru) with Piper Russian TTS. In Russian mode
 complete VLM sentences are translated and sent to the UI/Piper as they stream, overlapping TTS with VLM generation.
 
-No Reachy robot control, no face tracking, no wake word.
+A2 adds an exhibition-host presence loop: ONNX face detection/embedding and speaker embedding enroll
+visitors automatically, greet a sustained face in a curious gallery-host voice, learn their name, remember a
+short look description, and recognize them on return visits.
+
+No Reachy robot control/motors, no wake word.
 
 > Based on [NVIDIA-AI-IOT/reachy-mini-jetson-assistant](https://github.com/NVIDIA-AI-IOT/reachy-mini-jetson-assistant)
 > (Apache-2.0). See `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES.md`.
@@ -17,13 +21,23 @@ No Reachy robot control, no face tracking, no wake word.
 |---|---|---|
 | VLM server (Cosmos-Reason2-2B Q4_K_M + mmproj, llama.cpp) | `deploy/cosmos-llama.service` | 8090 |
 | Minimal vision-only web chat | `run_web_vision_chat_minimal.py` | 8091 |
-| Audio web chat (Russian sandwich + Piper TTS) | `run_web_vision_chat_audio.py` | 8092 |
+| Audio web chat (Russian sandwich + Piper TTS + A2 presence) | `run_web_vision_chat_audio.py` | 8092 |
+| A2 presence/auto-enrollment (ONNX CPU) | `app/presence.py`, `app/recognition.py` | — |
 
 ```
 Mic (USB Audio) -> Silero VAD -> faster-whisper (language=ru, task=translate; CUDA fp16 worker, CPU fallback) -> EN transcript (UI/log)
 Camera (/dev/video0) + EN transcript -> Cosmos-Reason2-2B (:8090) -> EN answer (streamed)
 complete EN sentence -> CT2 opus-mt-en-ru int8 (app/translate.py via app/streaming.py) -> RU sentence -> WS token + Piper TTS queue
 Piper TTS worker (ru_RU-dmitri-medium) -> paplay (starts while VLM still generating) -> mic.resume() after playback
+
+Presence path (A2, ENABLE_PRESENCE=1):
+Camera frame -> UltraFace RFB-320 -> pick_best -> sustained face 3s -> face embedding (w600k_mbf):
+  new face -> persons row + async look description (VLM <=15 words)
+  known face -> encounter_count++ + look_description/name in prompt
+-> curious gallery-host greeting (VLM + CT2 en->ru + Piper TTS; mic paused during greeting)
+-> utterance >=1.5s -> WeSpeaker ResNet34 voice embedding stored (lazy model load)
+-> post-response name extraction (regex + VLM fallback) -> persons.name
+-> face absent >5s -> ready for next visitor (leave/reset only, no repeat while present)
 ```
 
 English mode (`ASSISTANT_LANG=en`) skips translation and TTS and uses `base.en` STT.
@@ -40,6 +54,8 @@ golova/
 │   ├── stt_cuda_worker.py          # resident CUDA Whisper subprocess (isolated CUDA CTranslate2 wheel)
 │   ├── translate.py                # CT2 en->ru MarianMT translator (lazy-loaded, CPU int8)
 │   ├── streaming.py                # incremental sentence splitter + streaming translation/TTS pipeline
+│   ├── recognition.py              # ONNX UltraFace + InsightFace w600k_mbf + WeSpeaker ResNet34 + NumPy fbank
+│   ├── presence.py                 # presence loop, RuntimeState, DescriptionWorker, name extraction
 │   ├── piper_tts_client.py         # Piper worker client + sentence splitting + paplay
 │   ├── piper_worker.py             # Piper subprocess worker (JSON lines)
 │   └── memory.py                   # SQLite memory (events, daily summaries, persons) + prompt builder + summary worker
@@ -48,13 +64,16 @@ golova/
 ├── scripts/
 │   ├── start_minimal_audio.sh      # launcher (Russian defaults, env-overridable)
 │   ├── start_minimal_ws.sh         # launcher for vision-only chat
-│   ├── download_models.py          # download CT2 en->ru model + Piper voice
+│   ├── download_models.py          # download CT2 en->ru, Piper voice, A2 face/voice ONNX models
 │   ├── setup_cuda_stt.sh           # isolated CUDA CTranslate2 + cuDNN setup / --check
-│   ├── smoke_test.py               # component smoke test (translator, Piper, STT, VLM health, SQLite memory)
+│   ├── smoke_test.py               # smoke test (translator, Piper, STT, VLM health, memory, A2 assets)
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
-│   └── test_memory.py              # offline memory tests (9 cases, temp DBs)
+│   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
+│   ├── test_presence.py            # offline presence/name tests with mocked camera/VLM (7 cases)
+│   └── test_memory.py              # offline memory tests (12 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
+├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
 ├── docs/                           # project documentation (start with Web-Vision-Chat-Documentation.md)
 ├── voices/*.onnx.json              # Piper voice configs (large .onnx ignored, fetched by download_models.py)
 ├── requirements.txt
@@ -66,6 +85,10 @@ Models and large binaries are **not** committed (see `.gitignore`):
 - CT2 en->ru: `~/models/ct2/opus-mt-en-ru/` (82 MB, fetched by `scripts/download_models.py`)
 - Piper voice: `voices/ru_RU-dmitri-medium.onnx` (63 MB, fetched by `scripts/download_models.py`)
 - Whisper `small`: auto-downloaded by faster-whisper to `~/.cache/huggingface/` on first use
+- A2 ONNX models in `<repo>/models/` (gitignored, `scripts/download_models.py`):
+  - `models/face/version-RFB-320.onnx` (UltraFace RFB-320 detector, 1.1 MB)
+  - `models/face/w600k_mbf.onnx` (InsightFace MobileFaceNet embedder, 13.6 MB, 512-d)
+  - `models/voice/wespeaker_resnet34.onnx` (WeSpeaker ResNet34 speaker embedder, 26.5 MB, 256-d)
 - CUDA CTranslate2 wheel (JetPack 7.2 / CUDA 13.2 / sm_87): extracted to `~/golova-cuda/ct2` by
   `scripts/setup_cuda_stt.sh`, never installed into site-packages (main environment keeps CPU CT2 4.9.4)
 
@@ -85,7 +108,7 @@ bash scripts/setup_cuda_stt.sh        # verify only: bash scripts/setup_cuda_stt
 - Models:
 
 ```bash
-python3 scripts/download_models.py     # CT2 opus-mt-en-ru + Piper ru_RU-dmitri-medium voice
+python3 scripts/download_models.py     # CT2 opus-mt-en-ru + Piper voice + A2 face/voice ONNX models
 # Whisper model downloads automatically on first start.
 # VLM GGUF + mmproj must be placed in ~/models/Cosmos-Reason2-2B-GGUF/ (see docs).
 ```
@@ -133,6 +156,16 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `TTS_SINK` | unset | optional `paplay --device=<sink>` override |
 | `MEMORY_DB` | `~/golova-memory.db` | SQLite memory path; `0`/`off` disables memory |
 | `MEMORY_SUMMARY_INTERVAL_SECS` | `3600` | rolling day-summary interval (seconds) |
+| `ENABLE_PRESENCE` | `1` | start A2 presence trigger + auto-enrollment; `0` reverts to VAD-only |
+| `PRESENCE_SUSTAINED_SECS` | `3.0` | sustained face duration before greeting |
+| `PRESENCE_ABSENT_RESET_SECS` | `5.0` | face-absent duration before reset / ready for next visitor |
+| `PRESENCE_POLL_SECS` | `2.5` | presence camera poll cadence |
+| `FACE_MATCH_THRESHOLD` | `0.5` | cosine threshold for matching a face embedding |
+| `VOICE_MATCH_THRESHOLD` | `0.6` | cosine threshold for matching a voice embedding |
+| `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance seconds for voice enrollment |
+| `GOLOVA_MODELS_DIR` | `<repo>/models` | root for A2 ONNX models |
+| `FACE_DETECTOR_MODEL`, `FACE_EMBEDDER_MODEL`, `VOICE_EMBEDDER_MODEL` | under `models/` | optional per-model path overrides |
+| `PYTHONUNBUFFERED` | `1` | launcher sets it so presence/greeting logs flush immediately |
 
 Revert to English mode without editing files:
 
@@ -146,19 +179,22 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 - `transcript` — `{"text": "...", "translated": true, "stt_time": ..., "duration": ...}` (English in ru mode)
 - `token` — in Russian mode, one message per complete translated sentence, streamed in order (chunks after the first start with a space; the UI concatenates them)
 - `done` — `{"ttft": ..., "vlm_time": ..., "tokens": ..., "stt_time": ..., "translate_time": ..., "first_ru_time": ..., "en": "...", "ru": "..."}` (in ru mode)
-- `info` — models/config at startup (includes `stt_device`/`stt_compute_type`, `memory`); `ptt_state`, `speaker_state` — existing minimal UI messages
+- `info` — models/config at startup (includes `stt_device`/`stt_compute_type`, `memory`, `presence`, `presence_models`); `ptt_state`, `speaker_state` — existing minimal UI messages
 
 ## Testing
 
 ```bash
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
-python3 scripts/test_memory.py               # 9 offline memory tests
+python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
+python3 scripts/test_presence.py             # presence state machine / enrollment / names (7 cases)
+python3 scripts/test_memory.py               # 12 offline memory tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
 ```
 
-Smoke tests translator, Piper synth, Whisper translate, VLM health and SQLite memory; no mic/camera needed.
+Smoke tests translator, Piper synth, Whisper translate, VLM health, SQLite memory and A2 presence assets
+(face/voice models, persons table, launcher ENABLE_PRESENCE default); no mic/camera needed.
 `python3 -m app.memory --stats --events 5` inspects the live database. Performance/latency numbers,
 the CUDA benchmark/soak and the no-zram test run are documented in `docs/Web-Vision-Chat-Documentation.md`.
 
@@ -203,20 +239,59 @@ pipeline waits for playback before `mic.resume()`.
   concatenated answer in one bubble (no frontend change needed). Numbers and derivation are in
   `docs/Web-Vision-Chat-Documentation.md` §4.
 
-## Memory (Phase A1)
+## Presence trigger + auto-enrollment (A2 — exhibition host)
+
+`app/recognition.py` runs three ONNX CPU models (no torch): UltraFace RFB-320 detector, InsightFace
+`w600k_mbf` face embedder (512-d), WeSpeaker ResNet34 speaker embedder (256-d). WeSpeaker consumes 80-bin
+Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kaldi frontend (hamming 25ms/10ms,
+16-bit PCM scale, per-utterance CMN). `VoiceEmbedder` is lazy-loaded on first enrollment.
+
+`app/presence.py` runs a `PresenceLoop` thread (env-gated, default on):
+
+- Poll every 2.5 s, pick the largest/most-central face (min width 8% of frame, score ≥0.5).
+- Sustained face ≥3 s (and pipeline not busy) triggers exactly one greeting; a face that stays in view does
+  not re-trigger. Face absent ≥5 s resets the loop and clears `RuntimeState.current_person_id`.
+- `_trigger`: match face by cosine (threshold 0.5) or create a `persons` row; increment encounter count;
+  build the person-aware system prompt; greet with the VLM (real frame, manageable tokens), translate to RU
+  and speak via Piper while the mic is paused; optionally start async `DescriptionWorker` for a ≤15-word
+  look description (non-blocking); mark `name_asked`.
+- Utterances (`process_utterance`): if a face person is active and STT duration ≥1.5 s, enroll the 256-d
+  voice embedding once; log events with `speaker_id = str(person_id)`; after the answer try name extraction
+  (regex: `my name is / I'm called / call me / меня зовут …`, then tiny VLM fallback when a name attempt is
+  detected). Name/id/description persist across restarts.
+- Persona is now a curious gallery host (≤70 tokens / 280 chars), and `build_prompt()` speaker branches:
+  unknown visitor, returning unnamed visitor (met Nx + description + name hint if `name_asked < 2`), or
+  named visitor (met Nx + description). Budget is **≤350 tokens** (worst-case measured: unknown 332, known
+  unnamed 337).
+- CLI: `python3 -m app.memory --persons [--unnamed]`, `--purge --unnamed --yes` deletes only NULL-name
+  persons and events whose `speaker_id` references them (manual only; `--purge --yes` still purges everything).
+- Revert: `ENABLE_PRESENCE=0` (VAD-only; no ONNX models loaded) or `git revert`.
+- Live validation (Dec 24 2026): face detected on real camera frames (score 1.0, cross-frame face cosine
+  0.95-0.97; real speech same-speaker voice cosine 0.70/0.82 vs ~-0.05 for different speakers). Live service
+  triggered on the real visitor, created person #1 + look description; the user's live utterance
+  "Hello, my name is Alexander" was logged with `speaker_id=1`, learned name **Alexander** and enrolled the
+  256-d voice embedding; after restart a return visit logged
+  `greeting person=#1 new=False name=Alexander met=2` using the stored description. Idle available memory
+  with presence + loaded voice embedder: **~1.57 GiB** (1608 MiB), Swap 0B, OOM 0. Full 30-min idle soak was
+  not run.
+
+## Memory (Phase A1/A2)
 
 `app/memory.py` keeps a SQLite WAL database at `~/golova-memory.db` with `events` (one row per answered
-utterance), `summaries` (rolling daily summary in EN + RU, regenerated hourly by the VLM with
-`max_tokens=120`, `temperature=0.2`) and `persons` (reserved for voice/face identity). Each question gets
-a bounded system prompt (≤330 tokens): persona + today's/yesterday's summary + up to 3 earlier events +
-speaker line; raw history is never replayed. WAL is bounded with `wal_autocheckpoint=1000`,
-`journal_size_limit=4 MB`, and `PRAGMA wal_checkpoint(TRUNCATE)` on startup, `close()`, and each hourly
-summary tick (live WAL 222 KB → 0 B after restart). Set `MEMORY_DB=0` to disable.
+utterance, optional `speaker_id`), `summaries` (rolling daily summary in EN + RU, regenerated hourly by
+the VLM with `max_tokens=120`, `temperature=0.2`), and `persons` (A2: name, look_description,
+face_embedding, voice_embedding, first_seen, last_seen, encounter_count, name_asked; legacy unused
+persons table is dropped/recreated on init). Each question gets a bounded system prompt (≤350 tokens):
+persona + today's/yesterday's summary + up to 3 earlier events + speaker context; raw history is never
+replayed. WAL is bounded with `wal_autocheckpoint=1000`, `journal_size_limit=4 MB`, and
+`PRAGMA wal_checkpoint(TRUNCATE)` on startup, `close()`, and each hourly summary tick (live WAL 222 KB → 0 B
+after restart). Set `MEMORY_DB=0` to disable.
 
 ## Notes
 
 - zram is currently **disabled** on the Jetson (Swap 0B); steady-state available memory with CUDA
-  Whisper + Cosmos `-c 4096` is ~1.5-1.8 GiB. Avoid loading extra models concurrently; see troubleshooting in the docs.
+  Whisper + Cosmos `-c 4096` is ~1.5-1.8 GiB (with A2 presence/voice models loaded: ~1.57 GiB measured).
+  Avoid loading extra models concurrently; see troubleshooting in the docs.
 - Re-enable zram instructions are in `docs/Web-Vision-Chat-Documentation.md` §5.
 - Camera frames are JPEG q70 (was q80; measured live WS average 36,992 → 27,344 bytes, −26%) in both audio and minimal chats.
 - Cosmos VLM runs `-ngl 999 -c 4096 --image-min-tokens 512` (~2.0 GiB available with CUDA Whisper worker + TTS loaded).

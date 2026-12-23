@@ -20,4 +20,13 @@ export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
 # CUDA Whisper worker is the default; STT_DEVICE=cpu reverts to the CPU path.
 export STT_DEVICE="${STT_DEVICE:-cuda}"
 export STT_COMPUTE="${STT_COMPUTE:-auto}"
+# A2: face presence trigger + auto-enrollment (ONNX models in ~/golova/models).
+export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
+export ENABLE_PRESENCE="${ENABLE_PRESENCE:-1}"
+export PRESENCE_SUSTAINED_SECS="${PRESENCE_SUSTAINED_SECS:-3.0}"
+export PRESENCE_ABSENT_RESET_SECS="${PRESENCE_ABSENT_RESET_SECS:-5.0}"
+export PRESENCE_POLL_SECS="${PRESENCE_POLL_SECS:-2.5}"
+export FACE_MATCH_THRESHOLD="${FACE_MATCH_THRESHOLD:-0.5}"
+export VOICE_MATCH_THRESHOLD="${VOICE_MATCH_THRESHOLD:-0.6}"
+export VOICE_ENROLL_MIN_DURATION="${VOICE_ENROLL_MIN_DURATION:-1.5}"
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"

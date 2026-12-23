@@ -14,7 +14,8 @@
 |-------|------|------|---------|
 | VLM server | `cosmos-llama.service` | **8090** | Cosmos-Reason2-2B Q4_K_M + mmproj served by llama.cpp |
 | Minimal Web Vision Chat | `run_web_vision_chat_minimal.py` | **8091** | Web UI + live camera feed + periodic VLM queries (no audio) |
-| Web Vision Chat + Audio | `run_web_vision_chat_audio.py` | **8092** | Web UI + mic + Silero VAD + faster-whisper STT + translation sandwich + Cosmos VLM + Piper TTS (no Reachy, no face tracking) |
+| Web Vision Chat + Audio | `run_web_vision_chat_audio.py` | **8092** | Web UI + mic + Silero VAD + faster-whisper STT + translation sandwich + Cosmos VLM + Piper TTS (static head, no Reachy motors) |
+| A2 presence / auto-enrollment | `app/presence.py`, `app/recognition.py` | — | ONNX UltraFace detector, InsightFace w600k_mbf face embedder (512-d), WeSpeaker ResNet34 voice embedder (256-d, NumPy Kaldi fbank); presence trigger, look description, name learning |
 
 **Data flow (audio version, default Russian mode `ASSISTANT_LANG=ru`):**
 ```
@@ -34,9 +35,30 @@ Russian sentence -> WebSocket `token` (one per translated sentence) + `done` (en
     -> mic.resume() only after playback finishes (no feedback loop)
 ```
 
+**Presence / exhibition-host path (A2, `ENABLE_PRESENCE=1`):**
+```
+Camera (raw BGR latest frame, 3 fps capture) -> PresenceLoop poll (2.5 s)
+    -> UltraFace RFB-320 detect -> pick_best (min width 8%, score >=0.5, central+large)
+    -> face sustained >=3 s and pipeline not busy (one trigger; no repeat while present)
+       -> w600k_mbf face embedding -> find_person_by_face (cosine >=0.5)
+          new -> persons row (first_seen, encounter_count=1)
+          known -> increment_encounter
+       -> build_prompt(person_id): returning visitor / name / look_description / name hint
+       -> VLM greeting on current frame -> CT2 en->ru -> Piper TTS (mic paused)
+       -> async DescriptionWorker: VLM "Describe the person ... <=15 words" -> persons.look_description
+       -> mark_name_asked
+    -> face absent >=5 s -> reset triggered + clear RuntimeState.current_person_id
+
+Utterance while a person is active (process_utterance):
+    STT duration >=1.5 s -> WeSpeaker ResNet34 voice embedding (lazy load) -> persons.voice_embedding (once)
+    -> prompt includes person context; VLM + streaming translation/TTS as above
+    -> event logged with speaker_id = str(person_id)
+    -> regex name extraction ("my name is ...", "I'm called ...", "call me ...", "меня зовут ..."), VLM fallback if a name attempt is detected -> persons.name
+```
+
 English mode (`ASSISTANT_LANG=en`) runs the original path: English STT (base.en) -> VLM -> UI, no translation, no TTS.
 
-**Excluded:** Reachy robot control, face tracking, wake-word detection. (Kokoro TTS remains in `app/tts.py` but is not used — no Russian voice in Kokoro v1.0.)
+**Excluded:** Reachy robot control/motors, motorized face tracking, kiosk consent UI, continuous voice verification, multi-person simultaneous tracking, automatic purge of unnamed visitors, wake-word detection. (Kokoro TTS remains in `app/tts.py` but is not used — no Russian voice in Kokoro v1.0.)
 
 ---
 
@@ -183,6 +205,67 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 
 **UI rendering check (Dec 24 2026):** the live `static/index.html` was loaded in the OpenCode browser with a temporary WebSocket shim delivering `transcript` + three sentence `token` messages (`Первое предложение.`, ` Второе предложение.`, ` Третье предложение.`) + `done`. The assistant bubble rendered the full concatenated three-sentence answer in order (`TTFT 2.5s · VLM 4.1s · 12 tok`), with no console errors. The UI's `onToken` already appends (`textContent += msg.text`), so per-sentence tokens need no frontend change (this differs from raw per-fragment VLM tokens, which were never sent).
 
+### A2 — Presence trigger + auto-enrollment + face/voice recognition (exhibition host, Dec 24 2026)
+
+**Scope shipped (A2a):** ONNX face detector/embedder + speaker embedder (no torch), `PresenceLoop` with sustained-look + leave/reset policy, auto-enrollment (`persons` row, async look description, voice embedding on ≥1.5 s utterance), name learning (regex → VLM fallback), known/unknown speaker prompt branches, curious exhibition-host persona, `--persons` / `--purge --unnamed` CLI, model downloader, tests and docs. All behavior is env-gated and independently revertible.
+
+**Models (gitignored, `scripts/download_models.py`, stored under `~/golova/models/`):**
+
+| Model | Local path | Size | SHA256 | Input / output |
+|---|---|---|---|---|
+| UltraFace RFB-320 detector (HF `Arm/ultraface-rfb-320-onnx-raspberry`) | `models/face/version-RFB-320.onnx` | 1,121,822 B | `360f8c2d…75cd4a` | [1,3,240,320] float (RGB x-127/128) → SSD heads 4420 priors |
+| InsightFace MobileFaceNet (from `buffalo_sc.zip`, deepinsight/insightface) | `models/face/w600k_mbf.onnx` | 13,616,099 B | `9cc6e4a7…19eb4f` | [N,3,112,112] RGB /127.5−1 → 512-d embedding |
+| WeSpeaker ResNet34 (HF `Wespeaker/wespeaker-voxceleb-resnet34`) | `models/voice/wespeaker_resnet34.onnx` | 26,534,127 B | `9fea6516…fe056a1` | `feats` [B,T,80] → 256-d embedding |
+
+`onnxruntime==1.32.0` + NumPy only (already installed; no new pip dependency). WeSpeaker's ONNX graph takes 80-bin Kaldi fbank features, **not raw audio**: `recognition.compute_fbank()` is a pure NumPy port of torchaudio's `kaldi.fbank` as called by WeSpeaker's `Speaker.compute_features` (hamming window 25 ms / 10 ms, 16-bit PCM scale ×32768, preemphasis 0.97, DC removal, power spectrum, 80 mel bins 20–8000 Hz, per-utterance CMN). `VoiceEmbedder` is lazy-loaded on the first ≥1.5 s utterance of an identified person; `FaceRecognizer` (detector+embedder) loads at service startup.
+
+**Recognition (`app/recognition.py`):**
+- `FaceRecognizer.detect(frame_bgr) -> list[Face]` returns `Face(bbox=(x,y,w,h), score, embedding)`; NMS IoU 0.3, score threshold 0.5. `pick_best(faces, frame_shape)` filters score ≥0.5 and bbox width ≥ `MIN_FACE_WIDTH_RATIO` (0.08) and ranks `0.6*centrality + 0.4*normalized_area` (area reaches 1 at 25% of frame; ties prefer larger). `pick_best` is a pure geometry helper, unit-tested with fake faces.
+- `VoiceEmbedder.embed(audio_f32, sample_rate) -> 256-d` (resamples to 16 kHz mono if needed; lazy `load()`).
+- `cosine_similarity(a,b)`; constants `FACE_MATCH_THRESHOLD=0.5`, `VOICE_MATCH_THRESHOLD=0.6` (env-overridable).
+- Measured on live frames (real user, 640×480 q70): detector found the face at score 1.0; 512-d cosine between frames 0.95–0.97 (same person), synthetic solid-vs-noise 0.22. Real speech (WeSpeaker test wavs): same speaker 0.697 / 0.822, different speakers −0.05 (threshold 0.6 separates cleanly). Note: the speech-trained voice model maps two pure sine tones to cosine ~0.75; the unit test therefore uses a chirp vs a tone (~0.22) for the distinct-signal check.
+
+**Presence (`app/presence.py`):**
+- `RuntimeState` (`lock`, `current_person_id`, `conversation_active`), shared by `PresenceLoop` and `process_utterance`.
+- `PresenceLoop` (daemon thread): polls camera raw frame (`Camera.get_frame()` / `latest_raw()`) every `PRESENCE_POLL_SECS` (2.5 s). Face present: records `face_present_since`; triggers once when sustained ≥ `PRESENCE_SUSTAINED_SECS` (3.0 s) and `pipeline_busy` is clear. Face absent ≥ `PRESENCE_ABSENT_RESET_SECS` (5.0 s): resets `triggered`, clears `face_present_since` and `current_person_id`. No cooldown timer and no repeat trigger while the face stays present.
+- `_trigger(face, frame, now)`: sets `pipeline_busy` and pauses the mic; matches/creates person (new → `create_person(first_seen)`, known → `increment_encounter`); sets `RuntimeState.current_person_id`; builds the person-aware system prompt; asks VLM for a short greeting (current frame, `max_tokens=64`, "Ask the visitor one light question about themselves or what they notice around you."); translates en→ru via `tr_en2ru_safe` in ru mode; speaks via Piper while mic is paused; logs `[presence] greeting person=#id new=… name=… met=Nx en=…`; starts async `DescriptionWorker` if no look description yet (one-shot VLM call "Describe the person in this frame in ≤15 words. Output only the description.", `max_tokens=32`, `temperature=0.2`, non-blocking); increments `name_asked` for unnamed persons; clears `pipeline_busy` and resumes the mic in `finally`. Broadcasts nothing to the UI (greeting is audio-only).
+- `DescriptionWorker` stores ≤15 words via `update_person_look_description`, trimming trailing connectors/prepositions (e.g. "…wearing a red flag with a" → "…wearing a red flag").
+- `learn_person_name()`: regex `(?i:my name is|i'm called|i am called|i am|call me)\s+([A-Z][a-z]{2,20})` (plus Russian `меня зовут / моё имя / моё имя`), stopword filter; if no regex match but transcript has a name attempt (`name/called/call me/имя/зовут`), text-only VLM fallback (`max_tokens=16`, `temperature=0`, reply just the name or `none`, one or two capitalized words, rejects `no idea at all` etc.). Called after event logging in `process_utterance`.
+
+**Wiring (`run_web_vision_chat_audio.py`):** `ENABLE_PRESENCE` default on; models from `GOLOVA_MODELS_DIR` (default `~/golova/models`) with `FACE_DETECTOR_MODEL` / `FACE_EMBEDDER_MODEL` / `VOICE_EMBEDDER_MODEL` overrides. If face models fail to load, logs `[presence] disabled: …` and continues VAD-only (bot never crashes). Missing voice model disables voice enrollment only. `pipeline_busy` is shared by the presence loop, `process_utterance`, and `SummaryWorker`; the VAD loop skips a segment if a presence greeting owns the pipeline. `process_utterance()` accepts `runtime_state`, `voice_embedder`, `pipeline_busy`, `voice_enroll_min_duration`, reads `runtime_state.current_person_id`, enrolls voice once if `voice_embedding IS NULL`, passes `person_id` to `build_prompt()`, logs `speaker_id=str(person_id)`, and learns names. `Camera.get_frame()` was added as an alias of `latest_raw()`. Launcher exports all A2 env vars and `PYTHONUNBUFFERED=1` (presence/greeting lines flush immediately to the log).
+
+**Memory / prompt changes (`app/memory.py`):**
+- New `persons` schema: `id INTEGER PRIMARY KEY AUTOINCREMENT, name, look_description, face_embedding BLOB, voice_embedding BLOB, first_seen NOT NULL, last_seen, encounter_count DEFAULT 1, name_asked DEFAULT 0` + `idx_persons_last_seen`; legacy unused `persons(id TEXT, name, last_seen, notes)` is dropped/recreated on init. `schema_meta(key,value)` records `face_embedding_dim`/`voice_embedding_dim`. Embeddings are raw `float32.tobytes()` via `_serialize_embedding` / `_deserialize_embedding(blob, dim)`.
+- API: `create_person(face_embedding, first_seen)`, `get_person(id)`, `find_person_by_face(emb, threshold=0.5)`, `find_person_by_voice(emb, threshold=0.6)`, `update_person_look_description`, `update_person_voice_embedding`, `update_person_name`, `increment_encounter(id, now)`, `mark_name_asked(id)`, `list_persons(unnamed_only=False)`, `purge_unnamed() -> int` (deletes NULL-name persons and events whose `speaker_id = str(id)`).
+- `build_prompt(persona, now=…, speaker=…, person_id=…) -> str`: speaker context branches:
+  - unknown (no `person_id`): `Speaking with a visitor you have not met before.` (legacy explicit `speaker=…` still works as `Current speaker: …`)
+  - known, unnamed: `Speaking with a returning visitor (met Nx). You remember them as: {desc}.` (description clause omitted if NULL) + hint line `You have not learned their name yet — ask casually.` when `name_asked < 2`
+  - known, named: `Speaking with {name} (met Nx). You remember them as: {desc}.`
+- Persona (curious exhibition host, 280 chars / 70 estimated tokens): *"You are a curious gallery host: a static talking head. Comment on the visitor's look, shirt text or surroundings. Ask light questions: name, mood, or thoughts on the exhibition. Reply in one or two short plain-English sentences, no markdown. If you know them, continue naturally."*
+- Budget constants: `SPEAKER_MAX_TOKENS=40` (raised from 15 so a ≤15-word look description fits the known-visitor line), `NAME_HINT_MAX_TOKENS=15`, `MAX_PROMPT_TOKENS=350`. Measured worst-case prompt (all fields saturated): **unknown 332 tokens, known unnamed 337 tokens** (both ≤350).
+- CLI: `python3 -m app.memory --persons [--unnamed] [--events 0]`; `--purge --unnamed --yes` deletes only unnamed persons + their events (requires `--yes`; without it prints `Pass --yes to delete unnamed persons and their events.` and returns 1); `--purge --yes` still purges everything.
+
+**Tests (all offline unless noted):**
+
+| Command | Result |
+|---|---|
+| `python3 scripts/test_recognition.py` | **5/5 PASS** — detector blank frame returns []; embedder same=1.0000 diff=0.2247; voice embedder same=1.0000 diff=0.2166; pick_best filters small/low-score and picks central large; cosine sanity |
+| `python3 scripts/test_presence.py` | **7/7 PASS** — sustained 3 s triggers once; present <3 s no trigger; absent >5 s resets and re-triggers; busy skip then trigger; matched face increments encounter; new face creates row with first_seen; current_person_id set/cleared; ru greeting translation; threaded run triggers once; name regex including Russian + VLM fallback rejects non-names |
+| `python3 scripts/test_memory.py` | **12/12 PASS** — previous 9 + persons schema/CRUD/find/purge_unnamed + embedding round-trip + prompt branches/budget (332/337) + process_utterance voice enrollment/name/VLM fallback/speaker_id/busy clean-up |
+| `python3 scripts/test_streaming.py` / `test_stt_config.py` | 4/4 PASS / PASS (unchanged) |
+| `STT_DEVICE=cuda python3 scripts/smoke_test.py` | **6/6 PASS** — includes `a2_presence_assets` (face detector blank, voice embedder loads, persons columns, launcher ENABLE_PRESENCE default 1) |
+| `GOLOVA_MODELS_DIR=/tmp/a2_dl_test python3 scripts/download_models.py` | downloads UltraFace (1,121,822 B), extracts w600k_mbf (13,616,099 B), downloads WeSpeaker (26,534,127 B); SHA256 matches the live models; idempotent skip on live dir |
+
+**Real integration (temp DB, service stopped, Cosmos :8090 live, CUDA Whisper, real Piper synth, real VLM):** Russian audio "Меня зовут Иван. Что ты видишь на камере?" → Whisper translate "My name is Ivan. …" → VLM → RU answer; E2E 4.5 s; person row got voice embedding (256,) and name **Ivan**; event logged with `speaker_id=1`; prompt included the returning-visitor line + name hint; real `DescriptionWorker` produced "A man with short, light-colored hair and a beard, looking directly at the camera with" in 1.89 s; return-visit `PresenceLoop._trigger` greeting system prompt contained `Speaking with Ivan (met 2x). You remember them as: …`, spoke Russian via recording TTS, paused/resumed mic once; reopen persisted. `A2_INTEGRATION_OK`.
+
+**Live trigger-and-return cycle (real service, real camera, real user):**
+1. First service start with `ENABLE_PRESENCE=1` (04:34): face detected on the live frame → person #1 created, `name_asked=1`; user spoke live "Hello, my name is Alexander" → event 41 logged with `speaker_id=1`, live name learned as **Alexander**, 256-d voice embedding enrolled; async description stored (trailing connector trimmed to "A man with a shaved head and a mustache, wearing a red flag"). Greeting VLM calls are visible in `journalctl -u cosmos-llama` (~1.9 s each at 512 image tokens).
+2. Service restart/return visit (04:36): presence logged `[presence] greeting person=#1 new=False name=Alexander met=2 en="Hello, I see you've stopped in front of me. I notice a red flag with a yellow star…"`; shown system prompt included `Speaking with Alexander (met 2x)` + stored look description; `encounter_count=2`. (Afterward the live user said "Good evening, I'm Dispatcher" → event 42 with `speaker_id=1`, name stayed Alexander because "I'm X" is not in the regex phrase list; VLM fallback only runs for "name/call/имя" attempts — a possible future regex extension.)
+3. Live DB after: `--persons` → `#1 name=Alexander encounters=2 face=yes voice=yes look='A man with a shaved head and a mustache,'`; events 41–42 have `speaker_id=1`. Backup of pre-A2 DB: `~/golova-memory.db.pre-a2.bak` (53,248 B).
+4. Memory with presence + loaded voice embedder (all resident): available **1608 MiB** (~1.57 GiB), Swap 0B, OOM 0. RSS: llama-server 3452 MB, main chat 313 MB, CUDA STT worker 1567 MB, Piper 246 MB. A 30-min idle soak was not run (live usage started immediately); prior CUDA-STT soak measured 1394–1605 MiB available during live use, and presence adds ~80–100 MB to the main process. All gates (≥800 MiB, OOM 0) hold.
+
+**Revert:** `ENABLE_PRESENCE=0` (or `env ENABLE_PRESENCE=0 bash ~/start_minimal_audio.sh`) returns to VAD-only with no ONNX models loaded; `git revert` removes the feature. Thresholds `FACE_MATCH_THRESHOLD` / `VOICE_MATCH_THRESHOLD` and the persona line are one-line env/tuning knobs.
+
 ### Launcher: repo `~/golova/scripts/start_minimal_audio.sh` (wrapper `~/start_minimal_audio.sh` execs it)
 ```bash
 #!/bin/bash
@@ -206,6 +289,15 @@ export MEMORY_DB="${MEMORY_DB:-$HOME/golova-memory.db}"
 export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
 export STT_DEVICE="${STT_DEVICE:-cuda}"
 export STT_COMPUTE="${STT_COMPUTE:-auto}"
+# A2: face presence trigger + auto-enrollment (ONNX models in ~/golova/models).
+export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
+export ENABLE_PRESENCE="${ENABLE_PRESENCE:-1}"
+export PRESENCE_SUSTAINED_SECS="${PRESENCE_SUSTAINED_SECS:-3.0}"
+export PRESENCE_ABSENT_RESET_SECS="${PRESENCE_ABSENT_RESET_SECS:-5.0}"
+export PRESENCE_POLL_SECS="${PRESENCE_POLL_SECS:-2.5}"
+export FACE_MATCH_THRESHOLD="${FACE_MATCH_THRESHOLD:-0.5}"
+export VOICE_MATCH_THRESHOLD="${VOICE_MATCH_THRESHOLD:-0.6}"
+export VOICE_ENROLL_MIN_DURATION="${VOICE_ENROLL_MIN_DURATION:-1.5}"
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"
 ```
 
@@ -237,6 +329,16 @@ tail -20 ~/run_web_vision_chat_audio.log
 | `TTS_SINK` | unset (default sink) | optional `paplay --device=<sink>` override |
 | `MEMORY_DB` | `~/golova-memory.db` (set by launcher) | SQLite memory path; `0`/`off` disables memory entirely (revertible) |
 | `MEMORY_SUMMARY_INTERVAL_SECS` | `3600` | rolling day-summary job interval (seconds) |
+| `ENABLE_PRESENCE` | `1` | start A2 `PresenceLoop`; `0` reverts to VAD-only (no ONNX models loaded) |
+| `PRESENCE_SUSTAINED_SECS` | `3.0` | sustained face duration before greeting |
+| `PRESENCE_ABSENT_RESET_SECS` | `5.0` | face-absent duration before reset / next visitor |
+| `PRESENCE_POLL_SECS` | `2.5` | presence camera poll cadence |
+| `FACE_MATCH_THRESHOLD` | `0.5` | cosine similarity for matching a face embedding |
+| `VOICE_MATCH_THRESHOLD` | `0.6` | cosine similarity for matching a voice embedding |
+| `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance duration for voice enrollment (seconds) |
+| `GOLOVA_MODELS_DIR` | `~/golova/models` | root directory for A2 ONNX models |
+| `FACE_DETECTOR_MODEL`, `FACE_EMBEDDER_MODEL`, `VOICE_EMBEDDER_MODEL` | `models/face/…`, `models/voice/…` | optional per-model path overrides |
+| `PYTHONUNBUFFERED` | `1` (launcher) | unbuffered stdout so presence logs flush immediately |
 
 ### Revert to English mode
 ```bash
@@ -255,13 +357,14 @@ setsid nohup env ASSISTANT_LANG=en bash ~/start_minimal_audio.sh >> ~/run_web_vi
 |---|---|
 | `events` | one row per answered utterance: `ts`, `kind`, `speaker_id`, `text_en` (transcript), `answer_ru`, `answer_en`, `frame_b64_ref` |
 | `summaries` | rolling daily summaries: `ts_start` (local midnight), `ts_end`, `scope='day'`, `text` (EN, ≤70 words), `text_ru` |
-| `persons` | reserved for voice/face identity (A2/A3) |
+| `persons` | A2 visitors: `id` (INTEGER AUTOINCREMENT), `name`, `look_description`, `face_embedding` (512-d float32 BLOB), `voice_embedding` (256-d float32 BLOB), `first_seen`, `last_seen`, `encounter_count`, `name_asked`; index `idx_persons_last_seen`. Legacy unused `persons(id TEXT, name, last_seen, notes)` is dropped/recreated on init. `schema_meta` records embedding dims. |
+| `schema_meta` | key/value metadata (e.g. `face_embedding_dim=512`, `voice_embedding_dim=256`) |
 
 How it works:
 - **Logging:** `process_utterance()` writes one event after the answer is sent (EN transcript + EN/RU answers).
 - **Hourly summary:** a background `SummaryWorker` thread runs every `MEMORY_SUMMARY_INTERVAL_SECS` (default 3600 s), waits while an utterance is being processed, sends the previous summary + new events (text only, no image) to Cosmos VLM with `max_tokens=120`, `temperature=0.2`, then translates the summary to Russian via CT2 and saves a new `day` row. No new events -> no VLM call.
-- **Prompt injection:** each question gets a fresh system prompt built from persona (≤70 tok) + today's summary (≤95 tok) + yesterday's summary (≤45 tok) + top-3 earlier events before today (≤75 tok) + speaker line (≤15 tok). Raw history is never replayed. `build_prompt()` asserts the prompt is ≤**330 tokens** (4 chars/token estimate); the service logs the first 200 chars of the injected memory context.
-- **CLI:** `python3 -m app.memory --stats --events 5`, `--summarize` (one manual summary run via VLM), `--purge --yes` (delete all memory).
+- **Prompt injection:** each question gets a fresh system prompt built from persona (≤70 tok) + today's summary (≤95 tok) + yesterday's summary (≤45 tok) + top-3 earlier events before today (≤75 tok) + speaker context (≤40 tok) + optional name hint (≤15 tok). Speaker branches: unknown visitor (no `person_id`), returning unnamed visitor (met Nx + look description + name hint if `name_asked < 2`), named visitor (`Speaking with {name} (met Nx). You remember them as: {desc}.`). Raw history is never replayed. `build_prompt()` asserts the prompt is ≤**350 tokens** (4 chars/token estimate); measured worst case unknown 332 / known unnamed 337. The service logs the first 200 chars of the injected memory context.
+- **CLI:** `python3 -m app.memory --stats --events 5`, `--persons [--unnamed]`, `--summarize` (one manual summary run via VLM), `--purge --yes` (delete all memory), `--purge --unnamed --yes` (delete only NULL-name persons and their events; requires `--yes`).
 - **WAL checkpoint:** `MemoryStore` sets explicit `PRAGMA wal_autocheckpoint=1000` and `PRAGMA journal_size_limit=4194304`; `checkpoint()` runs `PRAGMA wal_checkpoint(TRUNCATE)` and is called on service startup (`open_memory_from_env`), on `close()`, and after each hourly summary tick in `SummaryWorker`. Measured: live WAL 222,512 bytes before restart → 0 bytes after startup checkpoint (DB 40 KB); `test_wal_checkpoint` confirms 210,152 → 0 bytes with all 20 events preserved after reopen.
 - **Disable / revert:** `MEMORY_DB=0` (or `off`) skips opening the DB; the prompt stays byte-identical to the pre-memory persona.
 
@@ -269,7 +372,7 @@ How it works:
 
 | Check | Result |
 |---|---|
-| `python3 scripts/test_memory.py` (offline: persistence, summarize/merge, prompt budget incl. worst-case ≤330 tok, worker busy-skip, `process_utterance` logging with/without memory, env switch; `wal_checkpoint` added later) | 8/8 PASS (9/9 with `wal_checkpoint`) |
+| `python3 scripts/test_memory.py` (offline: persistence, summarize/merge, prompt budget, worker busy-skip, `process_utterance` logging with/without memory, env switch; later additions: `wal_checkpoint` + A2 persons schema/CRUD/purge/prompt branches/voice enrollment/name) | 8/8 PASS at A1 (now 12/12) |
 | `python3 scripts/smoke_test.py` (adds `memory_sqlite` check) | 5/5 PASS |
 | Integration via real Cosmos VLM + live camera frame (temp DB) | answer 3.68 s logged with EN transcript + EN/RU answers; summary generated in 0.81 s (RU translation present); next-day prompt contained `Yesterday: …` + earlier moments |
 | Service restart with memory (cold start HTTP 200 ~10 s) | startup log `[mem] db=/home/enochroot/golova-memory.db events=0 summaries=0 persons=0`, `summary job every 3600s`; 2.0 GiB available, Swap 0B, OOM 0 |
@@ -278,7 +381,7 @@ Note: synthetic TTS playback through the speakers cannot serve as a live mic tes
 
 ### Low-risk tail items (Dec 24 2026)
 
-- **SQLite WAL checkpointing** — see Memory System above: `PRAGMA wal_autocheckpoint=1000` is active and explicit, `journal_size_limit=4 MB`, and `PRAGMA wal_checkpoint(TRUNCATE)` runs on service startup, `close()`, and every hourly summary tick. Verified live WAL 222,512 B → 0 B after restart; test added (`scripts/test_memory.py` now 9 cases).
+- **SQLite WAL checkpointing** — see Memory System above: `PRAGMA wal_autocheckpoint=1000` is active and explicit, `journal_size_limit=4 MB`, and `PRAGMA wal_checkpoint(TRUNCATE)` runs on service startup, `close()`, and every hourly summary tick. Verified live WAL 222,512 B → 0 B after restart; test added (`scripts/test_memory.py` now 12 cases after A2).
 - **Camera JPEG quality q80 → q70** — both `run_web_vision_chat_audio.py` and `run_web_vision_chat_minimal.py` now open `Camera(..., jpeg_quality=70)`. Measured on live WS frames: avg JPEG 36,992 → **27,344 bytes** (−26.1%, median 36,883 → 27,406; 22 frames each), reducing WS/host decode bandwidth and JPEG encode CPU with no visible change to VLM inputs. Revert: set `jpeg_quality=80` in the two `Camera(...)` calls.
 - **Service restart with both changes:** HTTP 200 after 9 s, `Config: lang=ru ru_mode=True stt=small/cuda/float16 ... tts=True memory=True`, chat/Cosmos 200, available ~1.69 GiB, Swap 0B, OOM 0.
 
@@ -371,10 +474,11 @@ sudo systemctl enable --now zramswap
 
 ### Memory budget (measured, all components running)
 ```
-Mem: 7.3Gi total, ~5.6-6.0Gi used, ~1.5-1.9Gi available (CUDA Whisper worker + Cosmos -c 4096; ~1.2Gi during an STT run)
+With A2 presence (face models loaded + lazy WeSpeaker voice embedder loaded), all resident:
+Mem: 7.3Gi total, ~5.7Gi used, ~1.57Gi available (1608 MiB measured Dec 24 2026)
 Swap: 0B (zram disabled)
 ```
-Process RSS: `llama-server` ~3.7 GB (`-c 4096`), CUDA STT worker `stt_cuda_worker.py` ~1.54 GB, Piper worker ~0.3 GB, audio chat main process ~0.25 GB + CPU CT2 translator (loads lazily, ~0.3-0.4 GB).
+Process RSS (A2 live): `llama-server` 3452 MB (`-ngl 999 -c 4096 --image-min-tokens 512`), CUDA STT worker `stt_cuda_worker.py` 1567 MB, Piper worker 246 MB, audio chat main process 313 MB (now includes UltraFace + InsightFace ONNX sessions + lazily loaded WeSpeaker ResNet34; ~80-100 MB more than pre-A2), CPU CT2 translator loads lazily (~0.3-0.4 GB on first translation). Earlier pre-A2 idle with CUDA worker + Cosmos was ~1.5-1.9 GiB available.
 
 **Memory gates after each phase:** available >= 800 MiB, `curl :8090/health` = 200, no real OOM-killer entries in `dmesg` (the boot line about `systemd-oomd.socket` being skipped is not an OOM event). All passed.
 
@@ -392,6 +496,14 @@ Process RSS: `llama-server` ~3.7 GB (`-c 4096`), CUDA STT worker `stt_cuda_worke
 | `~/golova/app/` | Needed app modules (`audio`, `camera`, `config`, `llm`, `pipeline`, `stt`, `web`, `translate`, `piper_tts_client`, `piper_worker`) |
 | `~/golova/app/translate.py` | Inline CT2 en->ru translator (`tr_en2ru`, `tr_en2ru_safe`) |
 | `~/golova/app/streaming.py` | Incremental sentence splitter + streaming translator/TTS pipeline (`SentenceStream`, `StreamingRuPipeline`) |
+| `~/golova/app/recognition.py` | ONNX face detector/embedder + WeSpeaker voice embedder + pure NumPy Kaldi fbank (`FaceRecognizer`, `VoiceEmbedder`, `compute_fbank`) |
+| `~/golova/app/presence.py` | `PresenceLoop`, `RuntimeState`, `DescriptionWorker`, name regex/VLM extraction |
+| `~/golova/scripts/test_recognition.py` | Offline A2 ONNX recognition tests (5 cases) |
+| `~/golova/scripts/test_presence.py` | Offline A2 presence/enrollment/name tests with mocked camera/VLM (7 cases) |
+| `~/golova/models/face/version-RFB-320.onnx` | UltraFace RFB-320 face detector (1.1 MB, gitignored) |
+| `~/golova/models/face/w600k_mbf.onnx` | InsightFace MobileFaceNet embedder (13.6 MB, 512-d, gitignored) |
+| `~/golova/models/voice/wespeaker_resnet34.onnx` | WeSpeaker ResNet34 voice embedder (26.5 MB, 256-d, gitignored) |
+| `~/golova-memory.db.pre-a2.bak` | SQLite backup taken before the A2 persons-schema migration (53,248 B) |
 | `~/golova/app/stt.py` | STT class (device/compute from env, CUDA worker client, CPU fallback, per-call `task=`/`language=`) |
 | `~/golova/app/stt_cuda_worker.py` | Resident CUDA Whisper worker (JSON-lines protocol, isolated CUDA CT2) |
 | `~/golova/scripts/test_stt_config.py` | Offline `STT_DEVICE`/`STT_COMPUTE` resolution tests |
@@ -402,13 +514,13 @@ Process RSS: `llama-server` ~3.7 GB (`-c 4096`), CUDA STT worker `stt_cuda_worke
 | `~/backups/ctranslate2-4.9.4-cpu.tgz` | Backup of the CPU CTranslate2 package |
 | `/etc/ld.so.conf.d/cuda-13-2.conf` | CUDA 13.2 library path for ldconfig |
 | `~/golova/app/memory.py` | SQLite memory store + `SummaryWorker` + bounded prompt builder (CLI) |
-| `~/golova/scripts/test_memory.py` | Offline memory tests (9 cases, temp DBs, no models/mic/camera) |
+| `~/golova/scripts/test_memory.py` | Offline memory tests (12 cases after A2, temp DBs, no models/mic/camera) |
 | `~/golova-memory.db` | Live SQLite memory DB (WAL; created at first start; `MEMORY_DB` overrides) |
 | `~/golova/app/piper_worker.py` | Piper TTS JSON-lines subprocess worker |
 | `~/golova/app/piper_tts_client.py` | `PiperTTS` client + sentence splitting + `paplay` + respawn |
 | `~/golova/scripts/start_minimal_audio.sh`, `start_minimal_ws.sh` | Repo launchers (Russian defaults, env-overridable) |
-| `~/golova/scripts/download_models.py` | Fetch CT2 en->ru model + Piper voice (not committed) |
-| `~/golova/scripts/smoke_test.py` | Component smoke test (translator, Piper, STT, VLM health, SQLite memory) |
+| `~/golova/scripts/download_models.py` | Fetch CT2 en->ru model + Piper voice + A2 face/voice ONNX models (not committed) |
+| `~/golova/scripts/smoke_test.py` | Component smoke test (translator, Piper, STT, VLM health, SQLite memory, A2 assets) |
 | `~/golova/deploy/cosmos-llama.service` | VLM server systemd unit (repo copy) |
 | `~/golova/voices/ru_RU-dmitri-medium.onnx(.json)` | Russian Piper voice (`.onnx` gitignored, downloaded) |
 | `~/golova/docs/` | All docs (repo copy) |
@@ -473,11 +585,26 @@ paplay /tmp/t.wav
 ### WebSocket check
 Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russian -> receive `transcript` (English, `translated:true`), `token` (Russian), `done` with `en`/`ru`/`stt_time`/`translate_time`/`vlm_time`, and audible Russian speech from speakers.
 
+### A2 presence / recognition checks
+```bash
+cd ~/golova
+python3 scripts/test_recognition.py     # 5/5 offline ONNX face/voice tests
+python3 scripts/test_presence.py        # 7/7 offline presence/name tests
+python3 scripts/test_memory.py          # 12/12 offline memory/persons/prompt tests
+GOLOVA_MODELS_DIR=/tmp/a2_models python3 scripts/download_models.py   # fetch A2 ONNX models (idempotent)
+python3 -m app.memory --persons --events 0        # list visitors (id, name, encounters, face/voice, look)
+python3 -m app.memory --persons --unnamed --events 0
+python3 -m app.memory --purge --unnamed --yes     # manual prune only: unnamed persons + their events
+ENABLE_PRESENCE=0 bash ~/start_minimal_audio.sh   # VAD-only revert (no ONNX models loaded)
+```
+Live checks: stand in front of the camera ~3 s → one gallery-host greeting (VLM + RU translation + Piper), person row created, look description written async; stay in view → no re-trigger; leave >5 s and return → return greeting uses stored name/description; say "My name is …" → `persons.name` updated; `[presence]` and `[mem] learned visitor name` lines appear immediately in `~/run_web_vision_chat_audio.log` (`PYTHONUNBUFFERED=1`). Real integration and live results are documented in §4 (A2 section).
+
 ### Memory checks
 ```bash
 cd ~/golova
-python3 scripts/test_memory.py          # 9/9 offline tests
+python3 scripts/test_memory.py          # 12/12 offline tests
 python3 -m app.memory --stats --events 5 # counts + recent events
+python3 -m app.memory --persons --events 0 # A2 visitors
 python3 -m app.memory --summarize       # manual hourly summary run (real VLM)
 MEMORY_DB=0 bash ~/start_minimal_audio.sh  # memory off (revertible)
 ```
@@ -506,7 +633,13 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 | VLM raises / Cosmos down | `VLM query error` logged, `done` with `error` field sent, mic resumes, loop continues |
 | Piper worker killed | Next `speak()` respawns worker and continues; if load fails -> text-only, no crash |
 | STT/garbage/short filler | Filtered, mic resumes immediately |
-| OOM pressure | No swap/zram currently (disabled on request); ~1.8 GiB available headroom. Mitigate with `-c 4096`, `STT_MODEL=base`, `ENABLE_TTS=0`, or re-enable zram as above |
+| OOM pressure | No swap/zram currently (disabled on request); ~1.57 GiB available headroom with A2 presence loaded (1608 MiB). Mitigate with `ENABLE_PRESENCE=0`, `-c 4096`, `STT_MODEL=base`, `ENABLE_TTS=0`, or re-enable zram as above |
+| A2 presence models missing / load error | `models/face/*.onnx` absent or ONNX Runtime failure | `[presence] disabled: …` logged, service continues VAD-only; run `python3 scripts/download_models.py` (missing voice model only disables voice enrollment) |
+| A2 face never triggers / triggers too early | face too small/off-center, threshold or sustained timing | Tune `PRESENCE_SUSTAINED_SECS`, `FACE_MATCH_THRESHOLD`; `pick_best` requires bbox width ≥8% of frame and score ≥0.5 |
+| A2 voice enrollment too strict/loose | speaker embedding domain / threshold | Tune `VOICE_MATCH_THRESHOLD` (0.6 default; same speaker measured 0.70–0.82, different speakers ~-0.05) and `VOICE_ENROLL_MIN_DURATION` (1.5 s) |
+| WeSpeaker ONNX `feats` shape/type error | model expects `[B,T,80]` Kaldi fbank, not waveform | Use `recognition.compute_fbank()` / `VoiceEmbedder.embed()`; do not feed raw audio to the ONNX graph |
+| Live presence lines missing from log | Python stdout block-buffered when redirected | Launcher exports `PYTHONUNBUFFERED=1`; presence `log` flushes each line |
+| A2 look description looks cut mid-phrase | VLM exceeded 15 words | Stored max 15 words; trailing connectors (with/a/and…) are trimmed in `update_person_look_description`, e.g. "…wearing a red flag with a" → "…wearing a red flag" |
 
 ---
 
@@ -544,11 +677,12 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 - **Location:** `/home/enochroot/golova` (self-contained; the runtime service now runs from here)
 - **Remote:** `git@github.com:schrab/golova.git` (HTTPS: `https://github.com/schrab/golova.git`), branch `main`
 - **Auth:** repo-local `core.sshCommand = ssh -i /home/enochroot/.ssh/id_ed25519_enticore -o IdentitiesOnly=yes` (the default key authenticates as a different account; the enticore key authenticates as `schrab`)
-- **Committed:** sources, app modules, configs, UI, launchers, scripts (`download_models.py`, `smoke_test.py`), docs, deploy unit template, voice `.onnx.json`. **Not committed** (see `.gitignore`): `voices/*.onnx` (63 MB, fetched by `scripts/download_models.py`), Whisper/CT2 model caches under `~/models` and `~/.cache/huggingface`, `__pycache__`, logs, backups.
+- **Committed:** sources, app modules, configs, UI, launchers, scripts (`download_models.py`, `smoke_test.py`, tests), docs, deploy unit template, voice `.onnx.json`. **Not committed** (see `.gitignore`): `voices/*.onnx` (63 MB), `models/` (A2 ONNX models, ~41 MB), Whisper/CT2 model caches under `~/models` and `~/.cache/huggingface`, `__pycache__`, logs, backups.
 - **Large models at runtime:**
   - `~/models/Cosmos-Reason2-2B-GGUF/` (VLM GGUF + mmproj) — not downloaded by the script; see `deploy/cosmos-llama.service`
   - `~/models/ct2/opus-mt-en-ru/` (82 MB) — `python3 scripts/download_models.py`
   - `~/golova/voices/ru_RU-dmitri-medium.onnx` (63 MB) — `python3 scripts/download_models.py`
+  - `~/golova/models/face/version-RFB-320.onnx` (1.1 MB), `models/face/w600k_mbf.onnx` (13.6 MB), `models/voice/wespeaker_resnet34.onnx` (26.5 MB) — `python3 scripts/download_models.py`
 - **Launchers:** repo scripts `~/golova/scripts/start_minimal_audio.sh` (8092) and `start_minimal_ws.sh` (8091); home wrappers `~/start_minimal_audio.sh` and `~/start_minimal_ws.sh` just `exec` them.
 - **Old clone** `~/reachy-mini-jetson-assistant` is left untouched (upstream NVIDIA repo + backups `run_web_vision_chat_audio.py.bak`, `app/stt.py.bak`).
 - **Reproduce from scratch:**
@@ -562,5 +696,6 @@ python3 scripts/download_models.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
 setsid nohup bash ~/start_minimal_audio.sh >> ~/run_web_vision_chat_audio.log 2>&1 < /dev/null &
 ```
-- **Verify running instance after the move:** process cwd is `/home/enochroot/golova`, Piper worker cmdline uses `/home/enochroot/golova/app/piper_worker.py --model-dir /home/enochroot/golova/voices`; cold start HTTP 200 in ~10 s; smoke test 5/5 PASS (incl. memory); live WebSocket run (Russian speech -> `transcript` -> `token` -> `done`) OK with ~2.0 GiB available and no OOM events (zram still disabled, Swap 0B).
+- **Verify running instance after the move:** process cwd is `/home/enochroot/golova`, Piper worker cmdline uses `/home/enochroot/golova/app/piper_worker.py --model-dir /home/enochroot/golova/voices`; cold start HTTP 200 in ~8–10 s; smoke test 6/6 PASS (incl. memory + A2 assets); live WebSocket run (Russian speech -> `transcript` -> `token` -> `done`) OK with ~2.0 GiB available and no OOM events (zram still disabled, Swap 0B).
 - **Phase A1 (memory) shipped:** `app/memory.py`, `scripts/test_memory.py`, launcher `MEMORY_DB`/`MEMORY_SUMMARY_INTERVAL_SECS` exports, smoke test memory check, docs updated; memory DB `~/golova-memory.db` (WAL).
+- **Phase A2 (presence trigger + auto-enrollment + face/voice recognition) shipped:** `app/recognition.py`, `app/presence.py`, `app/memory.py` persons API/schema/migration + prompt branches/persona (≤350 tok), `run_web_vision_chat_audio.py` wiring (`ENABLE_PRESENCE=1` default, `pipeline_busy` shared, voice enrollment, name learning, speaker_id), `app/camera.py` `get_frame()`, launcher exports, `scripts/download_models.py` A2 models, tests (`test_recognition.py` 5, `test_presence.py` 7, `test_memory.py` 12, `smoke_test.py` 6), README/docs. Live cycle verified with real user (person #1 Alexander, name + voice enrolled; return visit met=2 used stored description); available 1608 MiB idle, OOM 0. Revert with `ENABLE_PRESENCE=0` or `git revert`.

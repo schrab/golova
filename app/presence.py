@@ -1,0 +1,450 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Presence trigger, auto-enrollment helpers and runtime identity state (A2).
+
+PresenceLoop watches the camera on a slow cadence. When a valid face stays
+in view for SUSTAINED_LOOK_SECS it triggers one greeting (VLM + optional
+translation + Piper TTS), enrolls the visitor's face in SQLite and starts an
+async look-description worker. It will not re-trigger while the face stays in
+view; only after the face has been absent for FACE_ABSENT_RESET_SECS does the
+loop reset and become ready for the next visitor.
+
+Env overrides (read at import, and overridable per PresenceLoop instance):
+  ENABLE_PRESENCE=1              start the loop in run_web_vision_chat_audio.py
+  PRESENCE_POLL_SECS=2.5         camera poll cadence
+  PRESENCE_SUSTAINED_SECS=3.0    sustained face threshold
+  PRESENCE_ABSENT_RESET_SECS=5.0 face-absent reset threshold
+  FACE_MATCH_THRESHOLD=0.5       cosine face match threshold (recognition.py)
+  VOICE_MATCH_THRESHOLD=0.6      cosine voice match threshold (recognition.py)
+  VOICE_ENROLL_MIN_DURATION=1.5  min utterance duration for voice enrollment
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import re
+import threading
+import time
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from app.recognition import FACE_MATCH_THRESHOLD
+from app.translate import tr_en2ru_safe
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+PRESENCE_POLL_SECS = _env_float("PRESENCE_POLL_SECS", 2.5)
+SUSTAINED_LOOK_SECS = _env_float("PRESENCE_SUSTAINED_SECS", 3.0)
+FACE_ABSENT_RESET_SECS = _env_float("PRESENCE_ABSENT_RESET_SECS", 5.0)
+
+
+class RuntimeState:
+    """Shared identity state between the presence loop and utterance pipeline."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.current_person_id: Optional[int] = None
+        self.conversation_active: bool = False
+
+
+def frame_to_b64(frame, quality: int = 70) -> Optional[str]:
+    """Base64 JPEG for a BGR ndarray (or pass through an existing b64 str)."""
+    if frame is None:
+        return None
+    if isinstance(frame, str):
+        return frame
+    if not isinstance(frame, np.ndarray) or frame.size == 0:
+        return None
+    ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    if not ok:
+        return None
+    return base64.b64encode(jpg.tobytes()).decode("ascii")
+
+
+def _query_vlm(
+    vlm,
+    prompt: str,
+    *,
+    system_prompt: Optional[str] = None,
+    frame=None,
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+) -> str:
+    """Call the real LLM.generate_stream or a minimal fake .query(frame, prompt)."""
+    if hasattr(vlm, "generate_stream"):
+        kwargs = {"system_prompt": system_prompt}
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if frame is not None:
+            b64 = frame_to_b64(frame)
+            if b64:
+                kwargs["images_b64"] = [b64]
+        chunks = []
+        for content, _meta in vlm.generate_stream(prompt, **kwargs):
+            if content:
+                chunks.append(content)
+        return "".join(chunks).strip()
+    if hasattr(vlm, "query"):
+        try:
+            out = vlm.query(frame, prompt, system_prompt=system_prompt)
+        except TypeError:
+            out = vlm.query(frame, prompt)
+        return (out or "").strip() if isinstance(out, str) else ""
+    return ""
+
+
+_NAME_RE = re.compile(
+    r"(?i:my name is|i'?m called|i am called|i am|call me)\s+([A-Z][a-z]{2,20})\b"
+)
+_NAME_RE_RU = re.compile(r"(?:меня зовут|моё имя|мое имя)\s+([А-ЯЁ][а-яё]{2,20})\b", re.IGNORECASE)
+_NAME_STOPWORDS = {
+    "hungry", "tired", "fine", "good", "here", "ready", "sorry", "from", "looking",
+    "happy", "sad", "just", "not", "the", "this", "that", "russian", "english",
+    "golova", "fine", "okay", "sure", "done", "back", "still", "also", "very",
+}
+_NAME_ATTEMPT_RE = re.compile(
+    r"(?i)(?:\bname\b|\bnamed\b|\bcalled\b|call me|меня зовут|мо[её] имя|звать|зовут)"
+)
+
+
+def extract_name_from_text(text: str) -> Optional[str]:
+    """Regex name extraction: 'my name is Ivan', "I'm called Ivan", 'I am Ivan'."""
+    if not text:
+        return None
+    m = _NAME_RE.search(text)
+    if m:
+        candidate = m.group(1).strip()
+        if candidate.lower() not in _NAME_STOPWORDS:
+            return candidate
+    m = _NAME_RE_RU.search(text)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+def extract_name_via_vlm(question: str, answer_en: str, llm) -> Optional[str]:
+    """Tiny text-only VLM fallback used when a name attempt is detected."""
+    transcript = f"Visitor: {question or ''}\nAssistant: {answer_en or ''}".strip()
+    prompt = (
+        f"{transcript}\n\nFrom this conversation, did the person give a name? "
+        "Reply with just the name or 'none'."
+    )
+    raw = _query_vlm(
+        llm,
+        prompt,
+        system_prompt="You extract a person's name. Reply with just the name or 'none'.",
+        max_tokens=16,
+        temperature=0.0,
+    )
+    if not raw:
+        return None
+    first = raw.splitlines()[0].strip().strip('"').strip("'").strip(".").strip()
+    if not first or first.lower() in ("none", "no name", "unknown", "n/a", "null"):
+        return None
+    m = re.match(
+        r"^([A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё'’-]{1,20})"
+        r"(?:\s+([A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё'’-]{1,20}))?$",
+        first,
+    )
+    if not m:
+        return None
+    words = [w for w in m.groups() if w]
+    if any(
+        w.lower() in _NAME_STOPWORDS
+        or w.lower() in {"no", "idea", "none", "not", "unknown", "sorry", "guess", "what"}
+        for w in words
+    ):
+        return None
+    if len(words) == 2 and not (words[0][0].isupper() and words[1][0].isupper()):
+        return None
+    return first
+
+
+def learn_person_name(
+    memory,
+    person_id: Optional[int],
+    question: str,
+    answer_en: str,
+    llm,
+    log=print,
+) -> Optional[str]:
+    """Try regex then VLM fallback to learn an unnamed visitor's name."""
+    if memory is None or person_id is None:
+        return None
+    try:
+        person = memory.get_person(int(person_id))
+    except Exception:
+        return None
+    if not person or (person.get("name") or "").strip():
+        return None
+    combined = f"{question or ''} {answer_en or ''}".strip()
+    name = extract_name_from_text(question) or extract_name_from_text(combined)
+    if not name and _NAME_ATTEMPT_RE.search(combined):
+        name = extract_name_via_vlm(question, answer_en, llm)
+    if name:
+        try:
+            memory.update_person_name(int(person_id), name)
+            if log:
+                log(f"[mem] learned visitor name: {name} (#{person_id})")
+        except Exception as exc:
+            if log:
+                log(f"[mem] name update error: {exc}")
+            return None
+        return name
+    return None
+
+
+class DescriptionWorker(threading.Thread):
+    """One-shot async VLM call that writes a short look description for a person."""
+
+    def __init__(self, vlm, memory, person_id: int, frame, log=print):
+        super().__init__(daemon=True, name=f"look-desc-{person_id}")
+        self.vlm = vlm
+        self.memory = memory
+        self.person_id = int(person_id)
+        self.frame = frame.copy() if isinstance(frame, np.ndarray) else frame
+        self._log = log
+
+    def run(self) -> None:
+        try:
+            prompt = "Describe the person in this frame in ≤15 words. Output only the description."
+            desc = _query_vlm(
+                self.vlm,
+                prompt,
+                system_prompt="You describe people briefly. Output only a short description.",
+                frame=self.frame,
+                max_tokens=32,
+                temperature=0.2,
+            )
+            desc = " ".join((desc or "").split()).strip().strip('"').strip()
+            if desc:
+                self.memory.update_person_look_description(self.person_id, desc)
+                if self._log:
+                    self._log(f"[presence] look description #{self.person_id}: {desc[:80]}")
+        except Exception as exc:
+            if self._log:
+                self._log(f"[presence] description error: {exc}")
+
+
+class PresenceLoop(threading.Thread):
+    """Camera presence trigger with sustained-look and leave/reset policy."""
+
+    def __init__(
+        self,
+        camera,
+        face_recognizer,
+        vlm,
+        tts,
+        memory,
+        pipeline_busy: threading.Event,
+        runtime_state: RuntimeState,
+        stop_event: threading.Event,
+        *,
+        mic=None,
+        ru_mode: bool = False,
+        translator=None,
+        console=None,
+        persona: Optional[str] = None,
+        poll_secs: Optional[float] = None,
+        sustained_secs: Optional[float] = None,
+        absent_reset_secs: Optional[float] = None,
+        face_threshold: Optional[float] = None,
+        broadcaster=None,
+        log=print,
+    ):
+        super().__init__(daemon=True, name="presence")
+        self.camera = camera
+        self.face_recognizer = face_recognizer
+        self.vlm = vlm
+        self.tts = tts
+        self.memory = memory
+        self.pipeline_busy = pipeline_busy
+        self.runtime_state = runtime_state
+        self.stop_event = stop_event
+        self.mic = mic
+        self.ru_mode = bool(ru_mode)
+        self.translator = translator or tr_en2ru_safe
+        self.console = console
+        self.persona = persona if persona is not None else (getattr(vlm, "system_prompt", "") or "")
+        self.poll_secs = PRESENCE_POLL_SECS if poll_secs is None else float(poll_secs)
+        self.sustained_secs = SUSTAINED_LOOK_SECS if sustained_secs is None else float(sustained_secs)
+        self.absent_reset_secs = FACE_ABSENT_RESET_SECS if absent_reset_secs is None else float(absent_reset_secs)
+        self.face_threshold = FACE_MATCH_THRESHOLD if face_threshold is None else float(face_threshold)
+        self.broadcaster = broadcaster
+        self._log = log
+
+        self.last_face_seen: Optional[float] = None
+        self.face_present_since: Optional[float] = None
+        self.triggered = False
+        self._desc_threads: list[DescriptionWorker] = []
+        self._last_greeting = None
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def _get_frame(self):
+        if hasattr(self.camera, "get_frame"):
+            return self.camera.get_frame()
+        if hasattr(self.camera, "latest_raw"):
+            return self.camera.latest_raw()
+        if hasattr(self.camera, "read_raw_live"):
+            return self.camera.read_raw_live()
+        return None
+
+    def run(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                frame = self._get_frame()
+                now = time.monotonic()
+                if frame is None:
+                    self._handle_face_absent(now)
+                else:
+                    faces = self.face_recognizer.detect(frame)
+                    best = self.face_recognizer.pick_best(faces, frame.shape) if faces else None
+                    if best is not None:
+                        self._handle_face_present(best, frame, now)
+                    else:
+                        self._handle_face_absent(now)
+            except Exception as exc:
+                self._log(f"[presence] loop error: {exc}")
+            self.stop_event.wait(self.poll_secs)
+
+    def _handle_face_present(self, face, frame, now: float) -> None:
+        self.last_face_seen = now
+        if self.face_present_since is None:
+            self.face_present_since = now
+        if (
+            not self.triggered
+            and now - self.face_present_since >= self.sustained_secs
+            and not self.pipeline_busy.is_set()
+        ):
+            self._trigger(face, frame, now)
+            self.triggered = True
+
+    def _handle_face_absent(self, now: float) -> None:
+        if self.last_face_seen is not None and now - self.last_face_seen >= self.absent_reset_secs:
+            self.triggered = False
+            self.face_present_since = None
+            with self.runtime_state.lock:
+                self.runtime_state.current_person_id = None
+                self.runtime_state.conversation_active = False
+
+    def _trigger(self, face, frame, now: float) -> None:
+        if self.pipeline_busy.is_set():
+            return
+        self.pipeline_busy.set()
+        paused_mic = False
+        try:
+            if self.mic is not None:
+                try:
+                    self.mic.pause()
+                    paused_mic = True
+                except Exception:
+                    pass
+
+            wall = time.time()
+            person_id: Optional[int] = None
+            is_new = False
+            person = None
+            if self.memory is not None and getattr(face, "embedding", None) is not None:
+                try:
+                    person_id = self.memory.find_person_by_face(
+                        face.embedding, threshold=self.face_threshold
+                    )
+                    if person_id is None:
+                        person_id = self.memory.create_person(face.embedding, first_seen=wall)
+                        is_new = True
+                    else:
+                        self.memory.increment_encounter(person_id, wall)
+                    person = self.memory.get_person(person_id)
+                except Exception as exc:
+                    self._log(f"[presence] person store error: {exc}")
+                    person_id = None
+
+            with self.runtime_state.lock:
+                self.runtime_state.current_person_id = person_id
+                self.runtime_state.conversation_active = True
+
+            system_prompt = self.persona or ""
+            if self.memory is not None and person_id is not None:
+                try:
+                    system_prompt = self.memory.build_prompt(system_prompt, person_id=person_id)
+                except Exception as exc:
+                    self._log(f"[presence] prompt build error: {exc}")
+
+            greeting_prompt = (
+                "A visitor just stopped in front of you. Greet them briefly in one or two short sentences. "
+                "Ask the visitor one light question about themselves or what they notice around you."
+            )
+            response_en = _query_vlm(
+                self.vlm,
+                greeting_prompt,
+                system_prompt=system_prompt,
+                frame=frame,
+                max_tokens=64,
+                temperature=0.7,
+            )
+            if response_en:
+                if self.ru_mode:
+                    try:
+                        spoken = self.translator(response_en) or response_en
+                    except Exception as exc:
+                        self._log(f"[trans] presence en2ru failed: {exc}; using English")
+                        spoken = response_en
+                else:
+                    spoken = response_en
+                self._last_greeting = (response_en, spoken)
+                self._log(
+                    f"[presence] greeting person=#{person_id} new={is_new} "
+                    f"name={(person or {}).get('name')} met={(person or {}).get('encounter_count')} "
+                    f"en={response_en[:120]!r}"
+                )
+                if self.tts is not None:
+                    try:
+                        self.tts.speak(spoken)
+                    except Exception as exc:
+                        self._log(f"[presence] TTS error: {exc}")
+                else:
+                    self._log(f"[presence] (no TTS) {spoken[:160]!r}")
+            else:
+                self._log("[presence] VLM returned an empty greeting")
+
+            if self.memory is not None and person_id is not None:
+                if person is not None and not (person.get("look_description") or "").strip():
+                    try:
+                        worker = DescriptionWorker(
+                            self.vlm, self.memory, person_id, frame, log=self._log
+                        )
+                        self._desc_threads.append(worker)
+                        worker.start()
+                    except Exception as exc:
+                        self._log(f"[presence] description worker error: {exc}")
+                if person is not None and not (person.get("name") or "").strip():
+                    try:
+                        self.memory.mark_name_asked(person_id)
+                    except Exception as exc:
+                        self._log(f"[presence] name_asked update error: {exc}")
+        finally:
+            with self.runtime_state.lock:
+                self.runtime_state.conversation_active = False
+            if paused_mic and self.mic is not None:
+                try:
+                    self.mic.resume()
+                except Exception:
+                    pass
+            self.pipeline_busy.clear()
+
+    def join_description_workers(self, timeout: Optional[float] = None) -> None:
+        for worker in list(self._desc_threads):
+            worker.join(timeout=timeout)

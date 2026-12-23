@@ -252,6 +252,10 @@ class Camera:
             _, frame = self._latest
             return frame.copy() if copy else frame
 
+    def get_frame(self) -> Optional[np.ndarray]:
+        """Newest raw BGR frame for recognition/presence consumers."""
+        return self.latest_raw()
+
     def read_live(self) -> Optional[str]:
         """Encode the latest buffered frame for live UI/VLM consumers."""
         with self._lock:
