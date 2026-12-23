@@ -80,6 +80,23 @@ curl -s http://127.0.0.1:8090/v1/models                                # -> ["Co
 
 The running server must be the systemd-managed process. An older manually started `llama-server` holding port 8090 makes the unit restart-loop with `couldn't bind HTTP server socket` — stop the unit, kill the old PID, then start the unit and verify `curl :8090/props` shows `n_ctx 4096`.
 
+### VLM performance tuning — `-ngl` sweep (Dec 24 2026)
+
+Question: on Orin's unified memory, does partial CPU offload beat full GPU offload? Tested with a real camera frame (640x480 JPEG captured via WS), `--mmproj`, `--image-min-tokens 1024`, `-c 4096 -np 1 --jinja --tools all --cache-ram 0 --no-cache-prompt --no-cache-idle-slots`, fixed 3 prompts × 2 runs, `max_tokens=96`, `temperature=0`, fresh model load per config, with the chat service and systemd Cosmos stopped during the sweep.
+
+| `-ngl` | Layers on GPU | TTFT median | Total median | Decode tok/s | RSS | Load |
+|---|---|---|---|---|---|---|
+| **999** | **all 28** | **2.51 s** | **2.98 s** | **36.6** | 3.68 GB | 5.2 s (cold) |
+| 24 | 24/28 | 3.18 s | 4.11 s | 25.8 | 3.66 GB | 3.71 s |
+| 20 | 20/28 | 3.63 s | 4.45 s | 22.2 | 3.68 GB | 3.71 s |
+| 16 | 16/28 | 4.06 s | 5.49 s | 21.9 | 3.66 GB | 3.71 s |
+| 12 | 12/28 | 4.55 s | 6.24 s | 19.4 | 3.66 GB | 3.74 s |
+| 0 | none | 5.63 s | 7.26 s | 15.4 | 3.63 GB | 3.75 s |
+
+**Conclusion:** keep `-ngl 999` (full offload). Partial offload monotonically worsens both TTFT and decode tok/s on this qwen3vl 2B Q4_K_M workload; unified-memory bandwidth contention dominates. Load time for the first config (~5.2 s) includes a cold page cache; later loads were ~3.7 s.
+
+**llama.cpp build / MMVQ `small_k`:** the installed binary is `llama-server` b2-60fb491 (built 2026-08-01 14:43 from `~/Developer/llama-cpp-turboquant` @ `60fb491`, `CMAKE_CUDA_ARCHITECTURES=87`, 183 `sm_87` kernel entries in `libggml-cuda.so`). Its source already contains the MMVQ `small_k` optimization in `ggml/src/ggml-cuda/mmvq.cu` (merged in `8a891f4`), so no rebuild/upgrade was needed. Upgrading upstream would require rebasing this turboquant fork's KV-cache changes for no MMVQ gain. Measured decode baseline with image: **~36.6 tok/s**.
+
 ---
 
 ## 3. Minimal Web Vision Chat — `run_web_vision_chat_minimal.py` (port 8091)

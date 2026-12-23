@@ -174,6 +174,9 @@ the worker; the main environment keeps CPU `ctranslate2==4.9.4` for the en→ru 
 - Stability run was stopped early at user request after 11 samples (~5.5 min) + 17 real live utterances:
   1.39-1.61 GiB available, 0 OOM, chat/VLM HTTP 200, Russian answers verified. A full 30-min soak was not run.
 - Cosmos VLM is managed by `cosmos-llama.service` with `-c 4096` (reduced from 8192) to keep ≥1.5 GiB available.
+- VLM `-ngl` sweep (real image, 3 prompts × 2 runs): full offload `-ngl 999` (all 28 layers) is fastest
+  (TTFT 2.51 s, 36.6 tok/s decode) vs 24/20/16/12/0 layers (3.18-5.63 s, 25.8-15.4 tok/s). The current
+  llama.cpp build (`b2-60fb491`, sm_87) already includes the Orin MMVQ `small_k` kernel.
 
 ## Memory (Phase A1)
 
