@@ -18,7 +18,7 @@
 
 **Data flow (audio version, default Russian mode `ASSISTANT_LANG=ru`):**
 ```
-Mic (USB Audio) -> Silero VAD (vad_loop) -> faster-whisper small (int8, CPU)
+Mic (USB Audio) -> Silero VAD (vad_loop) -> faster-whisper small (CUDA fp16 worker; CPU fallback)
     |  task="translate"  (single STT pass, Russian speech -> English text)
     v
 English transcript (shown in UI as `transcript`, printed on console)
@@ -50,7 +50,7 @@ English mode (`ASSISTANT_LANG=en`) runs the original path: English STT (base.en)
   -m /home/enochroot/models/Cosmos-Reason2-2B-GGUF/Cosmos-Reason2-2B-Q4_K_M.gguf \
   --mmproj /home/enochroot/models/Cosmos-Reason2-2B-GGUF/mmproj-Cosmos-Reason2-2B-F16.gguf \
   --host 0.0.0.0 --port 8090 \
-  -ngl 999 -c 8192 -np 1 \
+  -ngl 999 -c 4096 -np 1 \
   --jinja \
   --image-min-tokens 1024 \
   --cache-ram 0 --no-cache-prompt --no-cache-idle-slots
@@ -76,7 +76,9 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8090/health   # -> 200
 curl -s http://127.0.0.1:8090/v1/models                                # -> ["Cosmos-Reason2-2B-Q4_K_M.gguf"]
 ```
 
-**Context window:** 8192 tokens (`-c 8192`). KV cache disabled (`--cache-ram 0`).
+**Context window:** 4096 tokens (`-c 4096`; reduced from 8192 on Dec 24 2026 to leave headroom for CUDA Whisper). KV cache disabled (`--cache-ram 0`).
+
+The running server must be the systemd-managed process. An older manually started `llama-server` holding port 8090 makes the unit restart-loop with `couldn't bind HTTP server socket` — stop the unit, kill the old PID, then start the unit and verify `curl :8090/props` shows `n_ctx 4096`.
 
 ---
 
@@ -102,7 +104,7 @@ setsid nohup bash ~/start_minimal_ws.sh > ~/run_web_vision_chat_minimal.log 2>&1
 ### Pipeline
 - Mic capture via `MicRecorder` on USB Audio (`hw:0,0` = "HD Webcam C525"), WebRTC AEC via `pactl`/`parecord` (PulseAudio/PipeWire)
 - Silero VAD (`vad_loop`) segments utterances; mic is paused during STT/VLM/TTS and resumed afterwards
-- faster-whisper STT: CPU, `int8`, `beam_size=1`, `language=ru`, `task="translate"` (Russian mode)
+- faster-whisper STT: `STT_DEVICE=cuda` default (`float16` in resident worker subprocess) or `STT_DEVICE=cpu` (`int8`), `beam_size=1`, `language=ru`, `task="translate"` (Russian mode)
 - Filler filter: any question kept; otherwise >=2 meaningful words in ru mode (>=3 in en mode), both Russian/English filler lists
 - Per utterance: capture latest camera frame -> Cosmos VLM (English prompt in ru mode: system prompt asks for 1-2 short plain-English sentences, no markdown)
 - Russian mode: English answer -> CT2 en->ru -> WebSocket messages:
@@ -116,7 +118,8 @@ setsid nohup bash ~/start_minimal_ws.sh > ~/run_web_vision_chat_minimal.log 2>&1
 ```bash
 #!/bin/bash
 # Golova audio Vision Chat launcher (Russian sandwich + Piper TTS by default).
-# Env overrides: ASSISTANT_LANG=en (revert to English), STT_MODEL=base, ENABLE_TTS=0, ...
+# Env overrides: ASSISTANT_LANG=en (revert to English), STT_MODEL=base, ENABLE_TTS=0,
+#   STT_DEVICE=cpu (revert to CPU Whisper), MEMORY_DB=0, MEMORY_DB=/path.db, ...
 cd "$(dirname "$0")/.." || exit 1
 export ASSISTANT_LANG="${ASSISTANT_LANG:-ru}"
 if [ "$ASSISTANT_LANG" = "ru" ]; then
@@ -130,6 +133,10 @@ else
   export ENABLE_TTS="${ENABLE_TTS:-0}"
 fi
 export CT2_EN_RU_DIR="${CT2_EN_RU_DIR:-$HOME/models/ct2/opus-mt-en-ru}"
+export MEMORY_DB="${MEMORY_DB:-$HOME/golova-memory.db}"
+export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
+export STT_DEVICE="${STT_DEVICE:-cuda}"
+export STT_COMPUTE="${STT_COMPUTE:-auto}"
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"
 ```
 
@@ -150,7 +157,10 @@ tail -20 ~/run_web_vision_chat_audio.log
 | `ASSISTANT_LANG` | `en` in script, launcher sets `ru` | `ru` enables translation sandwich + ru-STT + TTS defaults |
 | `STT_MODEL` | `small` (ru) / `base.en` (en) | faster-whisper model id (multilingual required for ru / translate) |
 | `STT_LANG` | `ru` (ru) / `en` (en) | Whisper source language |
-| `STT_COMPUTE_TYPE` | `int8` | CTranslate2 compute type on CPU |
+| `STT_DEVICE` | launcher sets `cuda` | `cuda` = resident CUDA Whisper worker, `cpu` = in-process CPU path (revert) |
+| `STT_COMPUTE` | `auto` → `float16` on cuda / `int8` on cpu | CTranslate2 compute type |
+| `STT_COMPUTE_TYPE` | unset | legacy alias used only if `STT_COMPUTE` is unset/`auto` |
+| `STT_CUDA_SITE` | `~/golova-cuda/ct2` | isolated CUDA CTranslate2 directory used by the worker |
 | `CT2_EN_RU_DIR` | `~/models/ct2/opus-mt-en-ru` | en->ru CT2 model directory |
 | `CT2_INTRA_THREADS` | `2` | CTranslate2 CPU threads for translator |
 | `ENABLE_TTS` | `0` (launcher: `1` in ru) | enable Piper TTS playback |
@@ -223,10 +233,50 @@ Cosmos-Reason2-2B is English-only and there is no RAM for a second big VLM, so R
 ### Dependencies installed on the Jetson
 ```bash
 apt-get install -y zram-tools pulseaudio-utils
+apt-get install -y libcudnn9-cuda-13       # 9.20.0.46-1 from repo.download.nvidia.com/jetson/common r39.2 main
 pip install --break-system-packages faster-whisper sentencepiece piper-tts
 # earlier: onnxruntime opencv-python-headless fastapi "uvicorn[standard]" websockets wsproto
 ```
 No torch/transformers were installed (CT2 model is a pre-converted HF repo; conversion on the Jetson avoided).
+
+CTranslate2 layout (important — do not mix these up):
+- **Main Python env:** `ctranslate2==4.9.4` (CPU, from `requirements.txt`) for `app/translate.py` and `STT_DEVICE=cpu`.
+- **Isolated CUDA wheel:** `ctranslate2 4.8.1+reachy.jp72.cu132.sm87` extracted to `~/golova-cuda/ct2` (not site-packages; this wheel has **no CPU backend**). Used only by `app/stt_cuda_worker.py` via `PYTHONPATH`.
+- `/etc/ld.so.conf.d/cuda-13-2.conf` → `/usr/local/cuda-13.2/targets/sbsa-linux/lib` (provides `libcudart.so.13`, `libcublas.so.13`).
+- CPU package backup before CUDA experiments: `~/backups/ctranslate2-4.9.4-cpu.tgz`.
+- Reproduce the CUDA setup: `bash scripts/setup_cuda_stt.sh` (verify with `bash scripts/setup_cuda_stt.sh --check`).
+
+### Phase B0+B — CUDA Whisper (validated Dec 24 2026)
+
+**Reality on this device:** JetPack 7.2 = L4T 39.2, **CUDA 13.2**, Orin sm_87 (the plan assumed CUDA 12.6). The working CUDA-enabled CTranslate2 wheel is republished by NVIDIA-AI-IOT from the legacy repo release `native-jp72-cu132-py312-sm87-r1`:
+
+- Wheel: `ctranslate2-4.8.1+reachy.jp72.cu132.sm87-cp312-cp312-linux_aarch64.whl` (17,999,182 bytes, SHA256 `cd553ca1932127d16e4c2d2e38599b2e70a2a4ee8b7d06b1ec0eb37a1d38185a`, cached in `~/wheels/`)
+- URL: `https://github.com/NVIDIA-AI-IOT/reachy-mini-jetson-assistant/releases/download/native-jp72-cu132-py312-sm87-r1/ctranslate2-4.8.1%2Breachy.jp72.cu132.sm87-cp312-cp312-linux_aarch64.whl`
+- Runtime: `apt-get install libcudnn9-cuda-13` → 9.20.0.46-1 from `repo.download.nvidia.com/jetson/common r39.2 main`; `/etc/ld.so.conf.d/cuda-13-2.conf` → `/usr/local/cuda-13.2/targets/sbsa-linux/lib` (then `sudo ldconfig`) supplies `libcudart.so.13`, `libcublas.so.13`.
+
+**Critical discovery:** this CUDA wheel is built **without the CPU backend** (`get_supported_compute_types("cpu") == {"float32"}`; `no SGEMM backend on CPU`). Installing it into site-packages broke the en→ru CT2 translator (`ValueError: Requested int8 compute type ...`) and CPU STT fallback. Fix — keep both runtimes isolated:
+
+- **Main site-packages:** CPU `ctranslate2==4.9.4` (backup `~/backups/ctranslate2-4.9.4-cpu.tgz`) serves `app/translate.py` and `STT_DEVICE=cpu`.
+- **`~/golova-cuda/ct2`:** extracted CUDA wheel (never installed); `app/stt.py` spawns a resident worker `app/stt_cuda_worker.py` with `PYTHONPATH=~/golova-cuda/ct2`. JSON-lines protocol: `init` → `transcribe` (audio as float32 base64) → `shutdown`. Logs go to stderr; stdout is protocol-only.
+- `STT_DEVICE=cuda` (launcher default after validation) → CUDA worker; if the site is missing, init fails, or cuDNN/CUDA is unavailable, `STT.load()` falls back to in-process CPU int8. `STT_DEVICE=cpu` bypasses the worker entirely (revert without package changes).
+- `STT_COMPUTE=auto` → `float16` on cuda, `int8` on cpu; legacy `STT_COMPUTE_TYPE` is honored only when `STT_COMPUTE` is unset/auto.
+- Reproduce/check: `bash scripts/setup_cuda_stt.sh` / `--check`.
+
+**Validation results (no swap, zram disabled):**
+
+| Check | Result |
+|---|---|
+| `scripts/test_stt_config.py` | PASS (defaults cpu/int8, cuda→float16, explicit args, legacy alias, bogus device → cpu warning) |
+| Direct CUDA benchmark (Piper 3.27 s RU utterance, `small/float16`, task=translate) | load 2.32 s, warmup 1.10 s + translate 0.45 s, 5 runs **0.524–0.549 s, median 0.528 s**; transcript "Have a great day today, tell me what you see on camera."; ~1.40 GiB available during; 0 OOM |
+| Worker CUDA benchmark (3.37 s RU utterance) | load 2.33 s (worker pid), warmup 0.92/0.46 s, 5 runs **0.543–0.572 s, median 0.555 s**; transcript "Today is a wonderful day. Tell me what you see on the camera."; translator en→ru worked concurrently; ~1.28 GiB available; 0 OOM |
+| `scripts/smoke_test.py` | `STT_DEVICE=cpu`: 5/5 PASS (stt small/cpu/int8 7.13 s incl. load); `STT_DEVICE=cuda`: 5/5 PASS (stt small/cuda/float16 5.06 s incl. load) |
+| Real E2E (CUDA worker → camera → Cosmos → CPU CT2 → memory, temp DB) | total **5.92 s** (STT **0.51 s**, VLM 4.15 s, translate 1.25 s); Russian Cyrillic answer, EN != RU, event logged; ~1.14 GiB available during; 0 OOM |
+| Service restart (`STT_DEVICE=cuda`, managed Cosmos `-c 4096`) | HTTP 200 after 8 s; `Config: lang=ru ru_mode=True stt=small/cuda/float16 stt_lang=ru tts=True memory=True`; worker + Piper + parecord running; WS frames and `info` config reported |
+| Stability run (soak stopped early at user request after 11 × 30 s samples ≈ 5.5 min; WS checks at samples 1 and 11) | chat=200 and cosmos=200 in all 11 samples; WS frames OK both checks; available **1394–1605 MiB** (avg 1475); worker RSS 1524–1539 MB; 0 OOM. Live use during the run: **17 real utterances** logged in `~/golova-memory.db` (Russian speech → CUDA STT → VLM → Russian answers) with no pipeline errors. A full 30-min soak was not run. |
+
+**Memory note:** with the old unmanaged 8192-context `llama-server` (RSS 4.09 GB) plus the CUDA worker (RSS 1.54 GB), available memory was only 839–858 MiB — too close to the 800 MiB gate. The service unit was switched to `-c 4096` and the old manual process replaced by the systemd unit (RSS ~3.7 GB), restoring ~1.5–1.9 GiB available.
+
+**Reverting CUDA Whisper:** start with `STT_DEVICE=cpu` (e.g. `setsid nohup env STT_DEVICE=cpu bash ~/start_minimal_audio.sh ...`) or set the launcher default back to `cpu`. Nothing in site-packages needs to change. To remove the CUDA support files: delete `~/golova-cuda/ct2` (and optionally `libcudnn9-cuda-13` / `/etc/ld.so.conf.d/cuda-13-2.conf`).
 
 ### zram — currently DISABLED (on request, Dec 24 2026)
 zram was configured in Phase 0 as crash insurance and then disabled per user request:
@@ -245,14 +295,14 @@ sudo systemctl enable --now zramswap
 
 ### Memory budget (measured, all components running)
 ```
-Mem: 7.3Gi total, ~5.5-6.1Gi used, ~1.4-2.0Gi available (≈1.9Gi after cold restart; ≈1.4Gi after warmup + live queries)
+Mem: 7.3Gi total, ~5.6-6.0Gi used, ~1.5-1.9Gi available (CUDA Whisper worker + Cosmos -c 4096; ~1.2Gi during an STT run)
 Swap: 0B (zram disabled)
 ```
-Process RSS: `llama-server` ~4.26 GB; audio chat (Whisper small int8 + CT2 translator, post-warmup + live queries) ~1.1 GB; Piper worker ~0.3 GB.
+Process RSS: `llama-server` ~3.7 GB (`-c 4096`), CUDA STT worker `stt_cuda_worker.py` ~1.54 GB, Piper worker ~0.3 GB, audio chat main process ~0.25 GB + CPU CT2 translator (loads lazily, ~0.3-0.4 GB).
 
-**Memory gates after each phase:** available >= 500 MiB, `curl :8090/health` = 200, no real OOM-killer entries in `dmesg` (the boot line about `systemd-oomd.socket` being skipped is not an OOM event). All passed.
+**Memory gates after each phase:** available >= 800 MiB, `curl :8090/health` = 200, no real OOM-killer entries in `dmesg` (the boot line about `systemd-oomd.socket` being skipped is not an OOM event). All passed.
 
-**If pressure appears:** Cosmos `-c 8192` -> `-c 4096`, Whisper `small` -> `base` multilingual, or `ENABLE_TTS=0`.
+**If pressure appears:** keep `STT_DEVICE=cpu` (frees ~1.5 GB but STT ~3.5 s), `STT_MODEL=base`, or `ENABLE_TTS=0`. Cosmos is already at `-c 4096`; do not go below without testing image tokens.
 
 ---
 
@@ -265,7 +315,14 @@ Process RSS: `llama-server` ~4.26 GB; audio chat (Whisper small int8 + CT2 trans
 | `~/golova/run_web_vision_chat_audio.py` | Audio Web Vision Chat with Russian sandwich + TTS (8092) |
 | `~/golova/app/` | Needed app modules (`audio`, `camera`, `config`, `llm`, `pipeline`, `stt`, `web`, `translate`, `piper_tts_client`, `piper_worker`) |
 | `~/golova/app/translate.py` | Inline CT2 en->ru translator (`tr_en2ru`, `tr_en2ru_safe`) |
-| `~/golova/app/stt.py` | STT class (accepts `task=` / `language=` per call) |
+| `~/golova/app/stt.py` | STT class (device/compute from env, CUDA worker client, CPU fallback, per-call `task=`/`language=`) |
+| `~/golova/app/stt_cuda_worker.py` | Resident CUDA Whisper worker (JSON-lines protocol, isolated CUDA CT2) |
+| `~/golova/scripts/test_stt_config.py` | Offline `STT_DEVICE`/`STT_COMPUTE` resolution tests |
+| `~/golova/scripts/setup_cuda_stt.sh` | cuDNN + ldconfig + isolated CUDA CT2 wheel setup (`--check` verifies) |
+| `~/golova-cuda/ct2/` | Isolated CUDA CTranslate2 `4.8.1+reachy.jp72.cu132.sm87` wheel extraction |
+| `~/wheels/ctranslate2-4.8.1+reachy.jp72.cu132.sm87-cp312-cp312-linux_aarch64.whl` | Downloaded CUDA CT2 wheel (SHA256 `cd553ca1932127d16e4c2d2e38599b2e70a2a4ee8b7d06b1ec0eb37a1d38185a`) |
+| `~/backups/ctranslate2-4.9.4-cpu.tgz` | Backup of the CPU CTranslate2 package |
+| `/etc/ld.so.conf.d/cuda-13-2.conf` | CUDA 13.2 library path for ldconfig |
 | `~/golova/app/memory.py` | SQLite memory store + `SummaryWorker` + bounded prompt builder (CLI) |
 | `~/golova/scripts/test_memory.py` | Offline memory tests (8 cases, temp DBs, no models/mic/camera) |
 | `~/golova-memory.db` | Live SQLite memory DB (WAL; created at first start; `MEMORY_DB` overrides) |
@@ -298,6 +355,15 @@ Process RSS: `llama-server` ~4.26 GB; audio chat (Whisper small int8 + CT2 trans
 ```bash
 cd ~/golova
 python3 scripts/smoke_test.py
+```
+
+### STT config / CUDA worker checks
+```bash
+cd ~/golova
+python3 scripts/test_stt_config.py
+STT_DEVICE=cpu  python3 scripts/smoke_test.py
+STT_DEVICE=cuda python3 scripts/smoke_test.py
+bash scripts/setup_cuda_stt.sh --check
 ```
 
 ### Translator only
@@ -367,7 +433,10 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 | `from piper_tts import ...` imports our own module | `app/piper_tts.py` shadowed the installed package when running from `app/` | Client module renamed to `app/piper_tts_client.py` |
 | zram-tools service fails "setting compression algo to lz4" | kernel only has `lzo/lzo-rle/zstd` | Set `ALGO=lzo-rle` in `/etc/default/zramswap` and restart |
 | `pkill -f "run_web_vision_chat_audio.py --port 8092"` kills ssh session | pattern matches the remote shell command itself | Use `pkill -f "[r]un_web_vision_chat_audio.py --port 8092"` |
-| STT feels slow (4 s+) in ru mode | `small` int8 on Orin CPU | Use `STT_MODEL=base` (~1.2-1.4 s, slightly lower Russian accuracy) |
+| STT feels slow (4 s+) in ru mode | `STT_DEVICE=cpu` (or CUDA worker unavailable → fallback) | Use default `STT_DEVICE=cuda`; check `bash scripts/setup_cuda_stt.sh --check` and worker startup log |
+| Translator fails: `ValueError: Requested int8 compute type, but the target device or backend do not support efficient int8 computation` or `RuntimeError: No SGEMM backend on CPU` | CUDA CTranslate2 wheel was installed into site-packages; that wheel has no CPU backend | Reinstall CPU `ctranslate2==4.9.4` into site-packages and keep the CUDA wheel isolated in `~/golova-cuda/ct2` (used only by the STT worker) |
+| `cosmos-llama` restart loop: `couldn't bind HTTP server socket ... port: 8090` | an older manually started `llama-server` still owns port 8090 | `sudo systemctl stop cosmos-llama`, kill the old `llama-server` PID, `sudo systemctl start cosmos-llama`; confirm `/props` shows `n_ctx 4096` |
+| `[stt] CUDA CTranslate2 site not found` / `CUDA worker init failed` | isolated wheel not extracted, bad cuDNN/ldconfig, or GPU unavailable | Run `bash scripts/setup_cuda_stt.sh`; service falls back to CPU int8 automatically |
 | WebSocket rejected / wrong path | wrong path or missing WS deps | `ws://<host>:<port>/ws`; install `uvicorn[standard] websockets wsproto` |
 | Token fragmentation (word salad UI) | one `token` per streamed fragment | Accumulate full answer, send single `token` + `done` |
 | Camera "can't open by index" | another process holds `/dev/video0` | Stop the other vision-chat instance first |
@@ -403,7 +472,8 @@ cd ~/golova
 python3 scripts/download_models.py
 # place Cosmos-Reason2-2B GGUF + mmproj in ~/models/Cosmos-Reason2-2B-GGUF/
 # install deps: pip install --break-system-packages -r requirements.txt
-python3 scripts/smoke_test.py
+# optional CUDA Whisper (JetPack 7.2): bash scripts/setup_cuda_stt.sh
+STT_DEVICE=cuda python3 scripts/smoke_test.py
 setsid nohup bash ~/start_minimal_audio.sh >> ~/run_web_vision_chat_audio.log 2>&1 < /dev/null &
 ```
 - **Verify running instance after the move:** process cwd is `/home/enochroot/golova`, Piper worker cmdline uses `/home/enochroot/golova/app/piper_worker.py --model-dir /home/enochroot/golova/voices`; cold start HTTP 200 in ~10 s; smoke test 5/5 PASS (incl. memory); live WebSocket run (Russian speech -> `transcript` -> `token` -> `done`) OK with ~2.0 GiB available and no OOM events (zram still disabled, Swap 0B).

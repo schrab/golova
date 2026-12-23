@@ -17,4 +17,7 @@ fi
 export CT2_EN_RU_DIR="${CT2_EN_RU_DIR:-$HOME/models/ct2/opus-mt-en-ru}"
 export MEMORY_DB="${MEMORY_DB:-$HOME/golova-memory.db}"
 export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
+# CUDA Whisper worker is the default; STT_DEVICE=cpu reverts to the CPU path.
+export STT_DEVICE="${STT_DEVICE:-cuda}"
+export STT_COMPUTE="${STT_COMPUTE:-auto}"
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"

@@ -63,7 +63,7 @@ def test_piper():
 
 
 def test_stt():
-    from app.stt import STT
+    from app.stt import STT, resolve_stt_config
     from app.piper_tts_client import PiperTTS
     lang = os.getenv("ASSISTANT_LANG", "ru").lower()
     ru = lang.startswith("ru")
@@ -85,14 +85,18 @@ def test_stt():
         tts.unload()
 
     audio = _resample_to_16k(frames, channels, rate)
-    stt = STT(model=model, device="cpu", compute_type="int8",
+    device, compute_type = resolve_stt_config()
+    stt = STT(model=model, device=device, compute_type=compute_type,
               language="ru" if ru else "en", beam_size=1)
     assert stt.load(), "STT failed to load"
-    res = stt.transcribe(audio, sample_rate=16000, task="translate" if ru else None)
-    assert not res.get("error"), res.get("error")
-    text = (res.get("text") or "").strip()
-    assert text, "empty transcript"
-    return f"{model}: {text!r}"
+    try:
+        res = stt.transcribe(audio, sample_rate=16000, task="translate" if ru else None)
+        assert not res.get("error"), res.get("error")
+        text = (res.get("text") or "").strip()
+        assert text, "empty transcript"
+        return f"{model}/{stt.device}/{stt.compute_type}: {text!r}"
+    finally:
+        stt.unload()
 
 
 def test_memory():

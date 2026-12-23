@@ -55,7 +55,7 @@ from app.config import VADConfig
 from app.llm import LLM
 from app.memory import MemoryStore, SummaryWorker
 from app.pipeline import SAMPLE_RATE, MicRecorder, load_silero, vad_loop, warmup_stt
-from app.stt import STT
+from app.stt import STT, resolve_stt_config
 from app.translate import tr_en2ru, tr_en2ru_safe  # re-exported for tests
 from app.web import Broadcaster, start_web_server
 
@@ -290,7 +290,7 @@ def main():
     ru_mode = assistant_lang.startswith("ru")
     stt_model = args.model or os.getenv("STT_MODEL") or ("small" if ru_mode else "base.en")
     stt_lang = os.getenv("STT_LANG") or ("ru" if ru_mode else "en")
-    stt_compute = os.getenv("STT_COMPUTE_TYPE", "int8")
+    stt_device, stt_compute = resolve_stt_config()
     enable_tts = os.getenv("ENABLE_TTS", "0").strip().lower() in ("1", "true", "yes", "on")
     piper_voice = os.getenv("PIPER_VOICE", "ru_RU-dmitri-medium")
     memory = open_memory_from_env()
@@ -309,7 +309,7 @@ def main():
 
     # ── STT setup ──────────────────────────────────────────────
     stt = STT(
-        model=stt_model, device="cpu", compute_type=stt_compute,
+        model=stt_model, device=stt_device, compute_type=stt_compute,
         language=stt_lang, beam_size=1,
     )
     if not stt.load():
@@ -384,7 +384,7 @@ def main():
             tts = None
 
     console.print(
-        f"[dim]Config: lang={assistant_lang} ru_mode={ru_mode} stt={stt_model}/{stt_compute} "
+        f"[dim]Config: lang={assistant_lang} ru_mode={ru_mode} stt={stt_model}/{stt.device}/{stt.compute_type} "
         f"stt_lang={stt_lang} tts={bool(tts)} memory={bool(memory)}[/dim]"
     )
 
@@ -401,6 +401,8 @@ def main():
             "ru_mode": ru_mode,
             "stt_model": stt_model,
             "stt_lang": stt_lang,
+            "stt_device": stt.device,
+            "stt_compute_type": stt.compute_type,
             "tts": bool(tts),
             "piper_voice": piper_voice if tts else None,
             "memory": bool(memory),

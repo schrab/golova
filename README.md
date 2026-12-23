@@ -1,8 +1,8 @@
 # golova — Reachy Mini Vision Chat on NVIDIA Jetson (EN + RU)
 
 Minimal, self-contained web vision chat for an NVIDIA Jetson Orin Nano with a USB webcam:
-live camera feed in the browser, Silero VAD, faster-whisper STT, Cosmos-Reason2-2B VLM
-served by `llama-server`, and a Russian "translation sandwich"
+live camera feed in the browser, Silero VAD, faster-whisper STT (CUDA fp16 worker, CPU fallback),
+Cosmos-Reason2-2B VLM served by `llama-server`, and a Russian "translation sandwich"
 (Whisper translate ru→en → VLM → CTranslate2 opus-mt-en-ru) with Piper Russian TTS.
 
 No Reachy robot control, no face tracking, no wake word.
@@ -19,7 +19,7 @@ No Reachy robot control, no face tracking, no wake word.
 | Audio web chat (Russian sandwich + Piper TTS) | `run_web_vision_chat_audio.py` | 8092 |
 
 ```
-Mic (USB Audio) -> Silero VAD -> faster-whisper (language=ru, task=translate) -> EN transcript (UI/log)
+Mic (USB Audio) -> Silero VAD -> faster-whisper (language=ru, task=translate; CUDA fp16 worker, CPU fallback) -> EN transcript (UI/log)
 Camera (/dev/video0) + EN transcript -> Cosmos-Reason2-2B (:8090) -> EN answer
 EN answer -> CT2 opus-mt-en-ru int8 (in-process, app/translate.py) -> RU answer (WS token/done)
 RU answer -> Piper TTS worker (ru_RU-dmitri-medium) -> paplay -> mic.resume()
@@ -35,8 +35,9 @@ golova/
 ├── run_web_vision_chat_minimal.py  # vision-only chat (port 8091)
 ├── app/
 │   ├── audio.py, camera.py, config.py, llm.py, pipeline.py, web.py
-│   ├── stt.py                      # faster-whisper wrapper (supports per-call task/language)
-│   ├── translate.py                # CT2 en->ru MarianMT translator (lazy-loaded)
+│   ├── stt.py                      # faster-whisper wrapper (STT_DEVICE/STT_COMPUTE, CUDA worker client, CPU fallback)
+│   ├── stt_cuda_worker.py          # resident CUDA Whisper subprocess (isolated CUDA CTranslate2 wheel)
+│   ├── translate.py                # CT2 en->ru MarianMT translator (lazy-loaded, CPU int8)
 │   ├── piper_tts_client.py         # Piper worker client + sentence splitting + paplay
 │   ├── piper_worker.py             # Piper subprocess worker (JSON lines)
 │   └── memory.py                   # SQLite memory (events, daily summaries, persons) + prompt builder + summary worker
@@ -46,7 +47,9 @@ golova/
 │   ├── start_minimal_audio.sh      # launcher (Russian defaults, env-overridable)
 │   ├── start_minimal_ws.sh         # launcher for vision-only chat
 │   ├── download_models.py          # download CT2 en->ru model + Piper voice
+│   ├── setup_cuda_stt.sh           # isolated CUDA CTranslate2 + cuDNN setup / --check
 │   ├── smoke_test.py               # component smoke test (translator, Piper, STT, VLM health, SQLite memory)
+│   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   └── test_memory.py              # offline memory tests (8 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── docs/                           # project documentation (start with Web-Vision-Chat-Documentation.md)
@@ -60,6 +63,8 @@ Models and large binaries are **not** committed (see `.gitignore`):
 - CT2 en->ru: `~/models/ct2/opus-mt-en-ru/` (82 MB, fetched by `scripts/download_models.py`)
 - Piper voice: `voices/ru_RU-dmitri-medium.onnx` (63 MB, fetched by `scripts/download_models.py`)
 - Whisper `small`: auto-downloaded by faster-whisper to `~/.cache/huggingface/` on first use
+- CUDA CTranslate2 wheel (JetPack 7.2 / CUDA 13.2 / sm_87): extracted to `~/golova-cuda/ct2` by
+  `scripts/setup_cuda_stt.sh`, never installed into site-packages (main environment keeps CPU CT2 4.9.4)
 
 ## Requirements
 
@@ -70,6 +75,8 @@ Models and large binaries are **not** committed (see `.gitignore`):
 
 ```bash
 pip install --break-system-packages -r requirements.txt
+# optional CUDA Whisper (needs sudo for libcudnn9-cuda-13 + ldconfig):
+bash scripts/setup_cuda_stt.sh        # verify only: bash scripts/setup_cuda_stt.sh --check
 ```
 
 - Models:
@@ -112,7 +119,10 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `ASSISTANT_LANG` | `ru` | `ru` enables translation sandwich + ru STT + TTS defaults; `en` reverts |
 | `STT_MODEL` | `small` (ru) / `base.en` (en) | faster-whisper model id |
 | `STT_LANG` | `ru` (ru) / `en` (en) | Whisper source language |
-| `STT_COMPUTE_TYPE` | `int8` | CTranslate2 compute type |
+| `STT_DEVICE` | `cuda` (launcher; validated) | `cuda` = isolated CUDA Whisper worker, `cpu` = old CPU path |
+| `STT_COMPUTE` | `auto` (`float16` on cuda, `int8` on cpu) | CTranslate2 compute type |
+| `STT_COMPUTE_TYPE` | unset | legacy alias used only when `STT_COMPUTE` is unset/`auto` |
+| `STT_CUDA_SITE` | `~/golova-cuda/ct2` | isolated CUDA CTranslate2 directory |
 | `CT2_EN_RU_DIR` | `~/models/ct2/opus-mt-en-ru` | en->ru CT2 model directory |
 | `CT2_INTRA_THREADS` | `2` | translator CPU threads |
 | `ENABLE_TTS` | `1` (ru) / `0` (en) | enable Piper TTS playback |
@@ -133,19 +143,37 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 - `transcript` — `{"text": "...", "translated": true, "stt_time": ..., "duration": ...}` (English in ru mode)
 - `token` — full answer text (Russian in ru mode), sent once
 - `done` — `{"ttft": ..., "vlm_time": ..., "tokens": ..., "stt_time": ..., "translate_time": ..., "en": "...", "ru": "..."}` (in ru mode)
-- `info` — models/config at startup; `ptt_state`, `speaker_state` — existing minimal UI messages
+- `info` — models/config at startup (includes `stt_device`/`stt_compute_type`, `memory`); `ptt_state`, `speaker_state` — existing minimal UI messages
 
 ## Testing
 
 ```bash
-python3 scripts/smoke_test.py
+python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
+python3 scripts/test_memory.py               # 8 offline memory tests
+STT_DEVICE=cpu  python3 scripts/smoke_test.py
+STT_DEVICE=cuda python3 scripts/smoke_test.py
 ```
 
-Tests translator, Piper synth, Whisper translate, VLM health and SQLite memory; no mic/camera needed.
-`python3 scripts/test_memory.py` runs 8 offline memory tests (events, summary merge, 330-token prompt budget,
-summary worker, `process_utterance` logging, env switch). `python3 -m app.memory --stats --events 5`
-inspects the live database. Performance/latency numbers and the no-zram test run are documented in
-`docs/Web-Vision-Chat-Documentation.md`.
+Smoke tests translator, Piper synth, Whisper translate, VLM health and SQLite memory; no mic/camera needed.
+`python3 -m app.memory --stats --events 5` inspects the live database. Performance/latency numbers,
+the CUDA benchmark/soak and the no-zram test run are documented in `docs/Web-Vision-Chat-Documentation.md`.
+
+## CUDA Whisper (Phase B0+B)
+
+On JetPack 7.2 (CUDA 13.2, sm_87) Whisper `small` runs on the GPU in `float16` via a resident worker
+process (`app/stt_cuda_worker.py`). The CUDA-enabled CTranslate2 wheel
+(`4.8.1+reachy.jp72.cu132.sm87`, SHA256 `cd553ca1932127d16e4c2d2e38599b2e70a2a4ee8b7d06b1ec0eb37a1d38185a`)
+is built **without the CPU backend**, so it lives isolated in `~/golova-cuda/ct2` and is loaded only by
+the worker; the main environment keeps CPU `ctranslate2==4.9.4` for the en→ru translator and the
+`STT_DEVICE=cpu` fallback. `scripts/setup_cuda_stt.sh` installs `libcudnn9-cuda-13`, adds
+`/etc/ld.so.conf.d/cuda-13-2.conf`, verifies and extracts the wheel.
+
+- Launcher default: `STT_DEVICE=cuda`, `STT_COMPUTE=auto` (→ `float16`). Revert with `STT_DEVICE=cpu`.
+- Worker failure at load/transcribe falls back to CPU int8 automatically (or reports an error and respawns).
+- Measured (warmed, 3.4 s Russian utterance): median **0.56 s** vs ~3.5 s CPU; worker RSS ~1.56 GB.
+- Stability run was stopped early at user request after 11 samples (~5.5 min) + 17 real live utterances:
+  1.39-1.61 GiB available, 0 OOM, chat/VLM HTTP 200, Russian answers verified. A full 30-min soak was not run.
+- Cosmos VLM is managed by `cosmos-llama.service` with `-c 4096` (reduced from 8192) to keep ≥1.5 GiB available.
 
 ## Memory (Phase A1)
 
@@ -157,7 +185,7 @@ speaker line; raw history is never replayed. Set `MEMORY_DB=0` to disable.
 
 ## Notes
 
-- zram is currently **disabled** on the Jetson (Swap 0B); steady-state free memory is ~1.8 GiB.
-  Avoid loading extra models concurrently; see troubleshooting in the docs.
+- zram is currently **disabled** on the Jetson (Swap 0B); steady-state available memory with CUDA
+  Whisper + Cosmos `-c 4096` is ~1.5-1.8 GiB. Avoid loading extra models concurrently; see troubleshooting in the docs.
 - Re-enable zram instructions are in `docs/Web-Vision-Chat-Documentation.md` §5.
 - Log rotation: weekly `truncate -s 0` via `/etc/cron.d/jetson-vision-chat` (outside the repo).

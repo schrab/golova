@@ -8,6 +8,8 @@ numpy==2.5.5
 PyYAML==6.0.1
 opencv-python-headless==5.1.0.95
 faster-whisper==1.2.1
+# CPU CTranslate2 stays in site-packages for the en->ru translator and CPU STT fallback.
+# CUDA Whisper uses an isolated wheel in ~/golova-cuda/ct2 (see scripts/setup_cuda_stt.sh).
 ctranslate2==4.9.4
 sentencepiece==0.2.3
 onnxruntime==1.32.0
