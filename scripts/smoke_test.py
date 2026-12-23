@@ -6,6 +6,7 @@ Checks:
   2. CT2 en->ru translation
   3. Piper TTS synthesis to a temp WAV
   4. faster-whisper Russian speech -> English translation using Piper-generated audio
+  5. SQLite memory log + prompt injection + persistence across reopen
 
 Usage: python3 scripts/smoke_test.py
 Exit code 0 if all checks pass.
@@ -94,12 +95,34 @@ def test_stt():
     return f"{model}: {text!r}"
 
 
+def test_memory():
+    from app.memory import MemoryStore
+    with tempfile.TemporaryDirectory() as d:
+        db = os.path.join(d, "smoke-memory.db")
+        mem = MemoryStore(db)
+        try:
+            mem.log_event(text_en="Smoke question?", answer_en="Smoke answer.")
+            prompt = mem.build_prompt("You are Golova.")
+            assert "Today so far:" in prompt, "summary line missing from prompt"
+            assert "Current speaker: unknown." in prompt, "speaker line missing from prompt"
+        finally:
+            mem.close()
+        mem2 = MemoryStore(db)
+        try:
+            assert mem2.stats()["events"] == 1, "event did not persist"
+            assert len(mem2.recent_events(1)) == 1
+            return f"events={mem2.stats()['events']}, prompt={len(prompt)} chars"
+        finally:
+            mem2.close()
+
+
 def main():
     tests = [
         ("vlm_health", test_vlm_health),
         ("translate_en2ru", test_translate),
         ("piper_tts", test_piper),
         ("stt_translate" if os.getenv("ASSISTANT_LANG", "ru").lower().startswith("ru") else "stt", test_stt),
+        ("memory_sqlite", test_memory),
     ]
     ok = True
     for name, fn in tests:

@@ -156,6 +156,8 @@ tail -20 ~/run_web_vision_chat_audio.log
 | `ENABLE_TTS` | `0` (launcher: `1` in ru) | enable Piper TTS playback |
 | `PIPER_VOICE` | `ru_RU-dmitri-medium` | voice name in `voices/` without `.onnx` |
 | `TTS_SINK` | unset (default sink) | optional `paplay --device=<sink>` override |
+| `MEMORY_DB` | `~/golova-memory.db` (set by launcher) | SQLite memory path; `0`/`off` disables memory entirely (revertible) |
+| `MEMORY_SUMMARY_INTERVAL_SECS` | `3600` | rolling day-summary job interval (seconds) |
 
 ### Revert to English mode
 ```bash
@@ -163,6 +165,36 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 setsid nohup env ASSISTANT_LANG=en bash ~/start_minimal_audio.sh >> ~/run_web_vision_chat_audio.log 2>&1 < /dev/null &
 ```
 (or override individual vars, e.g. `STT_MODEL=base` for lower latency, `ENABLE_TTS=0` for text-only.)
+
+---
+
+### Memory System (Phase A1 — SQLite events + rolling summary)
+
+`app/memory.py` adds a local SQLite store (WAL mode, default `~/golova-memory.db`, ~40 KB empty) behind `MEMORY_DB`.
+
+| Table | Contents |
+|---|---|
+| `events` | one row per answered utterance: `ts`, `kind`, `speaker_id`, `text_en` (transcript), `answer_ru`, `answer_en`, `frame_b64_ref` |
+| `summaries` | rolling daily summaries: `ts_start` (local midnight), `ts_end`, `scope='day'`, `text` (EN, ≤70 words), `text_ru` |
+| `persons` | reserved for voice/face identity (A2/A3) |
+
+How it works:
+- **Logging:** `process_utterance()` writes one event after the answer is sent (EN transcript + EN/RU answers).
+- **Hourly summary:** a background `SummaryWorker` thread runs every `MEMORY_SUMMARY_INTERVAL_SECS` (default 3600 s), waits while an utterance is being processed, sends the previous summary + new events (text only, no image) to Cosmos VLM with `max_tokens=120`, `temperature=0.2`, then translates the summary to Russian via CT2 and saves a new `day` row. No new events -> no VLM call.
+- **Prompt injection:** each question gets a fresh system prompt built from persona (≤70 tok) + today's summary (≤95 tok) + yesterday's summary (≤45 tok) + top-3 earlier events before today (≤75 tok) + speaker line (≤15 tok). Raw history is never replayed. `build_prompt()` asserts the prompt is ≤**330 tokens** (4 chars/token estimate); the service logs the first 200 chars of the injected memory context.
+- **CLI:** `python3 -m app.memory --stats --events 5`, `--summarize` (one manual summary run via VLM), `--purge --yes` (delete all memory).
+- **Disable / revert:** `MEMORY_DB=0` (or `off`) skips opening the DB; the prompt stays byte-identical to the pre-memory persona.
+
+### A1 verification (Dec 24 2026)
+
+| Check | Result |
+|---|---|
+| `python3 scripts/test_memory.py` (offline: persistence, summarize/merge, prompt budget incl. worst-case ≤330 tok, worker busy-skip, `process_utterance` logging with/without memory, env switch) | 8/8 PASS |
+| `python3 scripts/smoke_test.py` (adds `memory_sqlite` check) | 5/5 PASS |
+| Integration via real Cosmos VLM + live camera frame (temp DB) | answer 3.68 s logged with EN transcript + EN/RU answers; summary generated in 0.81 s (RU translation present); next-day prompt contained `Yesterday: …` + earlier moments |
+| Service restart with memory (cold start HTTP 200 ~10 s) | startup log `[mem] db=/home/enochroot/golova-memory.db events=0 summaries=0 persons=0`, `summary job every 3600s`; 2.0 GiB available, Swap 0B, OOM 0 |
+
+Note: synthetic TTS playback through the speakers cannot serve as a live mic test while WebRTC AEC is enabled — the echo canceller cancels speaker output in `reachy_aec_source` by design (raw mic also barely couples to the speaker: RMS ~0.014 vs ~0.010 ambient even at 100% volume). Live `/ws` voice checks still need a real voice; `process_utterance` was validated directly against the real VLM/camera.
 
 ---
 
@@ -234,11 +266,14 @@ Process RSS: `llama-server` ~4.26 GB; audio chat (Whisper small int8 + CT2 trans
 | `~/golova/app/` | Needed app modules (`audio`, `camera`, `config`, `llm`, `pipeline`, `stt`, `web`, `translate`, `piper_tts_client`, `piper_worker`) |
 | `~/golova/app/translate.py` | Inline CT2 en->ru translator (`tr_en2ru`, `tr_en2ru_safe`) |
 | `~/golova/app/stt.py` | STT class (accepts `task=` / `language=` per call) |
+| `~/golova/app/memory.py` | SQLite memory store + `SummaryWorker` + bounded prompt builder (CLI) |
+| `~/golova/scripts/test_memory.py` | Offline memory tests (8 cases, temp DBs, no models/mic/camera) |
+| `~/golova-memory.db` | Live SQLite memory DB (WAL; created at first start; `MEMORY_DB` overrides) |
 | `~/golova/app/piper_worker.py` | Piper TTS JSON-lines subprocess worker |
 | `~/golova/app/piper_tts_client.py` | `PiperTTS` client + sentence splitting + `paplay` + respawn |
 | `~/golova/scripts/start_minimal_audio.sh`, `start_minimal_ws.sh` | Repo launchers (Russian defaults, env-overridable) |
 | `~/golova/scripts/download_models.py` | Fetch CT2 en->ru model + Piper voice (not committed) |
-| `~/golova/scripts/smoke_test.py` | Component smoke test (translator, Piper, STT, VLM health) |
+| `~/golova/scripts/smoke_test.py` | Component smoke test (translator, Piper, STT, VLM health, SQLite memory) |
 | `~/golova/deploy/cosmos-llama.service` | VLM server systemd unit (repo copy) |
 | `~/golova/voices/ru_RU-dmitri-medium.onnx(.json)` | Russian Piper voice (`.onnx` gitignored, downloaded) |
 | `~/golova/docs/` | All docs (repo copy) |
@@ -285,6 +320,15 @@ paplay /tmp/t.wav
 
 ### WebSocket check
 Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russian -> receive `transcript` (English, `translated:true`), `token` (Russian), `done` with `en`/`ru`/`stt_time`/`translate_time`/`vlm_time`, and audible Russian speech from speakers.
+
+### Memory checks
+```bash
+cd ~/golova
+python3 scripts/test_memory.py          # 8/8 offline tests
+python3 -m app.memory --stats --events 5 # counts + recent events
+python3 -m app.memory --summarize       # manual hourly summary run (real VLM)
+MEMORY_DB=0 bash ~/start_minimal_audio.sh  # memory off (revertible)
+```
 
 ### No-zram test run (Dec 24 2026, zram disabled, Swap 0B)
 
@@ -362,4 +406,5 @@ python3 scripts/download_models.py
 python3 scripts/smoke_test.py
 setsid nohup bash ~/start_minimal_audio.sh >> ~/run_web_vision_chat_audio.log 2>&1 < /dev/null &
 ```
-- **Verify running instance after the move:** process cwd is `/home/enochroot/golova`, Piper worker cmdline uses `/home/enochroot/golova/app/piper_worker.py --model-dir /home/enochroot/golova/voices`; cold start HTTP 200 in ~10 s; smoke test 4/4 PASS; live WebSocket run (Russian speech -> `transcript` -> `token` -> `done`) OK with 1.8-1.95 GiB available and no OOM events (zram still disabled, Swap 0B).
+- **Verify running instance after the move:** process cwd is `/home/enochroot/golova`, Piper worker cmdline uses `/home/enochroot/golova/app/piper_worker.py --model-dir /home/enochroot/golova/voices`; cold start HTTP 200 in ~10 s; smoke test 5/5 PASS (incl. memory); live WebSocket run (Russian speech -> `transcript` -> `token` -> `done`) OK with ~2.0 GiB available and no OOM events (zram still disabled, Swap 0B).
+- **Phase A1 (memory) shipped:** `app/memory.py`, `scripts/test_memory.py`, launcher `MEMORY_DB`/`MEMORY_SUMMARY_INTERVAL_SECS` exports, smoke test memory check, docs updated; memory DB `~/golova-memory.db` (WAL).

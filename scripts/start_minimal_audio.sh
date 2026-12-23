@@ -1,6 +1,7 @@
 #!/bin/bash
 # Golova audio Vision Chat launcher (Russian sandwich + Piper TTS by default).
-# Env overrides: ASSISTANT_LANG=en (revert to English), STT_MODEL=base, ENABLE_TTS=0, ...
+# Env overrides: ASSISTANT_LANG=en (revert to English), STT_MODEL=base, ENABLE_TTS=0,
+#   MEMORY_DB=0 (disable memory), MEMORY_DB=/path.db, MEMORY_SUMMARY_INTERVAL_SECS=3600, ...
 cd "$(dirname "$0")/.." || exit 1
 export ASSISTANT_LANG="${ASSISTANT_LANG:-ru}"
 if [ "$ASSISTANT_LANG" = "ru" ]; then
@@ -14,4 +15,6 @@ else
   export ENABLE_TTS="${ENABLE_TTS:-0}"
 fi
 export CT2_EN_RU_DIR="${CT2_EN_RU_DIR:-$HOME/models/ct2/opus-mt-en-ru}"
+export MEMORY_DB="${MEMORY_DB:-$HOME/golova-memory.db}"
+export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"

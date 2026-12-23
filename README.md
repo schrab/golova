@@ -38,14 +38,16 @@ golova/
 │   ├── stt.py                      # faster-whisper wrapper (supports per-call task/language)
 │   ├── translate.py                # CT2 en->ru MarianMT translator (lazy-loaded)
 │   ├── piper_tts_client.py         # Piper worker client + sentence splitting + paplay
-│   └── piper_worker.py             # Piper subprocess worker (JSON lines)
+│   ├── piper_worker.py             # Piper subprocess worker (JSON lines)
+│   └── memory.py                   # SQLite memory (events, daily summaries, persons) + prompt builder + summary worker
 ├── static/index.html               # web UI
 ├── config/*.yaml                   # VAD and app settings
 ├── scripts/
 │   ├── start_minimal_audio.sh      # launcher (Russian defaults, env-overridable)
 │   ├── start_minimal_ws.sh         # launcher for vision-only chat
 │   ├── download_models.py          # download CT2 en->ru model + Piper voice
-│   └── smoke_test.py               # component smoke test (translator, Piper, STT, VLM health)
+│   ├── smoke_test.py               # component smoke test (translator, Piper, STT, VLM health, SQLite memory)
+│   └── test_memory.py              # offline memory tests (8 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── docs/                           # project documentation (start with Web-Vision-Chat-Documentation.md)
 ├── voices/*.onnx.json              # Piper voice configs (large .onnx ignored, fetched by download_models.py)
@@ -116,6 +118,8 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `ENABLE_TTS` | `1` (ru) / `0` (en) | enable Piper TTS playback |
 | `PIPER_VOICE` | `ru_RU-dmitri-medium` | voice name in `voices/` without `.onnx` |
 | `TTS_SINK` | unset | optional `paplay --device=<sink>` override |
+| `MEMORY_DB` | `~/golova-memory.db` | SQLite memory path; `0`/`off` disables memory |
+| `MEMORY_SUMMARY_INTERVAL_SECS` | `3600` | rolling day-summary interval (seconds) |
 
 Revert to English mode without editing files:
 
@@ -137,9 +141,19 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 python3 scripts/smoke_test.py
 ```
 
-Tests translator, Piper synth, Whisper translate and VLM health; no mic/camera needed.
-Performance/latency numbers and the no-zram test run are documented in
+Tests translator, Piper synth, Whisper translate, VLM health and SQLite memory; no mic/camera needed.
+`python3 scripts/test_memory.py` runs 8 offline memory tests (events, summary merge, 330-token prompt budget,
+summary worker, `process_utterance` logging, env switch). `python3 -m app.memory --stats --events 5`
+inspects the live database. Performance/latency numbers and the no-zram test run are documented in
 `docs/Web-Vision-Chat-Documentation.md`.
+
+## Memory (Phase A1)
+
+`app/memory.py` keeps a SQLite WAL database at `~/golova-memory.db` with `events` (one row per answered
+utterance), `summaries` (rolling daily summary in EN + RU, regenerated hourly by the VLM with
+`max_tokens=120`, `temperature=0.2`) and `persons` (reserved for voice/face identity). Each question gets
+a bounded system prompt (≤330 tokens): persona + today's/yesterday's summary + up to 3 earlier events +
+speaker line; raw history is never replayed. Set `MEMORY_DB=0` to disable.
 
 ## Notes
 

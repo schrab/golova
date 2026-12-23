@@ -33,6 +33,8 @@ Environment variables:
   ENABLE_TTS       1 to speak answers via Piper (default 0)
   PIPER_VOICE      voice name in voices/ without .onnx (default ru_RU-dmitri-medium)
   TTS_SINK         optional paplay --device sink override
+  MEMORY_DB        SQLite memory path (default ~/golova-memory.db; 0/off disables)
+  MEMORY_SUMMARY_INTERVAL_SECS  rolling day summary interval (default 3600)
 """
 
 import argparse
@@ -51,6 +53,7 @@ from app.audio import find_alsa_device
 from app.camera import Camera
 from app.config import VADConfig
 from app.llm import LLM
+from app.memory import MemoryStore, SummaryWorker
 from app.pipeline import SAMPLE_RATE, MicRecorder, load_silero, vad_loop, warmup_stt
 from app.stt import STT
 from app.translate import tr_en2ru, tr_en2ru_safe  # re-exported for tests
@@ -93,6 +96,29 @@ def capture_one_frame(cam):
     return frame
 
 
+def open_memory_from_env():
+    """Open the SQLite memory store unless disabled via MEMORY_DB=0/off."""
+    raw = os.getenv("MEMORY_DB")
+    if raw is None:
+        db_path = "~/golova-memory.db"
+    else:
+        raw = raw.strip()
+        if not raw or raw.lower() in ("0", "off", "false", "no", "none"):
+            return None
+        db_path = raw
+    try:
+        mem = MemoryStore(os.path.expanduser(db_path))
+        st = mem.stats()
+        print(
+            f"[mem] db={st['db_path']} events={st['events']} "
+            f"summaries={st['summaries']} persons={st['persons']}"
+        )
+        return mem
+    except Exception as e:
+        print(f"[mem] disabled: {e}")
+        return None
+
+
 def process_utterance(
     audio,
     *,
@@ -103,6 +129,7 @@ def process_utterance(
     console=console,
     ru_mode=False,
     tts=None,
+    memory=None,
 ):
     """Run one utterance through STT -> VLM -> (translation) -> UI -> TTS.
 
@@ -157,13 +184,28 @@ def process_utterance(
     except Exception as e:
         print(f"Camera read error: {e}")
 
+    system_prompt = llm.system_prompt
+    if memory is not None:
+        try:
+            system_prompt = memory.build_prompt(llm.system_prompt)
+            context = (
+                system_prompt[len(llm.system_prompt):].strip()
+                if system_prompt.startswith(llm.system_prompt)
+                else system_prompt
+            )
+            print(f"[mem] prompt context: {context[:200]}...")
+        except Exception as e:
+            print(f"[mem] prompt build error: {e}")
+            system_prompt = llm.system_prompt
+
     full = ""
     ttft = None
     vlm_error = None
     t_vlm = time.perf_counter()
     try:
         for content, meta in llm.generate_stream(
-            question, images_b64=[frame] if frame else None
+            question, system_prompt=system_prompt,
+            images_b64=[frame] if frame else None
         ):
             if content:
                 if ttft is None:
@@ -214,6 +256,20 @@ def process_utterance(
         })
     broadcaster.send(done_msg)
 
+    if memory is not None:
+        try:
+            memory.log_event(
+                kind="utterance",
+                speaker_id=None,
+                text_ru="",
+                text_en=question,
+                answer_ru=answer if ru_mode else "",
+                answer_en=en_answer,
+                frame_b64_ref=None,
+            )
+        except Exception as e:
+            print(f"[mem] log_event error: {e}")
+
     if tts is not None:
         try:
             tts.speak(answer)
@@ -237,6 +293,7 @@ def main():
     stt_compute = os.getenv("STT_COMPUTE_TYPE", "int8")
     enable_tts = os.getenv("ENABLE_TTS", "0").strip().lower() in ("1", "true", "yes", "on")
     piper_voice = os.getenv("PIPER_VOICE", "ru_RU-dmitri-medium")
+    memory = open_memory_from_env()
 
     # ── Mic setup ──────────────────────────────────────────────
     result = find_alsa_device(name_hint="USB Audio")
@@ -277,14 +334,14 @@ def main():
     # ── LLM (Cosmos Reason2 VLM) setup ─────────────────────────
     if ru_mode:
         system_prompt = (
-            "You are a vision assistant on an NVIDIA Jetson device with a live camera. "
+            "You are Golova, a vision assistant on an NVIDIA Jetson device with a live camera. "
             "The user's question has been translated from Russian into English. "
             "Answer in one or two short sentences of plain English suitable for speech. "
             "Be direct and concise; no lists, no markdown."
         )
     else:
         system_prompt = (
-            "You are a vision assistant on an NVIDIA Jetson device with a live camera. "
+            "You are Golova, a vision assistant on an NVIDIA Jetson device with a live camera. "
             "Answer in one to two sentences. Be direct and concise."
         )
     llm = LLM(
@@ -299,6 +356,19 @@ def main():
     if not llm.load():
         print("LLM connection failed")
         sys.exit(1)
+
+    busy = threading.Event()
+    summary_worker = None
+    if memory is not None:
+        try:
+            mem_interval = float(os.getenv("MEMORY_SUMMARY_INTERVAL_SECS", "3600"))
+        except ValueError:
+            mem_interval = 3600.0
+        summary_worker = SummaryWorker(
+            memory, llm, interval=mem_interval, busy_event=busy, log=print
+        )
+        summary_worker.start()
+        print(f"[mem] summary job every {mem_interval:.0f}s")
 
     # ── Optional Piper TTS worker ──────────────────────────────
     tts = None
@@ -315,7 +385,7 @@ def main():
 
     console.print(
         f"[dim]Config: lang={assistant_lang} ru_mode={ru_mode} stt={stt_model}/{stt_compute} "
-        f"stt_lang={stt_lang} tts={bool(tts)}[/dim]"
+        f"stt_lang={stt_lang} tts={bool(tts)} memory={bool(memory)}[/dim]"
     )
 
     # ── Web server ─────────────────────────────────────────────
@@ -333,6 +403,8 @@ def main():
             "stt_lang": stt_lang,
             "tts": bool(tts),
             "piper_voice": piper_voice if tts else None,
+            "memory": bool(memory),
+            "memory_db": memory.db_path if memory else None,
         },
     })
 
@@ -349,6 +421,7 @@ def main():
     try:
         for segment in vad_loop(mic, console, vad_cfg=vad_cfg, silero=silero_model):
             try:
+                busy.set()
                 process_utterance(
                     segment.audio,
                     stt=stt,
@@ -358,11 +431,21 @@ def main():
                     console=console,
                     ru_mode=ru_mode,
                     tts=tts,
+                    memory=memory,
                 )
             except Exception as e:
                 print(f"Utterance processing error: {e}")
+            finally:
+                busy.clear()
             mic.resume()
     finally:
+        if summary_worker is not None:
+            summary_worker.stop()
+        if memory is not None:
+            try:
+                memory.close()
+            except Exception:
+                pass
         if tts is not None:
             try:
                 tts.unload()
