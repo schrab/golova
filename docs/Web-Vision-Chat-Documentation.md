@@ -54,7 +54,7 @@ English mode (`ASSISTANT_LANG=en`) runs the original path: English STT (base.en)
   --host 0.0.0.0 --port 8090 \
   -ngl 999 -c 4096 -np 1 \
   --jinja \
-  --image-min-tokens 1024 \
+  --image-min-tokens 512 \
   --cache-ram 0 --no-cache-prompt --no-cache-idle-slots
 ```
 
@@ -64,7 +64,7 @@ These turboquant-specific flags **broke generation**, causing repetition loops a
 
 ### systemd unit — `/etc/systemd/system/cosmos-llama.service`
 
-The `ExecStart` line must **not** contain `-ctk turbo3 -ctv turbo3` and **should** contain `--image-min-tokens 1024`. Env `LD_LIBRARY_PATH=/opt/jetson-gemma4-assistant/bin-turboquant:/usr/local/cuda-13.2/targets/sbsa-linux/lib`.
+The `ExecStart` line must **not** contain `-ctk turbo3 -ctv turbo3` and **should** contain `--image-min-tokens 512` (validated Dec 24 2026; 1024 before that). Env `LD_LIBRARY_PATH=/opt/jetson-gemma4-assistant/bin-turboquant:/usr/local/cuda-13.2/targets/sbsa-linux/lib`.
 
 If you edit the file:
 ```bash
@@ -84,7 +84,7 @@ The running server must be the systemd-managed process. An older manually starte
 
 ### VLM performance tuning — `-ngl` sweep (Dec 24 2026)
 
-Question: on Orin's unified memory, does partial CPU offload beat full GPU offload? Tested with a real camera frame (640x480 JPEG captured via WS), `--mmproj`, `--image-min-tokens 1024`, `-c 4096 -np 1 --jinja --tools all --cache-ram 0 --no-cache-prompt --no-cache-idle-slots`, fixed 3 prompts × 2 runs, `max_tokens=96`, `temperature=0`, fresh model load per config, with the chat service and systemd Cosmos stopped during the sweep.
+Question: on Orin's unified memory, does partial CPU offload beat full GPU offload? Tested with a real camera frame (640x480 JPEG captured via WS), `--mmproj`, `--image-min-tokens 1024` (the setting at the time; now 512), `-c 4096 -np 1 --jinja --tools all --cache-ram 0 --no-cache-prompt --no-cache-idle-slots`, fixed 3 prompts × 2 runs, `max_tokens=96`, `temperature=0`, fresh model load per config, with the chat service and systemd Cosmos stopped during the sweep.
 
 | `-ngl` | Layers on GPU | TTFT median | Total median | Decode tok/s | RSS | Load |
 |---|---|---|---|---|---|---|
@@ -98,6 +98,35 @@ Question: on Orin's unified memory, does partial CPU offload beat full GPU offlo
 **Conclusion:** keep `-ngl 999` (full offload). Partial offload monotonically worsens both TTFT and decode tok/s on this qwen3vl 2B Q4_K_M workload; unified-memory bandwidth contention dominates. Load time for the first config (~5.2 s) includes a cold page cache; later loads were ~3.7 s.
 
 **llama.cpp build / MMVQ `small_k`:** the installed binary is `llama-server` b2-60fb491 (built 2026-08-01 14:43 from `~/Developer/llama-cpp-turboquant` @ `60fb491`, `CMAKE_CUDA_ARCHITECTURES=87`, 183 `sm_87` kernel entries in `libggml-cuda.so`). Its source already contains the MMVQ `small_k` optimization in `ggml/src/ggml-cuda/mmvq.cu` (merged in `8a891f4`), so no rebuild/upgrade was needed. Upgrading upstream would require rebasing this turboquant fork's KV-cache changes for no MMVQ gain. Measured decode baseline with image: **~36.6 tok/s**.
+
+### Image token tuning — `--image-min-tokens` sweep (Dec 24 2026)
+
+**Method:** 8 real camera frames captured from the live WS stream (640×480 JPEG q70; scene: shirtless man eating from a green bowl with chopsticks, red flag with yellow star, air conditioner, shelving unit with scissors/items), 2 fixed prompts × 8 frames = **16 requests per config**, `temperature=0`, `max_tokens=96`, fresh llama-server load per config with the unit's other flags (`-ngl 999 -c 4096 -np 1 --jinja --tools all --cache-ram 0 --no-cache-prompt --no-cache-idle-slots`), chat service and systemd Cosmos stopped during the sweep, restored afterwards.
+
+| `--image-min-tokens` | Prompt tokens median | Prompt ms median | TTFT median | Total median | Decode tok/s | RSS | Load | vs 1024 baseline |
+|---|---|---|---|---|---|---|---|---|
+| 1024 (baseline) | 1085 | 2363.5 | **2.459 s** | **4.288 s** | 35.68 | 3698 MB | 5.74 s (cold) | — |
+| 768 | 817 (−24.7%) | 1661.7 | **1.746 s** | **3.494 s** | 36.23 | 3658 MB | 3.71 s | TTFT −0.713 s (−29%), total −0.794 s (−19%) |
+| **512 (chosen)** | **589 (−45.7%)** | **1179.8** | **1.252 s** | **2.893 s** | 36.90 | 3591 MB | 3.70 s | TTFT **−1.207 s (−49%)**, total **−1.395 s (−33%)** |
+
+**Quality check (all 16 answers per config compared vs 1024 baseline):**
+
+| Metric | 1024 | 768 | 512 |
+|---|---|---|---|
+| "shirtless" mentioned | 16/16 | 16/16 | 16/16 |
+| red flag with yellow star | 12/16 | 11/16 | 10/16 |
+| air conditioner | 13/16 | 11/16 | 11/16 |
+| shelving unit/shelf | 14/16 | 14/16 | 16/16 |
+| scissors mentioned | 2/16 | 4/16 | 2/16 |
+| self-contradictory clothing ("wearing a dark shirt/top" while shirtless) | 0 | **2** | **0** |
+| "Vietnamese flag" naming (red flag w/ yellow star) | 0 | 1 | 2 |
+| average answer words | 54.4 | 54.0 | 50.5 |
+| word-level LCS ratio vs 1024 | — | 0.573 | 0.528 |
+| word Jaccard vs 1024 | — | 0.531 | 0.474 |
+
+No systematic regression at 512: all main objects are still recognized, answers remain detailed (34–76 words), and the two 768 answers that contradicted "shirtless" disappear. Minor variance at 512: two answers call the flag "Vietnamese" (visually a red flag with a yellow star), and one frame's posture/background object alternates between sitting/chair and standing/bed. 512 was chosen for the largest latency drop with comparable quality; revert by changing `--image-min-tokens` back to 1024 in the unit.
+
+**Applied live:** `/etc/systemd/system/cosmos-llama.service` and repo `deploy/cosmos-llama.service` now use `--image-min-tokens 512`; `systemctl daemon-reload && restart` → active, `:8090/health` 200. Direct post-restart check on `frame_00.jpg`: HTTP 200, `prompt_tokens=585` (512 image + ~73 text), 58 completion tokens, wall 3.16 s non-stream (cold image-encoder warm-up). Chat `:8092` 200, **~2.03 GiB available** (2026 MiB, up from ~1.8 GiB), Swap 0B, OOM 0. Raw results: `~/imgtok_results/imgtok_1024.json`, `imgtok_768.json`, `imgtok_512.json`, log `~/imgtok_sweep.log`.
 
 ---
 
@@ -149,6 +178,8 @@ setsid nohup bash ~/start_minimal_ws.sh > ~/run_web_vision_chat_minimal.log 2>&1
 Serial estimates use the same run's measured VLM time + measured translation total + measured Piper synth/playback time (the old pipeline's order). Single-sentence answers see ~0 gain (nothing to overlap; mixed first set confirmed one 3-sentence answer saved 2.232 s and two single-sentence answers saved ~0). VLM TTFT was 2.55-2.77 s; first translated sentence arrived at 3.46-3.78 s and first audio at 4.10-4.30 s, in the 4-sentence run before the VLM even finished (5.07 s). No new env flag/dependency; revert with `ASSISTANT_LANG=en` or git revert. Results: `~/p1_stream_results_multi.json`, log `~/p1_stream_bench.log`.
 
 **Unit tests:** `python3 scripts/test_streaming.py` — 4/4 PASS (chunk boundaries/decimals/newlines, TTS starts while stream open, ordered tokens/TTS, translator error fallback + shutdown idempotence, `process_utterance` integration).
+
+**Expected latency with `--image-min-tokens 512` (see §2):** VLM TTFT drops from ~2.46 s to ~1.25 s median, so first translated sentence / first audio should arrive ~1.2 s earlier than the numbers below (which were measured at 1024 image tokens).
 
 **UI rendering check (Dec 24 2026):** the live `static/index.html` was loaded in the OpenCode browser with a temporary WebSocket shim delivering `transcript` + three sentence `token` messages (`Первое предложение.`, ` Второе предложение.`, ` Третье предложение.`) + `done`. The assistant bubble rendered the full concatenated three-sentence answer in order (`TTFT 2.5s · VLM 4.1s · 12 tok`), with no console errors. The UI's `onToken` already appends (`textContent += msg.text`), so per-sentence tokens need no frontend change (this differs from raw per-fragment VLM tokens, which were never sent).
 
@@ -483,7 +514,7 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 
 | Issue | Cause | Fix |
 |-------|-------|-----|
-| VLM repetition loops / garbage | `-ctk turbo3 -ctv turbo3` llama-server flags | Remove flags; use `--jinja --image-min-tokens 1024` |
+| VLM repetition loops / garbage | `-ctk turbo3 -ctv turbo3` llama-server flags | Remove flags; use `--jinja --image-min-tokens 512` |
 | CT2 en->ru output repeats itself | missing source EOS for MarianMT (`add_source_eos: false`) | Append `</s>` to source tokens, `beam_size=2` |
 | `from piper_tts import ...` imports our own module | `app/piper_tts.py` shadowed the installed package when running from `app/` | Client module renamed to `app/piper_tts_client.py` |
 | zram-tools service fails "setting compression algo to lz4" | kernel only has `lzo/lzo-rle/zstd` | Set `ALGO=lzo-rle` in `/etc/default/zramswap` and restart |

@@ -181,6 +181,10 @@ the worker; the main environment keeps CPU `ctranslate2==4.9.4` for the en→ru 
 - VLM `-ngl` sweep (real image, 3 prompts × 2 runs): full offload `-ngl 999` (all 28 layers) is fastest
   (TTFT 2.51 s, 36.6 tok/s decode) vs 24/20/16/12/0 layers (3.18-5.63 s, 25.8-15.4 tok/s). The current
   llama.cpp build (`b2-60fb491`, sm_87) already includes the Orin MMVQ `small_k` kernel.
+- VLM `--image-min-tokens` sweep (8 real frames × 2 prompts): `1024` → TTFT 2.46 s / total 4.29 s;
+  `768` → 1.75 s / 3.49 s; `512` → **1.25 s / 2.89 s** (−49% TTFT, −33% total, prompt tokens 1085 → 589).
+  Quality check stayed comparable at 512 (all main objects recognized; 768 had 2 self-contradictory clothing
+  claims, 512 none). The unit now runs `--image-min-tokens 512`; revert to 1024 in `deploy/cosmos-llama.service`.
 
 ## Streaming translation + TTS (P1)
 
@@ -215,4 +219,5 @@ summary tick (live WAL 222 KB → 0 B after restart). Set `MEMORY_DB=0` to disab
   Whisper + Cosmos `-c 4096` is ~1.5-1.8 GiB. Avoid loading extra models concurrently; see troubleshooting in the docs.
 - Re-enable zram instructions are in `docs/Web-Vision-Chat-Documentation.md` §5.
 - Camera frames are JPEG q70 (was q80; measured live WS average 36,992 → 27,344 bytes, −26%) in both audio and minimal chats.
+- Cosmos VLM runs `-ngl 999 -c 4096 --image-min-tokens 512` (~2.0 GiB available with CUDA Whisper worker + TTS loaded).
 - Log rotation: weekly `truncate -s 0` via `/etc/cron.d/jetson-vision-chat` (outside the repo).
