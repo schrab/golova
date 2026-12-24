@@ -46,9 +46,9 @@ export FACTS_ENABLED="${FACTS_ENABLED:-1}"
 export FACE_MATCH_THRESHOLD="${FACE_MATCH_THRESHOLD:-0.42}"
 export VOICE_MATCH_THRESHOLD="${VOICE_MATCH_THRESHOLD:-0.55}"
 export VOICE_ENROLL_MIN_DURATION="${VOICE_ENROLL_MIN_DURATION:-1.5}"
-# I2S 40-pin audio (MAX98357A/INMP441): run scripts/setup_i2s_audio.sh after wiring.
-# I2S_AUDIO=1 runs it at each start; i2s_mic/i2s_out are preferred automatically when present.
-export I2S_AUDIO="${I2S_AUDIO:-0}"
+# I2S2 audio (MAX98357A mono DAC / INMP441 mic): setup_i2s_audio.sh applies the APE route at start.
+# I2S_AUDIO=0 disables automatic setup; i2s_mic is preferred automatically when present.
+export I2S_AUDIO="${I2S_AUDIO:-1}"
 if [ "${I2S_AUDIO}" = "1" ]; then
   bash scripts/setup_i2s_audio.sh || echo "[i2s] setup failed; continuing with fallback audio"
 fi

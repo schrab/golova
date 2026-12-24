@@ -31,7 +31,9 @@ for pair in \
   "I2S2 Client Bit Format|32" \
   "I2S2 Client Channels|2"; do
   name="${pair%%|*}"; value="${pair#*|}"
-  set_ctl "${name}" "${value}" || echo "[i2s] skipped/failed control: ${name}=${value}"
+  if amixer -c "${CARD}" cget name="${name}" >/dev/null 2>&1; then
+    set_ctl "${name}" "${value}" || echo "[i2s] failed control: ${name}=${value}"
+  fi
 done
 
 has_source() { pactl list short sources 2>/dev/null | awk -F'\t' '{print $2}' | grep -qx "$1"; }
