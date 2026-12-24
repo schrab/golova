@@ -1265,7 +1265,14 @@ def vad_loop(
             continue
 
         rms = chunk_rms(raw)
-        effective_floor = max(rms_silence_floor, 1.5 * noise_floor)
+        # Hysteresis: STARTING a segment uses the adaptive gate (1.25x the
+        # tracked noise envelope) to block noise false-starts; CONTINUING a
+        # segment uses the low base floor so quiet mid-sentence words are
+        # never treated as silence. With a single 1.5x gate, quiet onsets
+        # were blocked ("must speak loud") and sentences split mid-phrase
+        # (live Dec 25 2026).
+        start_gate = max(rms_silence_floor, 1.25 * noise_floor)
+        effective_floor = rms_silence_floor if is_speaking else start_gate
 
         if rms < effective_floor:
             is_speech = False
