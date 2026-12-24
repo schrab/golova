@@ -183,6 +183,7 @@ def process_utterance(
             if res.get("error"):
                 print(f"STT translate error: {res['error']}")
             if not en_text:
+                print(f"[stt] empty transcript lang=ru dur={duration} error={res.get('error')!r}")
                 return ""
             console.print(f'You (ru->en): "{en_text}"')
             if not is_meaningful(en_text, "ru"):
@@ -206,6 +207,7 @@ def process_utterance(
             if res.get("error"):
                 print(f"STT error: {res['error']}")
             if not text:
+                print(f"[stt] empty transcript lang=en dur={duration} error={res.get('error')!r}")
                 return ""
             console.print(f'You: "{text}"')
             if not is_meaningful(text, "en"):
@@ -415,6 +417,7 @@ def main():
     stt_device, stt_compute = resolve_stt_config()
     enable_tts = os.getenv("ENABLE_TTS", "0").strip().lower() in ("1", "true", "yes", "on")
     enable_presence = os.getenv("ENABLE_PRESENCE", "1").strip().lower() in ("1", "true", "yes", "on")
+    enable_aec = os.getenv("AEC_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
     piper_voice = os.getenv("PIPER_VOICE", "ru_RU-dmitri-medium")
     memory = open_memory_from_env()
 
@@ -426,7 +429,7 @@ def main():
     card, dev, mic_name = result
     hw = f"hw:{card},{dev}"
     mic = MicRecorder(console, chunk_ms=32)
-    if not mic.start(hw, mic_hint=mic_name):
+    if not mic.start(hw, mic_hint=mic_name, echo_cancellation=enable_aec):
         print("Mic start failed")
         sys.exit(1)
 
@@ -462,7 +465,7 @@ def main():
         model="",
         base_url="http://127.0.0.1:8090",
         backend="openai",
-        max_tokens=512,
+        max_tokens=160,
         temperature=0.7,
         timeout=120.0,
         system_prompt=system_prompt,

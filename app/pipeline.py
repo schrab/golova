@@ -581,6 +581,12 @@ class MicRecorder:
                         f"  [yellow]AEC unavailable: {self.aec.last_error}; "
                         "using direct audio[/yellow]"
                     )
+            else:
+                if echo_cancellation:
+                    self.console.print("  [yellow]AEC disabled (raw mic)[/yellow]")
+                else:
+                    PulseAudioAEC(self.pa_source).cleanup_stale()
+                    self.console.print("  AEC: [yellow]off[/yellow] using raw mic source")
             self.console.print(f"  PA source: {self.pa_source.split('.')[-2]}")
         else:
             self.console.print("  [yellow]PA source not found, using ALSA direct[/yellow]")

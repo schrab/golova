@@ -166,7 +166,8 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (0 disables; 1 = one retry, then silent until they speak or leave) |
 | `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables both |
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` mic pause/resume, first chunk after resume, VAD start/end/reject, STT text/empty, filter) |
-| `FACE_MATCH_THRESHOLD` | `0.45` | cosine threshold for matching a face embedding (lowered from 0.5 after a real same-person match scored 0.485 at distance) |
+| `AEC_ENABLED` | `0` | `0` = raw C525 mic (default; software pause already mutes during TTS; stronger/less attenuated at distance); `1` = WebRTC AEC route |
+| `FACE_MATCH_THRESHOLD` | `0.42` | cosine threshold for matching a face embedding (lowered from 0.5 → 0.45 → 0.42 after real same-person matches scored 0.485 and 0.448) |
 | `MIN_FACE_WIDTH_RATIO` | `0.08` | minimum face bbox width / frame width for a presence trigger/greeting |
 | `MATCH_MIN_FACE_WIDTH_RATIO` | `0.15` | minimum face width / frame width before attempting face match/enrollment (small faces greet as unknown, no new row) |
 | `VOICE_MATCH_THRESHOLD` | `0.55` | cosine threshold for matching a voice embedding (real return utterances measured 0.575–0.668; different speakers ~−0.05) |
@@ -275,7 +276,7 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   (dedupe: normalized token overlap >=0.8 updates `last_confirmed`, no duplicate row) and up to 3 most
   recently confirmed facts are appended to the next prompt as `Things you've been told about yourself: ...`
   (<=25 tokens). Set `FACTS_ENABLED=0` to disable extraction and injection.
-- `_trigger`: match face by cosine (threshold 0.45) or create a `persons` row; increment encounter count;
+- `_trigger`: match face by cosine (threshold 0.42) or create a `persons` row; increment encounter count;
   build the person-aware system prompt; greet with the VLM (real frame, manageable tokens), translate to RU
   and speak via Piper while the mic is paused; optionally start async `DescriptionWorker` for a ≤15-word
   look description (non-blocking); mark `name_asked`.

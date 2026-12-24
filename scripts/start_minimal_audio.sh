@@ -20,6 +20,8 @@ export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
 # CUDA Whisper worker is the default; STT_DEVICE=cpu reverts to the CPU path.
 export STT_DEVICE="${STT_DEVICE:-cuda}"
 export STT_COMPUTE="${STT_COMPUTE:-auto}"
+# A2: raw C525 mic is default (software pause already mutes during TTS; AEC over-suppressed quiet/far speech). AEC_ENABLED=1 reverts.
+export AEC_ENABLED="${AEC_ENABLED:-0}"
 # A2: face presence trigger + auto-enrollment (ONNX models in ~/golova/models).
 export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
 export ENABLE_PRESENCE="${ENABLE_PRESENCE:-1}"
@@ -29,7 +31,7 @@ export PRESENCE_POLL_SECS="${PRESENCE_POLL_SECS:-2.5}"
 export SILENT_TIMEOUT_SECS="${SILENT_TIMEOUT_SECS:-12.0}"
 export MAX_FOLLOW_UPS="${MAX_FOLLOW_UPS:-1}"
 export FACTS_ENABLED="${FACTS_ENABLED:-1}"
-export FACE_MATCH_THRESHOLD="${FACE_MATCH_THRESHOLD:-0.45}"
+export FACE_MATCH_THRESHOLD="${FACE_MATCH_THRESHOLD:-0.42}"
 export VOICE_MATCH_THRESHOLD="${VOICE_MATCH_THRESHOLD:-0.55}"
 export VOICE_ENROLL_MIN_DURATION="${VOICE_ENROLL_MIN_DURATION:-1.5}"
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"
