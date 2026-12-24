@@ -165,6 +165,7 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `SILENT_TIMEOUT_SECS` | `12.0` | silence (from last system speech or user utterance) before one re-engagement follow-up |
 | `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (0 disables; 1 = one retry, then silent until they speak or leave) |
 | `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables both |
+| `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` mic pause/resume, first chunk after resume, VAD start/end/reject, STT text/empty, filter) |
 | `FACE_MATCH_THRESHOLD` | `0.5` | cosine threshold for matching a face embedding |
 | `VOICE_MATCH_THRESHOLD` | `0.55` | cosine threshold for matching a voice embedding (real return utterances measured 0.575–0.668; different speakers ~−0.05) |
 | `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance seconds for voice enrollment |
@@ -193,7 +194,7 @@ python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
 python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (20 cases)
-python3 scripts/test_memory.py               # 16 offline memory/persons/facts tests
+python3 scripts/test_memory.py               # 17 offline memory/persons/facts/filter tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
 ```

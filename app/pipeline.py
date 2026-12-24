@@ -19,6 +19,7 @@ Extracts the common infrastructure used by both run_voice_chat.py and
 run_vision_chat.py so each entry point only contains its unique logic.
 """
 
+import os
 import sys
 import time
 import wave
@@ -53,6 +54,12 @@ except Exception:
 # ── Audio constants (fixed by hardware, not user-tunable) ────────
 
 SAMPLE_RATE = 16000
+
+
+def audio_debug(msg: str) -> None:
+    """Boundary diagnostics when AUDIO_DEBUG=1 (mic pause/resume, VAD, STT, filter)."""
+    if os.getenv("AUDIO_DEBUG", "0").strip().lower() in ("1", "true", "yes", "on"):
+        print(f"[audio] {time.monotonic():.3f} {msg}", flush=True)
 SILERO_CHUNK_SAMPLES = 512  # Silero VAD requires exactly 512 samples (32ms) at 16kHz
 CHANNELS = 1
 
@@ -526,6 +533,9 @@ class MicRecorder:
         self.audio_q: queue.Queue[bytes] = queue.Queue()
         self.listening = threading.Event()
         self.listening.set()
+        self._paused_at: Optional[float] = None
+        self._dropped_chunks = 0
+        self._waiting_first_chunk = False
         self.alive = True
         self._proc: Optional[subprocess.Popen] = None
         self._route_lock = threading.RLock()
@@ -734,7 +744,12 @@ class MicRecorder:
                         self.console.print(f"\n  [red]audio capture died: {err}[/red]")
                 break
             if proc is self._proc and self.listening.is_set():
+                if self._waiting_first_chunk:
+                    self._waiting_first_chunk = False
+                    audio_debug("mic first_chunk_after_resume (stream continuous)")
                 self.audio_q.put(raw)
+            elif proc is self._proc:
+                self._dropped_chunks += 1
 
     def flush(self):
         while not self.audio_q.empty():
@@ -745,13 +760,25 @@ class MicRecorder:
 
     def pause(self):
         """Stop queuing audio and drain the buffer."""
+        self._paused_at = time.monotonic()
+        qsize = self.audio_q.qsize()
         self.listening.clear()
         self.flush()
+        audio_debug(f"mic pause q_before={qsize} proc_alive={bool(self._proc and self._proc.poll() is None)}")
 
     def resume(self):
         """Drain any stale audio and resume queuing."""
+        qsize = self.audio_q.qsize()
+        paused_for = (time.monotonic() - self._paused_at) if self._paused_at else 0.0
+        dropped = self._dropped_chunks
         self.flush()
         self.listening.set()
+        self._waiting_first_chunk = True
+        self._dropped_chunks = 0
+        audio_debug(
+            f"mic resume paused_for={paused_for:.2f}s q_before={qsize} dropped_while_paused={dropped} "
+            f"proc_alive={bool(self._proc and self._proc.poll() is None)}"
+        )
 
     def stop(self):
         self.alive = False
@@ -814,6 +841,7 @@ def vad_loop(
                 is_speaking = True
                 speech_start_t = time.monotonic()
                 speech_raw = list(lookback)
+                audio_debug(f"vad speech_start lookback_chunks={len(lookback)} rms={rms:.4f}")
                 sys.stdout.write("  🎤 Listening...\r")
                 sys.stdout.flush()
             speech_raw.append(raw)
@@ -840,12 +868,17 @@ def vad_loop(
 
         dur_s = len(captured) * chunk_ms / 1000
         cap_rms = chunk_rms(b"".join(captured))
+        audio_debug(
+            f"vad speech_end dur={dur_s:.2f}s rms={cap_rms:.4f} chunks={len(captured)} "
+            f"max_rms={max((chunk_rms(c) for c in captured), default=0.0):.4f}"
+        )
 
         sys.stdout.write("                              \r")
         sys.stdout.flush()
         mic.pause()
 
         if dur_s < cfg.min_utterance_secs or cap_rms < cfg.min_utterance_rms:
+            audio_debug(f"vad reject dur={dur_s:.2f}s rms={cap_rms:.4f} floors=({cfg.min_utterance_secs}, {cfg.min_utterance_rms})")
             console.print(f"[dim]  (noise: {dur_s:.1f}s, rms={cap_rms:.4f})[/dim]")
             mic.resume()
             continue

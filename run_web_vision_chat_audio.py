@@ -60,7 +60,7 @@ from app.camera import Camera
 from app.config import VADConfig
 from app.llm import LLM
 from app.memory import MemoryStore, SummaryWorker
-from app.pipeline import SAMPLE_RATE, MicRecorder, load_silero, vad_loop, warmup_stt
+from app.pipeline import SAMPLE_RATE, MicRecorder, audio_debug, load_silero, vad_loop, warmup_stt
 from app.presence import (
     HOST_PERSONA,
     PresenceLoop,
@@ -81,20 +81,23 @@ FILLERS_EN = {"um", "uh", "hmm", "mm", "ah", "oh", "eh", "yeah", "yes", "no", "t
 
 
 def is_meaningful(text: str, lang: str = "en") -> bool:
-    """Drop short filler-only utterances; keep any question."""
+    """Drop filler-only/empty utterances; keep any question or meaningful word."""
     text = (text or "").strip()
     if not text:
         return False
     if "?" in text:
         return True
-    words = [
-        w for w in text.split()
-        if w.strip(".,!;:—-").lower() not in FILLERS_EN
-        and w.strip(".,!;:—-").lower() not in FILLERS_RU
-    ]
-    if lang.startswith("ru"):
-        return len(words) >= 2
-    return len(words) > 2
+    words = []
+    for token in text.split():
+        cleaned = token.strip(".,!;:—-").lower()
+        if not cleaned:
+            continue
+        if cleaned in FILLERS_EN or cleaned in FILLERS_RU:
+            continue
+        words.append(cleaned)
+    # Single non-filler words are meaningful ("Britain", "Stop"); the VAD already
+    # gates duration/RMS and dropped utterances are logged, not silently discarded.
+    return len(words) >= 1
 
 
 def frame_broadcast(cam, broadcaster, fps=10.0):
@@ -176,13 +179,16 @@ def process_utterance(
             en_text = (res.get("text") or "").strip()
             stt_time = time.perf_counter() - t0
             duration = res.get("duration")
+            audio_debug(f"stt(ru) dur={duration} stt_time={stt_time:.2f}s text={en_text!r} error={res.get('error')!r}")
             if res.get("error"):
                 print(f"STT translate error: {res['error']}")
             if not en_text:
                 return ""
             console.print(f'You (ru->en): "{en_text}"')
             if not is_meaningful(en_text, "ru"):
+                print(f"[filter] dropped short/filler lang=ru text={en_text!r}")
                 return ""
+            audio_debug(f"filter keep lang=ru text={en_text!r}")
             broadcaster.send({
                 "type": "transcript",
                 "text": en_text,
@@ -196,13 +202,16 @@ def process_utterance(
             text = (res.get("text") or "").strip()
             stt_time = time.perf_counter() - t0
             duration = res.get("duration")
+            audio_debug(f"stt(en) dur={duration} stt_time={stt_time:.2f}s text={text!r} error={res.get('error')!r}")
             if res.get("error"):
                 print(f"STT error: {res['error']}")
             if not text:
                 return ""
             console.print(f'You: "{text}"')
             if not is_meaningful(text, "en"):
+                print(f"[filter] dropped short/filler lang=en text={text!r}")
                 return ""
+            audio_debug(f"filter keep lang=en text={text!r}")
             broadcaster.send({
                 "type": "transcript",
                 "text": text,
@@ -374,6 +383,7 @@ def process_utterance(
                     tts.speak(answer)
                 except Exception as e:
                     print(f"TTS error: {e}")
+            audio_debug("tts done (returning to main loop for mic.resume)")
             return answer
         finally:
             if pipeline is not None:

@@ -780,6 +780,22 @@ def test_facts_extraction_fallback_and_trigger_gate(tmp):
         mem.close()
 
 
+def test_is_meaningful_filter(_tmp=None):
+    import run_web_vision_chat_audio as chat
+    assert chat.is_meaningful("Britain", "ru")
+    assert chat.is_meaningful("Britain", "en")
+    assert chat.is_meaningful("Stop", "en")
+    assert chat.is_meaningful("Что видишь?", "ru")
+    assert chat.is_meaningful("capital of Great Britain", "ru")
+    assert not chat.is_meaningful("thanks", "en")
+    assert not chat.is_meaningful("thank you", "en")
+    assert not chat.is_meaningful("спасибо", "ru")
+    assert not chat.is_meaningful("yes", "en")
+    assert not chat.is_meaningful("", "ru")
+    assert not chat.is_meaningful("...", "ru")
+    assert not chat.is_meaningful("oh uh", "en")
+
+
 def main():
     tests = [
         ("event_log_persistence", test_event_log_persistence),
@@ -798,6 +814,7 @@ def main():
         ("facts_prompt_injection_and_env_switch", test_facts_prompt_injection_and_env_switch),
         ("process_utterance_facts_extraction", test_process_utterance_facts_extraction),
         ("facts_extraction_fallback_and_trigger_gate", test_facts_extraction_fallback_and_trigger_gate),
+        ("is_meaningful_filter", test_is_meaningful_filter),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_mem_test_") as tmp:
