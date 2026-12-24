@@ -26,10 +26,10 @@ export STT_COMPUTE="${STT_COMPUTE:-auto}"
 # The raw I2S mic + VAD floor already reject TTS echo, so barge-in works without AEC.
 # AEC_ENABLED=1 loads module-echo-cancel (i2s_aec_source); MIC_SOURCE/TTS_SINK follow.
 export AEC_ENABLED="${AEC_ENABLED:-0}"
-# Software mic gain (soft-limited). INMP441 I2S mic needs 20x (raw speech rms ~0.0002-0.0003);
+# Software mic gain (soft-limited). INMP441 I2S mic needs 30x (raw speech rms ~0.0002-0.0003; normal-distance onsets were marginal at 20x);
 # parecord --channels=1 downmixes (L+R)/2 (-6 dB) so the effective left-channel gain is ~10x.
 # tanh limiter protects loud sound. USB webcam fallback can override MIC_GAIN=3.0.
-export MIC_GAIN="${MIC_GAIN:-20.0}"
+export MIC_GAIN="${MIC_GAIN:-30.0}"
 # Thinking filler: low-volume cached "Э-э-э..." mumble played while the VLM thinks.
 export ENABLE_THINKING_FILLER="${ENABLE_THINKING_FILLER:-1}"
 export THINKING_FILLER_VOLUME="${THINKING_FILLER_VOLUME:-0.4}"

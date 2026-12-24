@@ -847,14 +847,17 @@ class MicRecorder:
                     continue
                 now = time.monotonic()
                 stall = now - last
-                nz = getattr(self, "_last_nonzero_ts", None)
-                zstall = (now - nz) if nz is not None else 0.0
-                if stall < 5.0 and zstall < 3.0:
+                # silent-stream check: the reader keeps a rolling max chunk
+                # rms; an orphaned stream never exceeds LSB dither (~3e-5)
+                # while real INMP441 ambient is >=9e-5 with speech >> 1e-3.
+                silent_max = getattr(self, "_rms_window_max", 0.0)
+                healthy_signal = silent_max >= 4e-5
+                if stall < 5.0 and healthy_signal:
                     continue
                 self._last_chunk_ts = now  # avoid restart storms
-                self._last_nonzero_ts = now
-                kind = "no-data" if stall >= 5.0 else "all-zero"
-                audio_debug(f"mic stall ({kind}) stall={stall:.1f}s zero_silence={zstall:.1f}s; restarting capture")
+                self._rms_window_max = 4e-5
+                kind = "no-data" if stall >= 5.0 else "silent-stream"
+                audio_debug(f"mic stall ({kind}) stall={stall:.1f}s rms10s_max={silent_max:.6f}; restarting capture")
                 self.console.print(f"  [yellow]mic stalled {stall:.0f}s; restarting capture[/yellow]")
                 with self._route_lock:
                     self._stop_capture()
@@ -995,6 +998,8 @@ class MicRecorder:
     def _reader(self, proc: subprocess.Popen):
         self._last_chunk_ts = time.monotonic()
         self._last_nonzero_ts = time.monotonic()
+        self._rms_window_max = 0.0
+        self._rms_window_ts = time.monotonic()
         while self.alive and proc.poll() is None:
             raw = proc.stdout.read(self.chunk_bytes)
             if not raw:
@@ -1004,10 +1009,18 @@ class MicRecorder:
                         self.console.print(f"\n  [red]audio capture died: {err}[/red]")
                 break
             self._last_chunk_ts = time.monotonic()
-            # An orphaned PipeWire stream keeps delivering all-zero buffers:
-            # track the last chunk with real (non-zero) audio separately.
-            if max(raw) != 0 or min(raw) != 0:
-                self._last_nonzero_ts = time.monotonic()
+            # An orphaned PipeWire stream keeps delivering silent buffers
+            # (zeros or LSB dither): track the recent max chunk rms.
+            chunk_rms_val = chunk_rms(raw)
+            if chunk_rms_val > getattr(self, "_rms_window_max", 0.0):
+                self._rms_window_max = chunk_rms_val
+            now_r = time.monotonic()
+            if now_r - getattr(self, "_rms_window_ts", now_r) >= 5.0:
+                audio_debug(
+                    f"mic stream rms5s_max={getattr(self, '_rms_window_max', 0.0):.6f}"
+                )
+                self._rms_window_max = 0.0
+                self._rms_window_ts = now_r
             if proc is self._proc and self.listening.is_set():
                 if self._waiting_first_chunk:
                     self._waiting_first_chunk = False

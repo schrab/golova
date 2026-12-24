@@ -866,13 +866,14 @@ def main():
         filler_volume = max(0.35, min(0.45, float(os.getenv("THINKING_FILLER_VOLUME", "0.4"))))
     except ValueError:
         filler_volume = 0.4
-    # INMP441 I2S mic is quiet (~0.0002-0.0003 rms raw): default 20x with tanh soft limiter.
+    # INMP441 I2S mic is quiet (~0.0002-0.0003 rms raw): default 30x with tanh soft limiter
+    # (20x left normal-distance onsets marginal; measured post-gain peaks <=0.03 at 20x).
     # parecord --channels=1 downmixes stereo platform-sound (L+R)/2 (-6 dB); left channel only,
-    # so effective left-channel gain is MIC_GAIN * 0.5 (~10x at 20). USB webcam mic can set MIC_GAIN=3.0.
+    # so effective left-channel gain is MIC_GAIN * 0.5 (~15x at 30). USB webcam mic can set MIC_GAIN=3.0.
     try:
-        mic_gain = max(1.0, float(os.getenv("MIC_GAIN", "20.0")))
+        mic_gain = max(1.0, float(os.getenv("MIC_GAIN", "30.0")))
     except ValueError:
-        mic_gain = 20.0
+        mic_gain = 30.0
     piper_voice = os.getenv("PIPER_VOICE", "ru_RU-dmitri-medium")
     mic_source_env = (os.getenv("MIC_SOURCE", "") or "").strip()
     tts_sink_env = (os.getenv("TTS_SINK", "") or "").strip()
