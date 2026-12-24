@@ -830,11 +830,13 @@ class MicRecorder:
                 "parecord", "-d", source, "--format=s16le",
                 f"--rate={SAMPLE_RATE}", f"--channels={CHANNELS}", "--raw",
             ]
-        plughw = self._hw.replace("hw:", "plughw:")
-        # Native 48 kHz stereo (the APE ignores -r 16000 in practice); the
-        # reader downmixes (L+R)/2 and decimates 3:1 to 16 kHz mono.
+        # Raw hardware capture with true native params (S32_LE 2ch 48k).
+        # plughw "accepts" any requested format/rate and then silently
+        # streams native S32/48k anyway (live Dec 25 2026: -f S16_LE -r 16000
+        # delivered 48 kHz data; the S16 assumption halved+noised every
+        # sample). hw:X,0 fails loudly on unsupported params instead.
         return [
-            "arecord", "-D", plughw, "-f", "S16_LE", "-r", "48000",
+            "arecord", "-D", self._hw, "-f", "S32_LE", "-r", "48000",
             "-c", "2", "-t", "raw",
         ]
 
@@ -1079,7 +1081,20 @@ class MicRecorder:
         self._rms_window_max = 0.0
         self._rms_window_ts = time.monotonic()
         alsa_48k = getattr(self, "_capture_48k_stereo", False)
-        read_n = self.chunk_bytes * 6 if alsa_48k else self.chunk_bytes
+        # S32 stereo: 4 B/sample x 2 ch = 8 B per frame; 1536 frames per
+        # 512-sample 16k output block = 12288 B (= chunk_bytes x 12).
+        read_n = self.chunk_bytes * 12 if alsa_48k else self.chunk_bytes
+        if alsa_48k:
+            # 65-tap Hamming-sinc low-pass (cutoff ~5.3 kHz) for clean 3:1
+            # decimation: the naive 3-tap filter left ~-10 dB of aliasing and
+            # Whisper returned empty transcripts on moderate speech (live
+            # Dec 25 2026). Block-based with overlap so there are no edge
+            # artifacts; blocks stay on a 3-sample-aligned grid.
+            k = np.hamming(65) * np.sinc((np.arange(65) - 32) / 3.0)
+            self._dec_kernel = (k / k.sum()).astype(np.float32)
+            self._mono_buf = np.empty(0, dtype=np.float32)
+            self._dec_block = 24576  # 16 reads x 1536 samples (0.512 s @ 48k)
+            self._dec_overlap = 96    # 3 x kernel half-width; 3-aligned
         while self.alive and proc.poll() is None:
             raw = proc.stdout.read(read_n)
             if not raw:
@@ -1088,38 +1103,64 @@ class MicRecorder:
                     if err:
                         self.console.print(f"\n  [red]audio capture died: {err}[/red]")
                 break
+            emit_chunks = [raw]
             if alsa_48k and len(raw) == read_n:
-                # 6144 B of 48k stereo s16 -> (L+R)/2 -> 3-tap LP -> 3:1
-                # decimation -> 512 samples of 16k mono (1024 B), identical
-                # semantics to the parecord --channels=1 downmix path.
-                x = np.frombuffer(raw, dtype=np.int16).astype(np.float32).reshape(-1, 2)
+                # 48k stereo -> (L+R)/2 -> FIR low-pass -> 3:1 decimation ->
+                # 512-sample 16k mono chunks (same semantics as parecord's
+                # downmix). Blocks are emitted as multiple standard chunks.
+                x = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+                x = x.reshape(-1, 2)
                 mono = x.mean(axis=1)
-                lp = (mono[:-2] + mono[1:-1] + mono[2:]) / 3.0
-                raw = lp[::3].astype(np.int16).tobytes()
-            self._last_chunk_ts = time.monotonic()
-            self._chunk_count = getattr(self, "_chunk_count", 0) + 1
-            # An orphaned PipeWire stream keeps delivering silent buffers
-            # (zeros or LSB dither): track the recent max chunk rms.
-            chunk_rms_val = chunk_rms(raw)
-            if chunk_rms_val > getattr(self, "_rms_window_max", 0.0):
-                self._rms_window_max = chunk_rms_val
-            now_r = time.monotonic()
-            if now_r - getattr(self, "_rms_window_ts", now_r) >= 5.0:
-                audio_debug(
-                    f"mic stream rms5s_max={getattr(self, '_rms_window_max', 0.0):.6f}"
-                )
-                self._rms_window_max = 0.0
-                self._rms_window_ts = now_r
-            if proc is self._proc and self.listening.is_set():
-                if self._waiting_first_chunk:
-                    self._waiting_first_chunk = False
-                    audio_debug(f"mic first_chunk_after_resume gain={self.gain:.1f} (stream continuous)")
-                self.audio_q.put(apply_mic_gain(raw, self.gain))
-            elif proc is self._proc:
-                self._dropped_chunks += 1
-            else:
-                # reader still alive but _proc was replaced/stopped: orphan
-                self._orphan_drops = getattr(self, "_orphan_drops", 0) + 1
+                self._mono_buf = np.concatenate([self._mono_buf, mono])
+                if self._mono_buf.size < self._dec_block:
+                    # accumulate; timestamps/rate stay healthy enough that
+                    # the 5 s stall check never fires (block fills in ~0.5 s)
+                    self._last_chunk_ts = time.monotonic()
+                    self._chunk_count = getattr(self, "_chunk_count", 0) + 1
+                    continue
+                block = self._mono_buf
+                ov = self._dec_overlap
+                y = np.convolve(block, self._dec_kernel, mode="same")
+                core = y[ov:-ov]
+                d = np.clip(core[::3] * 32767.0, -32768, 32767).astype(np.int16)
+                self._mono_buf = block[-(2 * ov):].copy()
+                # split decimated samples into exact 512-sample chunks,
+                # carrying any remainder to the next block
+                self._emit_buf = np.concatenate([
+                    getattr(self, "_emit_buf", np.empty(0, dtype=np.int16)), d
+                ])
+                n_emit = (self._emit_buf.size // 512) * 512
+                emit = self._emit_buf[:n_emit]
+                self._emit_buf = self._emit_buf[n_emit:]
+                emit_chunks = [emit[i:i + 512].tobytes() for i in range(0, n_emit, 512)]
+                if not emit_chunks:
+                    self._last_chunk_ts = time.monotonic()
+                    continue
+            for raw in emit_chunks:
+                self._last_chunk_ts = time.monotonic()
+                self._chunk_count = getattr(self, "_chunk_count", 0) + 1
+                # An orphaned PipeWire stream keeps delivering silent buffers
+                # (zeros or LSB dither): track the recent max chunk rms.
+                chunk_rms_val = chunk_rms(raw)
+                if chunk_rms_val > getattr(self, "_rms_window_max", 0.0):
+                    self._rms_window_max = chunk_rms_val
+                now_r = time.monotonic()
+                if now_r - getattr(self, "_rms_window_ts", now_r) >= 5.0:
+                    audio_debug(
+                        f"mic stream rms5s_max={getattr(self, '_rms_window_max', 0.0):.6f}"
+                    )
+                    self._rms_window_max = 0.0
+                    self._rms_window_ts = now_r
+                if proc is self._proc and self.listening.is_set():
+                    if self._waiting_first_chunk:
+                        self._waiting_first_chunk = False
+                        audio_debug(f"mic first_chunk_after_resume gain={self.gain:.1f} (stream continuous)")
+                    self.audio_q.put(apply_mic_gain(raw, self.gain))
+                elif proc is self._proc:
+                    self._dropped_chunks += 1
+                else:
+                    # reader still alive but _proc was replaced/stopped: orphan
+                    self._orphan_drops = getattr(self, "_orphan_drops", 0) + 1
 
     def flush(self):
         while not self.audio_q.empty():

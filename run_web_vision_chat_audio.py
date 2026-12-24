@@ -301,6 +301,23 @@ def open_memory_from_env():
         return None
 
 
+def _norm_for_stt(audio):
+    """Scale quiet utterances up to a healthy peak before Whisper.
+
+    The INMP441 path delivers normal-distance speech at ~0.003-0.01 post-gain
+    rms; Whisper's greedy decode (beam_size=1) returns empty on the quiet
+    end of that range even though the audio is clean. Gently scale anything
+    below a 0.25 peak up to it. Loud audio is left untouched.
+    """
+    a = np.asarray(audio, dtype=np.float32)
+    if a.size == 0:
+        return a
+    peak = float(np.abs(a).max())
+    if 1e-5 < peak < 0.25:
+        a = a * (0.25 / peak)
+    return a
+
+
 def _iter_llm_stream_cancellable(llm, question, system_prompt, frame, cancel_event, on_thread=None):
     """Yield llm.generate_stream() items while allowing barge-in to abandon a
     blocked generator promptly. The generator runs in a daemon worker; on
@@ -424,7 +441,7 @@ def process_utterance(
         if ru_mode:
             # Single STT pass: Whisper's translate task turns Russian speech into
             # English (shown in the UI/log and sent to the English-only VLM).
-            res = stt.transcribe(audio, sample_rate=SAMPLE_RATE, task="translate")
+            res = stt.transcribe(_norm_for_stt(audio), sample_rate=SAMPLE_RATE, task="translate")
             en_text = (res.get("text") or "").strip()
             stt_time = time.perf_counter() - t0
             duration = res.get("duration")
@@ -439,6 +456,15 @@ def process_utterance(
                     flush=True,
                 )
                 _dump_debug_audio(audio, "stt_empty_ru")
+                if seg_dur >= 1.5 and seg_rms >= 0.0025:
+                    # real speech Whisper could not decode: say so instead of
+                    # looking dead ("not reacting" reports, live Dec 25 2026)
+                    broadcaster.send({
+                        "type": "transcript",
+                        "text": "(не расслышал)",
+                        "unclear": True,
+                        "stt_time": round(stt_time, 2),
+                    })
                 return ""
             console.print(f'You (ru->en): "{en_text}"')
             if not is_meaningful(en_text, "ru"):
@@ -454,7 +480,7 @@ def process_utterance(
             })
             question = en_text
         else:
-            res = stt.transcribe(audio, sample_rate=SAMPLE_RATE)
+            res = stt.transcribe(_norm_for_stt(audio), sample_rate=SAMPLE_RATE)
             text = (res.get("text") or "").strip()
             stt_time = time.perf_counter() - t0
             duration = res.get("duration")
@@ -1138,18 +1164,24 @@ def main():
         audio_debug(f"utterance_rejected dur={dur_s:.2f}s rms={cap_rms:.4f}")
 
     def _vad_worker():
-        try:
-            for segment in vad_loop(
-                mic,
-                console,
-                vad_cfg=vad_cfg,
-                silero=silero_model,
-                on_speech_start=_on_speech_start,
-                on_utterance_rejected=_on_utterance_rejected,
-            ):
-                segment_q.put(segment)
-        except Exception as exc:
-            print(f"VAD worker error: {exc}", flush=True)
+        # A VAD-level exception used to kill the whole service (the main loop
+        # exits when this thread dies). Restart the loop instead; the capture
+        # watchdog keeps the mic side healthy across restarts.
+        while True:
+            try:
+                for segment in vad_loop(
+                    mic,
+                    console,
+                    vad_cfg=vad_cfg,
+                    silero=silero_model,
+                    on_speech_start=_on_speech_start,
+                    on_utterance_rejected=_on_utterance_rejected,
+                ):
+                    segment_q.put(segment)
+                break  # generator finished (mic stopped) -> exit cleanly
+            except Exception as exc:
+                print(f"VAD worker error: {exc}; restarting VAD loop", flush=True)
+                time.sleep(1.0)
 
     vad_thread = threading.Thread(target=_vad_worker, daemon=True, name="vad-worker")
     vad_thread.start()
