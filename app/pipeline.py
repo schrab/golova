@@ -536,6 +536,7 @@ class MicRecorder:
         self._paused_at: Optional[float] = None
         self._dropped_chunks = 0
         self._waiting_first_chunk = False
+        self.speech_active = threading.Event()  # set by vad_loop while a phrase is in progress
         self.alive = True
         self._proc: Optional[subprocess.Popen] = None
         self._route_lock = threading.RLock()
@@ -782,6 +783,7 @@ class MicRecorder:
 
     def stop(self):
         self.alive = False
+        self.speech_active.clear()
         with self._route_lock:
             self._stop_capture()
             if self.aec:
@@ -841,6 +843,7 @@ def vad_loop(
                 is_speaking = True
                 speech_start_t = time.monotonic()
                 speech_raw = list(lookback)
+                mic.speech_active.set()
                 audio_debug(f"vad speech_start lookback_chunks={len(lookback)} rms={rms:.4f}")
                 sys.stdout.write("  🎤 Listening...\r")
                 sys.stdout.flush()
@@ -858,6 +861,7 @@ def vad_loop(
                 continue
 
         is_speaking = False
+        mic.speech_active.clear()
         captured = speech_raw
         speech_raw = []
         silence_count = 0

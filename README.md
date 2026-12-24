@@ -72,7 +72,7 @@ golova/
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
-│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (20 cases)
+│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (22 cases)
 │   └── test_memory.py              # offline memory tests (12 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
@@ -166,7 +166,7 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (0 disables; 1 = one retry, then silent until they speak or leave) |
 | `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables both |
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` mic pause/resume, first chunk after resume, VAD start/end/reject, STT text/empty, filter) |
-| `FACE_MATCH_THRESHOLD` | `0.5` | cosine threshold for matching a face embedding |
+| `FACE_MATCH_THRESHOLD` | `0.45` | cosine threshold for matching a face embedding (lowered from 0.5 after a real same-person match scored 0.485 at distance) |
 | `VOICE_MATCH_THRESHOLD` | `0.55` | cosine threshold for matching a voice embedding (real return utterances measured 0.575–0.668; different speakers ~−0.05) |
 | `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance seconds for voice enrollment |
 | `GOLOVA_MODELS_DIR` | `<repo>/models` | root for A2 ONNX models |
@@ -193,7 +193,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
-python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (20 cases)
+python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (22 cases)
 python3 scripts/test_memory.py               # 17 offline memory/persons/facts/filter tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
@@ -273,7 +273,7 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   (dedupe: normalized token overlap >=0.8 updates `last_confirmed`, no duplicate row) and up to 3 most
   recently confirmed facts are appended to the next prompt as `Things you've been told about yourself: ...`
   (<=25 tokens). Set `FACTS_ENABLED=0` to disable extraction and injection.
-- `_trigger`: match face by cosine (threshold 0.5) or create a `persons` row; increment encounter count;
+- `_trigger`: match face by cosine (threshold 0.45) or create a `persons` row; increment encounter count;
   build the person-aware system prompt; greet with the VLM (real frame, manageable tokens), translate to RU
   and speak via Piper while the mic is paused; optionally start async `DescriptionWorker` for a ≤15-word
   look description (non-blocking); mark `name_asked`.
@@ -283,7 +283,7 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   then tiny VLM fallback when a name attempt or capitalized word after I'm/I am/This is is detected).
   Name/id/description persist across restarts.
 - Duplicate-face guard: when a new face row is created, a nearest-existing match with cosine ≥0.35 is logged
-  as `[presence] possible duplicate face: new #id cosine=… with #old (below 0.5 threshold; review with --persons)`
+  as `[presence] possible duplicate face: new #id cosine=… with #old (below 0.45 threshold; review with --persons)`
   (review-only, no auto-merge).
 - Voice-only match: `find_person_by_voice` default threshold is now **0.55**. Real return utterances from the
   enrolled user scored **0.668** (2.0 s) and **0.575** (1.8 s) against the stored embedding; the 0.6 default

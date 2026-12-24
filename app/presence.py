@@ -489,18 +489,28 @@ class PresenceLoop(threading.Thread):
                 self._log(f"[presence] loop error: {exc}")
             self.stop_event.wait(self.poll_secs)
 
+    def _user_speaking(self) -> bool:
+        ev = getattr(self.mic, "speech_active", None)
+        return bool(ev is not None and ev.is_set())
+
     def _handle_face_present(self, face, frame, now: float) -> None:
         self.last_face_seen = now
         if self.face_present_since is None:
             self.face_present_since = now
         if not self.triggered:
-            if now - self.face_present_since >= self.sustained_secs and not self.pipeline_busy.is_set():
+            if (
+                now - self.face_present_since >= self.sustained_secs
+                and not self.pipeline_busy.is_set()
+                and not self._user_speaking()
+            ):
                 self._trigger(face, frame, now)
                 self.triggered = True
             return
 
         # A2.5: face still present and post-greeting silence reached the timeout.
-        if self.pipeline_busy.is_set():
+        # Never pause the mic while VAD reports an in-progress phrase: a greeting or
+        # follow-up would cut the speaker off mid-utterance.
+        if self.pipeline_busy.is_set() or self._user_speaking():
             return
         with self.runtime_state.lock:
             finished = self.runtime_state.greeting_finished_at

@@ -578,7 +578,7 @@ def main():
     ).start()
 
     # ── Main loop: VAD -> STT -> VLM (-> translation -> TTS) ───
-    vad_cfg = VADConfig()
+    vad_cfg = VADConfig(chunk_ms=32)  # match MicRecorder chunk_ms / Silero 512 samples
     try:
         for segment in vad_loop(mic, console, vad_cfg=vad_cfg, silero=silero_model):
             if pipeline_busy.is_set():

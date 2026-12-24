@@ -70,6 +70,7 @@ class FakeMic:
     def __init__(self):
         self.pauses = 0
         self.resumes = 0
+        self.speech_active = threading.Event()
 
     def pause(self):
         self.pauses += 1
@@ -579,6 +580,49 @@ def test_prompt_strings_no_banned_location_words(tmp):
         mem.close()
 
 
+def test_face_cosine_0485_matches_existing(tmp):
+    import math
+    emb = (0.485, math.sqrt(1.0 - 0.485 ** 2), 0.0, 0.0)
+    c = make_loop(tmp, "p19.db", embedding=emb)
+    mem, loop = c["mem"], c["loop"]
+    try:
+        existing = mem.create_person(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), first_seen=100.0)
+        trigger_greeting(c, FakeClock(1900.0))
+        assert len(mem.list_persons()) == 1, mem.list_persons()
+        assert c["state"].current_person_id == existing
+        assert mem.get_person(existing)["encounter_count"] == 2
+        loop.join_description_workers(timeout=2.0)
+    finally:
+        mem.close()
+
+
+def test_speech_active_blocks_trigger_and_followup(tmp):
+    clock = FakeClock(10000.0)
+    c = make_loop(tmp, "p20.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1)
+    loop, frame, face, mic = c["loop"], c["frame"], c["face"], c["mic"]
+    try:
+        # mid-phrase: do not trigger a greeting
+        mic.speech_active.set()
+        loop._handle_face_present(face, frame, clock.t)
+        clock.advance(3.1)
+        loop._handle_face_present(face, frame, clock.t)
+        assert not loop.triggered and not c["tts"].spoken
+        mic.speech_active.clear()
+        loop._handle_face_present(face, frame, clock.t)
+        assert loop.triggered and len(c["tts"].spoken) == 1
+        loop.join_description_workers(timeout=2.0)
+        # mid-phrase at the silent deadline: do not fire follow-up
+        clock.advance(12.1)
+        mic.speech_active.set()
+        loop._handle_face_present(face, frame, clock.t)
+        assert c["vlm"].follow_up_calls() == [] and c["state"].follow_up_count == 0
+        mic.speech_active.clear()
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1 and c["state"].follow_up_count == 1
+    finally:
+        c["mem"].close()
+
+
 def test_repeated_new_persons_no_thread_leak(tmp):
     db = os.path.join(tmp, "p7.db")
     mem = MemoryStore(db)
@@ -662,6 +706,8 @@ def main():
         test_greeting_variant_rotation_new_person,
         test_return_visit_uses_return_hint,
         test_prompt_strings_no_banned_location_words,
+        test_face_cosine_0485_matches_existing,
+        test_speech_active_blocks_trigger_and_followup,
         test_matched_and_new_person,
         test_near_face_duplicate_logged,
         test_ru_greeting_translation,
