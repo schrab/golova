@@ -44,7 +44,7 @@ import numpy as np
 
 from app.memory import facts_enabled
 from app.pipeline import audio_debug
-from app.recognition import FACE_MATCH_THRESHOLD
+from app.recognition import FACE_MATCH_THRESHOLD, MATCH_MIN_FACE_WIDTH_RATIO
 from app.translate import tr_en2ru_safe
 
 
@@ -425,6 +425,7 @@ class PresenceLoop(threading.Thread):
         silent_timeout_secs: Optional[float] = None,
         max_follow_ups: Optional[int] = None,
         face_threshold: Optional[float] = None,
+        match_min_width_ratio: Optional[float] = None,
         clock=None,
         broadcaster=None,
         log=print,
@@ -449,6 +450,9 @@ class PresenceLoop(threading.Thread):
         self.silent_timeout_secs = SILENT_TIMEOUT_SECS if silent_timeout_secs is None else float(silent_timeout_secs)
         self.max_follow_ups = MAX_FOLLOW_UPS if max_follow_ups is None else int(max_follow_ups)
         self.face_threshold = FACE_MATCH_THRESHOLD if face_threshold is None else float(face_threshold)
+        self.match_min_width_ratio = (
+            MATCH_MIN_FACE_WIDTH_RATIO if match_min_width_ratio is None else float(match_min_width_ratio)
+        )
         self._clock = clock or time.monotonic
         self.broadcaster = broadcaster
         self._log = log
@@ -505,8 +509,7 @@ class PresenceLoop(threading.Thread):
                         f"presence skipped: vad_speaking trigger "
                         f"(sustained={now - self.face_present_since:.1f}s)"
                     )
-                else:
-                    self._trigger(face, frame, now)
+                elif self._trigger(face, frame, now):
                     self.triggered = True
             return
 
@@ -573,24 +576,63 @@ class PresenceLoop(threading.Thread):
                 self._log(f"[presence] (no TTS) {spoken[:160]!r}")
         return response_en, spoken
 
-    def _trigger(self, face, frame, now: float) -> None:
-        if self.pipeline_busy.is_set():
-            return
-        self.pipeline_busy.set()
-        paused_mic = False
+    def _pause_mic_if_quiet(self) -> tuple[bool, bool]:
+        """Atomically check VAD speech state and pause mic; returns (ok, paused)."""
+        if self._user_speaking():
+            return False, False
+        if self.mic is None:
+            return True, False
+        fn = getattr(self.mic, "pause_if_quiet", None)
+        if callable(fn):
+            try:
+                if not fn():
+                    return False, False
+                return True, True
+            except Exception:
+                return True, False
         try:
-            if self.mic is not None:
-                try:
-                    self.mic.pause()
-                    paused_mic = True
-                except Exception:
-                    pass
+            self.mic.pause()
+            return True, True
+        except Exception:
+            return True, False
 
+    def _trigger(self, face, frame, now: float) -> bool:
+        if self.pipeline_busy.is_set():
+            return False
+        if self._user_speaking():
+            audio_debug("presence skipped: vad_speaking trigger (pre-check)")
+            return False
+        self.pipeline_busy.set()
+        ok, paused_mic = self._pause_mic_if_quiet()
+        if not ok:
+            audio_debug("presence skipped: vad_speaking trigger (re-check)")
+            self.pipeline_busy.clear()
+            return False
+        try:
             wall = time.time()
             person_id: Optional[int] = None
             is_new = False
             person = None
-            if self.memory is not None and getattr(face, "embedding", None) is not None:
+            frame_w = None
+            if isinstance(frame, np.ndarray) and frame.ndim >= 2:
+                frame_w = float(frame.shape[1])
+            face_w_ratio = 1.0
+            if frame_w and face_w_ratio:
+                try:
+                    face_w_ratio = float(face.bbox[2]) / frame_w
+                except Exception:
+                    face_w_ratio = 1.0
+            can_match = bool(
+                self.memory is not None
+                and getattr(face, "embedding", None) is not None
+                and face_w_ratio >= self.match_min_width_ratio
+            )
+            if self.memory is not None and face_w_ratio < self.match_min_width_ratio:
+                self._log(
+                    f"[presence] face too small for match/enroll: width={face_w_ratio:.2f} "
+                    f"(<{self.match_min_width_ratio:.2f}); greeting only"
+                )
+            if can_match:
                 try:
                     nearest_id, nearest_score = self.memory.nearest_person_by_face(face.embedding)
                     person_id = (
@@ -634,7 +676,7 @@ class PresenceLoop(threading.Thread):
                 except Exception as exc:
                     self._log(f"[presence] prompt build error: {exc}")
 
-            if is_new:
+            if person_id is None or is_new:
                 greeting_prompt = random.choice(GREETING_VARIANTS)
             else:
                 look = ((person or {}).get("look_description") or "").strip().rstrip(".")
@@ -675,6 +717,7 @@ class PresenceLoop(threading.Thread):
                         self.memory.mark_name_asked(person_id)
                     except Exception as exc:
                         self._log(f"[presence] name_asked update error: {exc}")
+            return True
         finally:
             if paused_mic and self.mic is not None:
                 try:
@@ -691,16 +734,17 @@ class PresenceLoop(threading.Thread):
         """A2.5: one short curious follow-up after post-greeting silence."""
         if self.pipeline_busy.is_set():
             return False
+        if self._user_speaking():
+            audio_debug("presence skipped: vad_speaking follow-up (pre-check)")
+            return False
         self.pipeline_busy.set()
-        paused_mic = False
+        ok, paused_mic = self._pause_mic_if_quiet()
+        if not ok:
+            audio_debug("presence skipped: vad_speaking follow-up (re-check)")
+            self.pipeline_busy.clear()
+            return False
         fired = False
         try:
-            if self.mic is not None:
-                try:
-                    self.mic.pause()
-                    paused_mic = True
-                except Exception:
-                    pass
             with self.runtime_state.lock:
                 person_id = self.runtime_state.current_person_id
                 self.runtime_state.conversation_active = True

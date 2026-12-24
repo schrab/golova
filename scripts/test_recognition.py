@@ -83,12 +83,13 @@ def test_pick_best():
     edge_large = Face(bbox=(0.0, 0.0, 110.0, 110.0), score=0.95, embedding=emb)
     corner_small = Face(bbox=(600.0, 440.0, 30.0, 30.0), score=0.99, embedding=emb)
     low_score = Face(bbox=(270.0, 160.0, 100.0, 100.0), score=0.2, embedding=emb)
-    small_center = Face(bbox=(275.0, 195.0, 90.0, 90.0), score=0.99, embedding=emb)  # 14.1% width < 15%
+    small_center = Face(bbox=(275.0, 195.0, 90.0, 90.0), score=0.99, embedding=emb)  # 14.1% width
+    tiny_center = Face(bbox=(300.0, 220.0, 50.0, 50.0), score=0.99, embedding=emb)  # 7.8% width < 8%
     best = fr.pick_best([edge_large, corner_small, low_score, center_large], shape)
     assert best is center_large
-    # Face-size gate: 15% width (96 px at 640) rejects distance-quality embeddings.
-    assert fr.pick_best([small_center], shape) is None
-    assert fr.pick_best([corner_small, low_score], shape) is None
+    # Trigger gate is 8% width: 90px (14.1%) can greet; 50px (7.8%) is ignored.
+    assert fr.pick_best([small_center], shape) is small_center
+    assert fr.pick_best([tiny_center, corner_small, low_score], shape) is None
     assert fr.pick_best([], shape) is None
     assert fr.pick_best([Face(bbox=(270.0, 160.0, 100.0, 100.0), score=0.9, embedding=None)], shape) is None
 

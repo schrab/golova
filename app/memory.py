@@ -939,12 +939,13 @@ def _cli() -> int:
                 else:
                     print("Pass --yes to delete all memory (events, summaries, persons).")
                 return 1
+            backup_path = mem.backup(mem.db_path + ".pre-purge.bak")
             if args.unnamed:
                 n = mem.purge_unnamed()
-                print(f"Purged {n} unnamed person(s) and their events.")
+                print(f"Purged {n} unnamed person(s) and their events; backup: {backup_path}")
             else:
                 mem.purge()
-                print("Memory purged.")
+                print(f"Memory purged; backup: {backup_path}")
         if args.facts_add is not None:
             fid = mem.add_fact(args.facts_add)
             if fid:
@@ -966,8 +967,9 @@ def _cli() -> int:
             if not args.yes:
                 print("Pass --yes to delete all facts.")
                 return 1
+            backup_path = mem.backup(mem.db_path + ".pre-purge.bak")
             n = mem.purge_facts()
-            print(f"Purged {n} fact(s).")
+            print(f"Purged {n} fact(s); backup: {backup_path}")
         if args.facts:
             facts = mem.list_facts()
             if not facts:

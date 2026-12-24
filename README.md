@@ -72,7 +72,7 @@ golova/
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
-│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (22 cases)
+│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (23 cases)
 │   └── test_memory.py              # offline memory tests (12 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
@@ -167,7 +167,8 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables both |
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` mic pause/resume, first chunk after resume, VAD start/end/reject, STT text/empty, filter) |
 | `FACE_MATCH_THRESHOLD` | `0.45` | cosine threshold for matching a face embedding (lowered from 0.5 after a real same-person match scored 0.485 at distance) |
-| `MIN_FACE_WIDTH_RATIO` | `0.15` | minimum face bbox width as a fraction of frame width for match/enrollment (was 0.08) |
+| `MIN_FACE_WIDTH_RATIO` | `0.08` | minimum face bbox width / frame width for a presence trigger/greeting |
+| `MATCH_MIN_FACE_WIDTH_RATIO` | `0.15` | minimum face width / frame width before attempting face match/enrollment (small faces greet as unknown, no new row) |
 | `VOICE_MATCH_THRESHOLD` | `0.55` | cosine threshold for matching a voice embedding (real return utterances measured 0.575–0.668; different speakers ~−0.05) |
 | `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance seconds for voice enrollment |
 | `GOLOVA_MODELS_DIR` | `<repo>/models` | root for A2 ONNX models |
@@ -194,7 +195,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
-python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (22 cases)
+python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (23 cases)
 python3 scripts/test_memory.py               # 18 offline memory/persons/facts/filter/merge tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
@@ -255,7 +256,7 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
 
 `app/presence.py` runs a `PresenceLoop` thread (env-gated, default on):
 
-- Poll every 2.5 s, pick the largest/most-central face (min width **15%** of frame via `MIN_FACE_WIDTH_RATIO`, score ≥0.5). Faces below 15% are skipped by `pick_best` (no match/enrollment until closer) — avoids low-quality embeddings at distance.
+- Poll every 2.5 s, pick the largest/most-central face (trigger gate min width **8%** of frame via `MIN_FACE_WIDTH_RATIO`, score ≥0.5). A face at 8–15% width still gets a greeting (unknown, variant prompt) but **match/enrollment is skipped until bbox width ≥15%** (`MATCH_MIN_FACE_WIDTH_RATIO`) — preserves distant greetings without enrolling low-quality embeddings; logs `face too small for match/enroll …; greeting only`.
 - Sustained face ≥3 s (and pipeline not busy) triggers exactly one greeting; a face that stays in view does
   not re-trigger. Face absent ≥5 s resets the loop and clears `RuntimeState.current_person_id`.
 - **Greeting variants:** each new person gets one of 3 user-prompt variants (look-focused / space-focused /

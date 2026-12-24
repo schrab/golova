@@ -75,6 +75,12 @@ class FakeMic:
     def pause(self):
         self.pauses += 1
 
+    def pause_if_quiet(self):
+        if self.speech_active.is_set():
+            return False
+        self.pauses += 1
+        return True
+
     def resume(self):
         self.resumes += 1
 
@@ -626,6 +632,33 @@ def test_speech_active_blocks_trigger_and_followup(tmp):
         c["mem"].close()
 
 
+def test_small_face_greets_without_match_or_enroll(tmp):
+    clock = FakeClock(11000.0)
+    c = make_loop(tmp, "p21.db", clock=clock)
+    loop, mem, frame, face = c["loop"], c["mem"], c["frame"], c["face"]
+    try:
+        # 70 px at 640 = 10.9%: above 8% trigger gate, below 15% match/enroll gate.
+        face.bbox = (280.0, 180.0, 70.0, 90.0)
+        trigger_greeting(c, clock)
+        assert loop.triggered and len(c["tts"].spoken) == 1
+        assert mem.list_persons() == []
+        assert c["state"].current_person_id is None
+        greet = c["vlm"].greeting_calls()[0]
+        assert greet["prompt"] in GREETING_VARIANTS
+        assert "face too small for match/enroll" in "\n".join(c["logs"])
+        # Step closer (140 px = 21.9% >= 15%) and reset presence: now matched/enrolled.
+        face.bbox = (250.0, 140.0, 140.0, 160.0)
+        loop.triggered = False
+        loop.face_present_since = None
+        clock.advance(20.0)
+        trigger_greeting(c, clock)
+        assert len(mem.list_persons()) == 1
+        assert c["state"].current_person_id == mem.list_persons()[0]["id"]
+        loop.join_description_workers(timeout=2.0)
+    finally:
+        mem.close()
+
+
 def test_repeated_new_persons_no_thread_leak(tmp):
     db = os.path.join(tmp, "p7.db")
     mem = MemoryStore(db)
@@ -711,6 +744,7 @@ def main():
         test_prompt_strings_no_banned_location_words,
         test_face_cosine_0485_matches_existing,
         test_speech_active_blocks_trigger_and_followup,
+        test_small_face_greets_without_match_or_enroll,
         test_matched_and_new_person,
         test_near_face_duplicate_logged,
         test_ru_greeting_translation,

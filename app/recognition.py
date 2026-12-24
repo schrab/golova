@@ -25,7 +25,8 @@ import numpy as np
 
 FACE_MATCH_THRESHOLD = float(os.getenv("FACE_MATCH_THRESHOLD", "0.45"))
 VOICE_MATCH_THRESHOLD = float(os.getenv("VOICE_MATCH_THRESHOLD", "0.55"))
-MIN_FACE_WIDTH_RATIO = float(os.getenv("MIN_FACE_WIDTH_RATIO", "0.15"))
+MIN_FACE_WIDTH_RATIO = float(os.getenv("MIN_FACE_WIDTH_RATIO", "0.08"))  # trigger/greeting gate
+MATCH_MIN_FACE_WIDTH_RATIO = float(os.getenv("MATCH_MIN_FACE_WIDTH_RATIO", "0.15"))  # match/enroll gate
 
 DETECTOR_SCORE_THRESHOLD = 0.5
 DETECTOR_NMS_IOU = 0.3
