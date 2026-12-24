@@ -1,6 +1,8 @@
 #!/bin/bash
 # Route the Jetson Orin Nano 40-pin I2S2 bus (MAX98357A/INMP441 or UDA1334A) to APE ADMAIF1
-# and expose PipeWire/PulseAudio nodes i2s_mic and i2s_out (falls back cleanly if card is busy).
+# and select the PipeWire/PulseAudio output/input nodes. On JetPack 7.2 PipeWire already
+# owns the APE card as platform-sound, so the script prefers those nodes and only falls back
+# to module-alsa-source/sink (i2s_mic/i2s_out) if platform-sound is absent.
 # Requires the 4-pin I2S2 DT overlay: header pins 12/35/38/40 -> function i2s2.
 set -e
 CARD="${I2S_CARD:-APE}"
@@ -34,16 +36,28 @@ done
 
 has_source() { pactl list short sources 2>/dev/null | awk -F'\t' '{print $2}' | grep -qx "$1"; }
 has_sink() { pactl list short sinks 2>/dev/null | awk -F'\t' '{print $2}' | grep -qx "$1"; }
+PS_SRC=$(pactl list short sources 2>/dev/null | awk -F'\t' '$2 ~ /^alsa_input\.platform-sound/ {print $2; exit}')
+PS_SINK=$(pactl list short sinks 2>/dev/null | awk -F'\t' '$2 ~ /^alsa_output\.platform-sound/ {print $2; exit}')
 
-if ! has_source i2s_mic; then
+if has_source i2s_mic; then
+  echo "[i2s] source: i2s_mic"
+elif [ -n "${PS_SRC}" ]; then
+  echo "[i2s] source: ${PS_SRC} (existing APE platform-sound input; routed to I2S2)"
+  pactl set-default-source "${PS_SRC}" || true
+else
   mod=$(pactl load-module module-alsa-source device="hw:${CARD},0" source_name=i2s_mic 2>/dev/null || true)
-  if [ -n "${mod}" ]; then echo "[i2s] loaded source i2s_mic (module ${mod})"; else echo "[i2s] module-alsa-source failed (card busy?); using existing platform-sound source"; fi
+  if [ -n "${mod}" ]; then echo "[i2s] loaded source i2s_mic (module ${mod})"; pactl set-default-source i2s_mic || true; else echo "[i2s] module-alsa-source failed; no input node selected"; fi
 fi
-if ! has_sink i2s_out; then
+
+if has_sink i2s_out; then
+  echo "[i2s] sink: i2s_out"
+  pactl set-default-sink i2s_out || true
+elif [ -n "${PS_SINK}" ]; then
+  echo "[i2s] sink: ${PS_SINK} (existing APE platform-sound output; routed to I2S2)"
+  pactl set-default-sink "${PS_SINK}" || true
+else
   mod=$(pactl load-module module-alsa-sink device="hw:${CARD},0" sink_name=i2s_out 2>/dev/null || true)
-  if [ -n "${mod}" ]; then echo "[i2s] loaded sink i2s_out (module ${mod})"; else echo "[i2s] module-alsa-sink failed (card busy?); using existing platform-sound sink"; fi
+  if [ -n "${mod}" ]; then echo "[i2s] loaded sink i2s_out (module ${mod})"; pactl set-default-sink i2s_out || true; else echo "[i2s] module-alsa-sink failed; no output node selected"; fi
 fi
-if has_source i2s_mic; then pactl set-default-source i2s_mic; echo "[i2s] default source: i2s_mic"; fi
-if has_sink i2s_out; then pactl set-default-sink i2s_out; echo "[i2s] default sink: i2s_out"; fi
 echo "[i2s] active source: $(pactl get-default-source 2>/dev/null || echo unknown)"
 echo "[i2s] active sink:   $(pactl get-default-sink 2>/dev/null || echo unknown)"

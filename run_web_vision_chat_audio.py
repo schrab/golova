@@ -168,6 +168,22 @@ def _pactl_sink_descriptions() -> dict:
     return out
 
 
+def _i2s2_overlay_active() -> bool:
+    """True when the 4-pin I2S2 header pinmux overlay (incl. pin 38) is applied."""
+    return os.path.exists(
+        "/proc/device-tree/bus@0/pinmux@2430000/exp-header-pinmux/hdr40-pin38"
+    )
+
+
+def _ui_speaker_label(sink_id: str, default_label: str) -> str:
+    """Show the APE platform-sound sink as the 40-pin I2S2 DAC when routed there."""
+    if _i2s2_overlay_active() and (
+        "platform-sound" in sink_id or sink_id == "i2s_out"
+    ):
+        return "I2S2 40-pin mono DAC (MAX98357A)"
+    return default_label
+
+
 def _speaker_state_for_ui(mic, tts) -> dict:
     """Speaker selector state: real descriptions, or always at least one output entry."""
     try:
@@ -180,8 +196,9 @@ def _speaker_state_for_ui(mic, tts) -> dict:
         enriched = []
         for sp in speakers:
             item = dict(sp)
-            if item.get("id") in desc:
-                item["label"] = desc[item["id"]]
+            sid = str(item.get("id") or "")
+            label = desc.get(sid) or item.get("label") or sid
+            item["label"] = _ui_speaker_label(sid, label)
             enriched.append(item)
         state["speakers"] = enriched
         return state
@@ -204,7 +221,7 @@ def _speaker_state_for_ui(mic, tts) -> dict:
         else:
             rid = "default"
             label = "Default output"
-    state["speakers"] = [{"id": rid, "label": label}]
+    state["speakers"] = [{"id": rid, "label": _ui_speaker_label(rid, label)}]
     state["selected"] = rid
     return state
 
