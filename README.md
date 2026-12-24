@@ -135,7 +135,9 @@ appsink drop=true max-buffers=1
 - Verified: `v4l2-ctl --set-fmt-video=width=1280,height=720,pixelformat=RG10 --stream-mmap --stream-count=30 -d /dev/video0`
   streams ~21 fps; live service logs `[camera] opened CSI GStreamer sensor-id=0 capture=1920x1080@30 output=640x360`;
   WS frames are 640×360 JPEG q70 (distinct at 10 fps); presence face detection works on 640×360 (face width
-  ratio 0.13 logged, greeting-only path); offline `scripts/test_camera.py` 5/5.
+  ratio 0.13–0.14 logged, greeting-only path); VLM TTFT parity with `--image-min-tokens 512`: 640×360 1.18–1.21 s
+  / 552 prompt tokens vs 640×480 1.21 s / 565 tokens (both answered "Red" for the red flag); offline
+  `scripts/test_camera.py` 5/5.
 - Revert to old USB webcam: `CAMERA_SOURCE=usb bash ~/start_minimal_audio.sh` (or set `CAMERA_SOURCE=usb` in the launcher env).
 
 ## Requirements
