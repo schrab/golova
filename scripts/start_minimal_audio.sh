@@ -20,11 +20,14 @@ export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
 # CUDA Whisper worker is the default; STT_DEVICE=cpu reverts to the CPU path.
 export STT_DEVICE="${STT_DEVICE:-cuda}"
 export STT_COMPUTE="${STT_COMPUTE:-auto}"
-# A2: raw C525 mic is default (software pause already mutes during TTS; AEC over-suppressed quiet/far speech). AEC_ENABLED=1 reverts.
-export AEC_ENABLED="${AEC_ENABLED:-0}"
-# Software mic gain (soft-limited). INMP441 I2S mic needs `10x (raw speech rms `0.0002-0.0003);
+# Echo cancellation is ON by default: the launcher loads module-echo-cancel around the
+# I2S mic/playback nodes (i2s_aec_source) so TTS echo is removed while the mic stays open
+# for barge-in. AEC_ENABLED=0 reverts to the raw I2S source (no echo cancellation).
+export AEC_ENABLED="${AEC_ENABLED:-1}"
+# Software mic gain (soft-limited). INMP441 I2S mic needs 20x (raw speech rms ~0.0002-0.0003);
+# parecord --channels=1 downmixes (L+R)/2 (-6 dB) so the effective left-channel gain is ~10x.
 # tanh limiter protects loud sound. USB webcam fallback can override MIC_GAIN=3.0.
-export MIC_GAIN="${MIC_GAIN:-10.0}"
+export MIC_GAIN="${MIC_GAIN:-20.0}"
 # Camera: CSI IMX219 via nvarguscamerasrc/GStreamer by default; CAMERA_SOURCE=usb reverts to the V4L2 webcam.
 # Current hardware uses the IMX219-C overlay (physical CAM1); Argus exposes that single sensor as sensor-id=0.
 # 1920x1080@30 (mode 2) -> VIC scales to 640x360 BGRx; Camera captures at 10 fps.
@@ -53,4 +56,140 @@ export I2S_AUDIO="${I2S_AUDIO:-1}"
 if [ "${I2S_AUDIO}" = "1" ]; then
   bash scripts/setup_i2s_audio.sh || echo "[i2s] setup failed; continuing with fallback audio"
 fi
+
+# ── Echo cancellation (i2s_aec_source) + MIC_SOURCE / TTS_SINK ─────────────
+AEC_SOURCE="i2s_aec_source"
+AEC_FALLBACK_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d/99-golova-aec.conf"
+
+pa_sources() { pactl list short sources 2>/dev/null | awk -F'\t' '{print $2}'; }
+pa_sinks()   { pactl list short sinks   2>/dev/null | awk -F'\t' '{print $2}'; }
+
+detect_raw_source() {
+  local src
+  src=$(pa_sources | grep -E '^alsa_input\.platform-sound' | head -n1)
+  [ -z "$src" ] && src=$(pa_sources | grep -E '^i2s_mic$' | head -n1)
+  [ -z "$src" ] && src=$(pactl get-default-source 2>/dev/null | head -n1)
+  case "$src" in i2s_aec_source|*echo-cancel*) src="" ;; esac
+  echo "$src"
+}
+detect_raw_sink() {
+  local sink
+  sink=$(pa_sinks | grep -E '^alsa_output\.platform-sound' | head -n1)
+  [ -z "$sink" ] && sink=$(pa_sinks | grep -E '^i2s_out$' | head -n1)
+  [ -z "$sink" ] && sink=$(pactl get-default-sink 2>/dev/null | head -n1)
+  case "$sink" in *echo-cancel*) sink="" ;; esac
+  echo "$sink"
+}
+
+write_pw_aec_fallback() {
+  local src="$1" sink="$2" target_src target_sink
+  target_src="$src"; target_sink="$sink"
+  [ -z "$target_src" ] && target_src="$(pa_sources | grep -v echo-cancel | grep -v i2s_aec_source | head -n1)"
+  [ -z "$target_sink" ] && target_sink="$(pa_sinks | grep -v echo-cancel | head -n1)"
+  mkdir -p "$(dirname "$AEC_FALLBACK_CONF")" 2>/dev/null || return 1
+  cat >"$AEC_FALLBACK_CONF" <<EOF
+# Golova fallback echo-cancel (written because pactl module-echo-cancel failed).
+# Native PipeWire: libpipewire-module-echo-cancel wrapping the I2S mic/sink.
+context.modules = [
+  { name = libpipewire-module-echo-cancel
+    args = {
+      library.name = aec/libspa-aec-webrtc
+      aec.args = "analog_gain_control=0 digital_gain_control=0 noise_suppression=0"
+      capture.props = {
+        node.name = "${AEC_SOURCE}"
+        node.target = "${target_src}"
+        audio.rate = 48000
+        audio.channels = 1
+      }
+      playback.props = {
+        node.name = "i2s_aec_sink"
+        node.target = "${target_sink}"
+        audio.rate = 48000
+        audio.channels = 1
+      }
+    }
+  }
+]
+EOF
+  echo "[aec] fallback native PipeWire config written: $AEC_FALLBACK_CONF"
+  echo "[aec] fallback_config=$AEC_FALLBACK_CONF"
+}
+
+AEC_ACTIVE=0
+RAW_SOURCE=""
+RAW_SINK=""
+if command -v pactl >/dev/null 2>&1; then
+  RAW_SOURCE="$(detect_raw_source)"
+  RAW_SINK="$(detect_raw_sink)"
+fi
+
+if [ "${AEC_ENABLED}" = "1" ]; then
+  if ! command -v pactl >/dev/null 2>&1; then
+    echo "[aec] pactl unavailable; using native PipeWire fallback"
+    write_pw_aec_fallback "$RAW_SOURCE" "$RAW_SINK"
+  elif [ -z "$RAW_SOURCE" ] || [ -z "$RAW_SINK" ]; then
+    echo "[aec] no I2S/PipeWire source or sink detected; using native PipeWire fallback"
+    write_pw_aec_fallback "$RAW_SOURCE" "$RAW_SINK"
+  else
+    # TTS_SINK must be the same physical sink passed as AEC sink_master.
+    if [ -n "${TTS_SINK:-}" ] && [ "${TTS_SINK}" != "$RAW_SINK" ]; then
+      echo "[aec] WARNING: TTS_SINK=${TTS_SINK} != AEC sink_master=${RAW_SINK}; forcing TTS_SINK to the AEC sink_master"
+    fi
+    export TTS_SINK="$RAW_SINK"
+    # Idempotent: reuse a matching loaded module, otherwise unload stale i2s AEC modules and load one.
+    existing_args="$(pactl list short modules 2>/dev/null | awk -F'\t' '$2 == "module-echo-cancel" && $0 ~ /source_name=i2s_aec_source/ {print $3}' | head -n1)"
+    load_mod=1
+    if [ -n "$existing_args" ] && pa_sources | grep -qx "$AEC_SOURCE" \
+       && echo "$existing_args" | grep -q "source_master=${RAW_SOURCE}" \
+       && echo "$existing_args" | grep -q "sink_master=${RAW_SINK}"; then
+      load_mod=0
+      AEC_ACTIVE=1
+      echo "[aec] reusing module-echo-cancel ($AEC_SOURCE -> $RAW_SINK)"
+    else
+      for mid in $(pactl list short modules 2>/dev/null | awk -F'\t' '$2 == "module-echo-cancel" && $0 ~ /source_name=i2s_aec_source/ {print $1}'); do
+        pactl unload-module "$mid" >/dev/null 2>&1 || true
+      done
+    fi
+    if [ "$load_mod" = "1" ]; then
+      mod_id="$(pactl load-module module-echo-cancel \
+        source_name="${AEC_SOURCE}" \
+        source_master="${RAW_SOURCE}" \
+        sink_master="${RAW_SINK}" \
+        aec_method=webrtc \
+        aec_args="analog_gain_control=0 digital_gain_control=0 noise_suppression=0" \
+        rate=48000 channels=1 2>/dev/null || true)"
+      if [ -n "$mod_id" ] && pa_sources | grep -qx "$AEC_SOURCE"; then
+        AEC_ACTIVE=1
+        echo "[aec] loaded module-echo-cancel id=$mod_id source=$AEC_SOURCE source_master=$RAW_SOURCE sink_master=$RAW_SINK"
+      else
+        echo "[aec] pactl module-echo-cancel load failed; using native PipeWire fallback"
+        write_pw_aec_fallback "$RAW_SOURCE" "$RAW_SINK"
+      fi
+    fi
+  fi
+fi
+
+if [ "${AEC_ENABLED}" = "1" ] && [ "$AEC_ACTIVE" = "1" ]; then
+  export MIC_SOURCE="${AEC_SOURCE}"
+  export TTS_SINK="${RAW_SINK}"
+elif [ "${AEC_ENABLED}" = "1" ]; then
+  # AEC fallback config is on disk for the next PipeWire start; capture stays on raw I2S now.
+  export MIC_SOURCE="${RAW_SOURCE:-${MIC_SOURCE:-}}"
+  export TTS_SINK="${RAW_SINK:-${TTS_SINK:-}}"
+  echo "[aec] AEC not active in current PipeWire session; MIC_SOURCE=${MIC_SOURCE:-<auto>} (fallback saved, not persisted at system level)"
+else
+  # AEC_ENABLED=0: export the resolved raw I2S source and unload our AEC module if present.
+  if command -v pactl >/dev/null 2>&1; then
+    for mid in $(pactl list short modules 2>/dev/null | awk -F'\t' '$2 == "module-echo-cancel" && $0 ~ /source_name=i2s_aec_source/ {print $1}'); do
+      pactl unload-module "$mid" >/dev/null 2>&1 || true
+    done
+  fi
+  export MIC_SOURCE="${RAW_SOURCE:-${MIC_SOURCE:-}}"
+  export TTS_SINK="${TTS_SINK:-${RAW_SINK:-}}"
+fi
+if [ -n "${TTS_SINK:-}" ] && [ -n "${RAW_SINK:-}" ] && [ "${TTS_SINK}" != "${RAW_SINK}" ]; then
+  echo "[aec] WARNING: TTS_SINK=${TTS_SINK} does not match I2S playback sink_master=${RAW_SINK}"
+fi
+echo "[audio-env] MIC_GAIN=${MIC_GAIN} AEC_ENABLED=${AEC_ENABLED} MIC_SOURCE=${MIC_SOURCE:-<auto>} TTS_SINK=${TTS_SINK:-<default>}"
+
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"

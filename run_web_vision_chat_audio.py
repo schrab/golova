@@ -118,11 +118,16 @@ def capture_one_frame(cam):
 def resolve_mic_input():
     """Resolve (card, device, mic_hint) for MicRecorder.
 
-    Order: MIC_HINT env (ALSA name or PipeWire source hint) -> i2s_mic
-    PipeWire source (I2S 40-pin mic) -> USB Audio -> any ALSA capture card
-    (APE/platform-sound) with a PipeWire source -> PipeWire default source.
+    Order: MIC_SOURCE env (launcher AEC route: i2s_aec_source when
+    AEC_ENABLED=1, raw I2S source when AEC_ENABLED=0) -> MIC_HINT env
+    (ALSA name or PipeWire source hint) -> i2s_mic PipeWire source (I2S
+    40-pin mic) -> USB Audio -> any ALSA capture card (APE/platform-sound)
+    with a PipeWire source -> PipeWire default source.
     Returns None only when no input exists at all.
     """
+    mic_source = (os.getenv("MIC_SOURCE", "") or "").strip()
+    if mic_source:
+        return 1, 0, mic_source
     hint = (os.getenv("MIC_HINT", "") or "").strip()
     if hint:
         result = find_alsa_device(name_hint=hint)
@@ -587,15 +592,22 @@ def main():
     stt_device, stt_compute = resolve_stt_config()
     enable_tts = os.getenv("ENABLE_TTS", "0").strip().lower() in ("1", "true", "yes", "on")
     enable_presence = os.getenv("ENABLE_PRESENCE", "1").strip().lower() in ("1", "true", "yes", "on")
-    enable_aec = os.getenv("AEC_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
-    # INMP441 I2S mic is quiet (~0.0002-0.0003 rms raw): default 10x with tanh soft limiter.
+    enable_aec = os.getenv("AEC_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
+    # INMP441 I2S mic is quiet (~0.0002-0.0003 rms raw): default 20x with tanh soft limiter.
     # parecord --channels=1 downmixes stereo platform-sound (L+R)/2 (-6 dB); left channel only,
-    # so effective left-channel gain is MIC_GAIN * 0.5 (~5x). USB webcam mic can set MIC_GAIN=3.0.
+    # so effective left-channel gain is MIC_GAIN * 0.5 (~10x at 20). USB webcam mic can set MIC_GAIN=3.0.
     try:
-        mic_gain = max(1.0, float(os.getenv("MIC_GAIN", "10.0")))
+        mic_gain = max(1.0, float(os.getenv("MIC_GAIN", "20.0")))
     except ValueError:
-        mic_gain = 10.0
+        mic_gain = 20.0
     piper_voice = os.getenv("PIPER_VOICE", "ru_RU-dmitri-medium")
+    mic_source_env = (os.getenv("MIC_SOURCE", "") or "").strip()
+    tts_sink_env = (os.getenv("TTS_SINK", "") or "").strip()
+    print(
+        f"[audio] MIC_GAIN={mic_gain} AEC_ENABLED={int(enable_aec)} "
+        f"MIC_SOURCE={mic_source_env or '<auto>'} TTS_SINK={tts_sink_env or '<default>'}",
+        flush=True,
+    )
     memory = open_memory_from_env()
 
     # ── Mic setup ──────────────────────────────────────────────
@@ -607,7 +619,12 @@ def main():
     hw = f"hw:{card},{dev}"
     print(f"Mic input: {hw} ({mic_hint})", flush=True)
     mic = MicRecorder(console, chunk_ms=32, gain=mic_gain)
-    if not mic.start(hw, mic_hint=mic_hint, echo_cancellation=enable_aec):
+    if not mic.start(
+        hw,
+        mic_hint=mic_hint,
+        speaker_hint=tts_sink_env or None,
+        echo_cancellation=False,
+    ):
         print("Mic start failed")
         sys.exit(1)
 

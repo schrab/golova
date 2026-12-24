@@ -28,6 +28,7 @@ import threading
 import queue
 from collections import deque
 from dataclasses import dataclass
+from enum import Enum
 from typing import Callable, Optional, Iterator, Union
 
 import numpy as np
@@ -68,7 +69,7 @@ def apply_mic_gain(raw: bytes, gain: float) -> bytes:
     I2S path gain math: parecord requests --channels=1 from the stereo platform-sound
     source, so PipeWire downmixes (L+R)/2 = -6 dB. The INMP441 is wired L/R->GND
     (left channel, ch1 is zero), so MIC_GAIN=10 gives ~5x effective gain on ch0.
-    Raw INMP441 speech ~0.0002-0.0003 rms -> ~0.002-0.003 rms, peaks ~0.01 (no clipping).
+    Raw INMP441 speech ~0.0002-0.0003 rms -> ~0.004-0.006 rms at MIC_GAIN=20, peaks well below full scale (tanh soft limiter).
     """
     if not raw or gain <= 1.0001:
         return raw
@@ -79,8 +80,8 @@ SILERO_CHUNK_SAMPLES = 512  # Silero VAD requires exactly 512 samples (32ms) at 
 CHANNELS = 1  # parecord --channels=1 on stereo source -> PipeWire (L+R)/2 downmix (-6 dB)
 
 TTS_BREAKS = frozenset('.,;:!?\n')
-AEC_SOURCE_NAME = "reachy_aec_source"
-AEC_SINK_NAME = "reachy_aec_sink"
+AEC_SOURCE_NAME = "i2s_aec_source"
+AEC_SINK_NAME = "i2s_aec_sink"
 
 
 # ── Audio helpers ─────────────────────────────────────────────────
@@ -161,8 +162,11 @@ def list_pa_sinks() -> list[dict[str, str]]:
         sinks = []
         for line in r.stdout.splitlines():
             parts = line.split("\t")
-            if len(parts) >= 2 and not parts[1].startswith("reachy_aec_"):
-                sinks.append({"id": parts[1], "label": _pa_sink_label(parts[1])})
+            if len(parts) >= 2:
+                name = parts[1]
+                if name.startswith(("reachy_aec_", "i2s_aec_")) or "echo-cancel-sink" in name:
+                    continue
+                sinks.append({"id": name, "label": _pa_sink_label(name)})
         return sinks
     except Exception:
         return []
@@ -363,12 +367,15 @@ class PulseAudioAEC:
         args = [
             "pactl", "load-module", "module-echo-cancel",
             "aec_method=webrtc",
+            "aec_args=analog_gain_control=0 digital_gain_control=0 noise_suppression=0",
             f"source_master={self.source_master}",
             f"sink_master={sink_master}",
             f"source_name={self.source_name}",
             f"sink_name={self.sink_name}",
-            "source_properties=device.description=Reachy_AEC_Microphone",
-            "sink_properties=device.description=Reachy_AEC_Speaker",
+            "rate=48000",
+            "channels=1",
+            "source_properties=device.description=Golova_AEC_Microphone",
+            "sink_properties=device.description=Golova_AEC_Speaker",
         ]
         try:
             result = subprocess.run(
@@ -569,14 +576,21 @@ class MicRecorder:
         mic_hint: str,
         speaker_hint: Optional[str] = None,
         echo_cancellation: bool = True,
+        pa_source: Optional[str] = None,
     ) -> bool:
-        """Start recording. Returns True on success."""
+        """Start recording. Returns True on success.
+
+        The launcher owns AEC module loading (i2s_aec_source) and sets
+        MIC_SOURCE/TTS_SINK. When pa_source is the AEC source it is used
+        directly without loading a second module. Legacy echo_cancellation
+        support remains for callers that start MicRecorder directly.
+        """
         subprocess.run(["pkill", "-9", "parecord"], capture_output=True)
         subprocess.run(["pkill", "-9", "arecord"], capture_output=True)
         time.sleep(0.3)
 
         self._hw = hw
-        self.pa_source = find_pa_source(mic_hint)
+        self.pa_source = pa_source or find_pa_source(mic_hint)
         self.speaker_selector = SpeakerSelector(
             preferred_hint=speaker_hint,
             fallback_hint=mic_hint,
@@ -584,12 +598,13 @@ class MicRecorder:
         self.pa_sink = self.speaker_selector.get_sink()
 
         if self.pa_source:
-            if echo_cancellation and self.pa_sink:
+            preloaded_aec = self.pa_source == AEC_SOURCE_NAME
+            if echo_cancellation and self.pa_sink and not preloaded_aec:
                 self.aec = PulseAudioAEC(self.pa_source)
                 if self.aec.start(self.pa_sink):
                     self.console.print(
                         f"  AEC: [green]WebRTC active[/green] "
-                        f"(Reachy mic → {_pa_sink_label(self.pa_sink)})"
+                        f"(i2s mic → {_pa_sink_label(self.pa_sink)})"
                     )
                     self.pa_sink = self.aec.sink_name
                 else:
@@ -597,13 +612,18 @@ class MicRecorder:
                         f"  [yellow]AEC unavailable: {self.aec.last_error}; "
                         "using direct audio[/yellow]"
                     )
+            elif preloaded_aec:
+                self.console.print(
+                    f"  AEC: [green]launcher module[/green] ({self.pa_source} -> {self.pa_sink})"
+                )
             else:
                 if echo_cancellation:
                     self.console.print("  [yellow]AEC disabled (raw mic)[/yellow]")
                 else:
                     PulseAudioAEC(self.pa_source).cleanup_stale()
                     self.console.print("  AEC: [yellow]off[/yellow] using raw mic source")
-            self.console.print(f"  PA source: {self.pa_source.split('.')[-2]}")
+            src_label = self.pa_source.split(".")[-2] if self.pa_source.count(".") >= 2 else self.pa_source
+            self.console.print(f"  PA source: {src_label}")
         else:
             self.console.print("  [yellow]PA source not found, using ALSA direct[/yellow]")
             kill_pulseaudio()
