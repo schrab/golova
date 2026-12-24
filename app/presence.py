@@ -24,6 +24,7 @@ Env overrides (read at import, and overridable per PresenceLoop instance):
   PRESENCE_ABSENT_RESET_SECS=5.0 face-absent reset threshold
   SILENT_TIMEOUT_SECS=12.0       silence before one re-engagement follow-up
   MAX_FOLLOW_UPS=1               follow-up attempts per presence (1 = one retry)
+  PRESENCE_CONVERSATION_HOLD_SECS=20.0  no new greeting this soon after any host/user turn
   FACE_MATCH_THRESHOLD=0.5       cosine face match threshold (recognition.py)
   VOICE_MATCH_THRESHOLD=0.55     cosine voice match threshold (recognition.py)
   VOICE_ENROLL_MIN_DURATION=1.5  min utterance duration for voice enrollment
@@ -67,6 +68,7 @@ SUSTAINED_LOOK_SECS = _env_float("PRESENCE_SUSTAINED_SECS", 3.0)
 FACE_ABSENT_RESET_SECS = _env_float("PRESENCE_ABSENT_RESET_SECS", 5.0)
 SILENT_TIMEOUT_SECS = _env_float("SILENT_TIMEOUT_SECS", 12.0)
 MAX_FOLLOW_UPS = _env_int("MAX_FOLLOW_UPS", 1)
+PRESENCE_CONVERSATION_HOLD_SECS = _env_float("PRESENCE_CONVERSATION_HOLD_SECS", 20.0)
 
 # Host persona (<=80 estimated tokens / 320 chars). No location/exhibition
 # wording: context comes only from conversation/facts. Guarded by tests.
@@ -208,6 +210,8 @@ class RuntimeState:
         self.last_utterance_at: Optional[float] = None
         self.follow_up_count: int = 0
         self.last_greeting_en: Optional[str] = None
+        # Survives face-absent resets: suppresses unsolicited greetings right after a turn.
+        self.last_interaction_at: Optional[float] = None
 
 
 def frame_to_b64(frame, quality: int = 70) -> Optional[str]:
@@ -424,6 +428,7 @@ class PresenceLoop(threading.Thread):
         absent_reset_secs: Optional[float] = None,
         silent_timeout_secs: Optional[float] = None,
         max_follow_ups: Optional[int] = None,
+        conversation_hold_secs: Optional[float] = None,
         face_threshold: Optional[float] = None,
         match_min_width_ratio: Optional[float] = None,
         clock=None,
@@ -449,6 +454,9 @@ class PresenceLoop(threading.Thread):
         self.absent_reset_secs = FACE_ABSENT_RESET_SECS if absent_reset_secs is None else float(absent_reset_secs)
         self.silent_timeout_secs = SILENT_TIMEOUT_SECS if silent_timeout_secs is None else float(silent_timeout_secs)
         self.max_follow_ups = MAX_FOLLOW_UPS if max_follow_ups is None else int(max_follow_ups)
+        self.conversation_hold_secs = (
+            PRESENCE_CONVERSATION_HOLD_SECS if conversation_hold_secs is None else float(conversation_hold_secs)
+        )
         self.face_threshold = FACE_MATCH_THRESHOLD if face_threshold is None else float(face_threshold)
         self.match_min_width_ratio = (
             MATCH_MIN_FACE_WIDTH_RATIO if match_min_width_ratio is None else float(match_min_width_ratio)
@@ -504,10 +512,21 @@ class PresenceLoop(threading.Thread):
             self.face_present_since = now
         if not self.triggered:
             if now - self.face_present_since >= self.sustained_secs and not self.pipeline_busy.is_set():
+                with self.runtime_state.lock:
+                    last_interaction = self.runtime_state.last_interaction_at
+                hold_active = (
+                    last_interaction is not None
+                    and 0 <= (now - last_interaction) < self.conversation_hold_secs
+                )
                 if self._user_speaking():
                     audio_debug(
                         f"presence skipped: vad_speaking trigger "
                         f"(sustained={now - self.face_present_since:.1f}s)"
+                    )
+                elif hold_active:
+                    audio_debug(
+                        f"presence skipped: conversation_hold "
+                        f"({now - last_interaction:.1f}s < {self.conversation_hold_secs:.1f}s)"
                     )
                 elif self._trigger(face, frame, now):
                     self.triggered = True
@@ -728,6 +747,7 @@ class PresenceLoop(threading.Thread):
             with self.runtime_state.lock:
                 self.runtime_state.conversation_active = False
                 self.runtime_state.greeting_finished_at = finished
+                self.runtime_state.last_interaction_at = finished
             self.pipeline_busy.clear()
 
     def _send_follow_up(self, face, frame, now: float, last_greeting: Optional[str]) -> bool:
@@ -784,6 +804,7 @@ class PresenceLoop(threading.Thread):
                 if fired:
                     self.runtime_state.follow_up_count = int(self.runtime_state.follow_up_count or 0) + 1
                     self.runtime_state.greeting_finished_at = finished
+                    self.runtime_state.last_interaction_at = finished
             self.pipeline_busy.clear()
 
     def join_description_workers(self, timeout: Optional[float] = None) -> None:

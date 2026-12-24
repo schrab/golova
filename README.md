@@ -72,7 +72,7 @@ golova/
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
-│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (23 cases)
+│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (24 cases)
 │   └── test_memory.py              # offline memory tests (12 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
@@ -164,6 +164,7 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `PRESENCE_POLL_SECS` | `2.5` | presence camera poll cadence |
 | `SILENT_TIMEOUT_SECS` | `12.0` | silence (from last system speech or user utterance) before one re-engagement follow-up |
 | `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (0 disables; 1 = one retry, then silent until they speak or leave) |
+| `PRESENCE_CONVERSATION_HOLD_SECS` | `20.0` | no new unsolicited presence greeting within this many seconds after any host/user turn (prevents re-greeting right after a response) |
 | `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables both |
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` mic pause/resume, first chunk after resume, VAD start/end/reject, STT text/empty, filter) |
 | `AEC_ENABLED` | `0` | `0` = raw C525 mic (default; software pause already mutes during TTS; stronger/less attenuated at distance); `1` = WebRTC AEC route |
@@ -197,7 +198,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
-python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (23 cases)
+python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (24 cases)
 python3 scripts/test_memory.py               # 19 offline memory/persons/facts/filter/merge/mic-gain tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py

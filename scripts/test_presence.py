@@ -659,6 +659,25 @@ def test_small_face_greets_without_match_or_enroll(tmp):
         mem.close()
 
 
+def test_conversation_hold_blocks_new_greeting(tmp):
+    clock = FakeClock(12000.0)
+    c = make_loop(tmp, "p22.db", clock=clock)
+    loop, state, frame, face = c["loop"], c["state"], c["frame"], c["face"]
+    try:
+        with state.lock:
+            state.last_interaction_at = clock.t
+        loop._handle_face_present(face, frame, clock.t)
+        clock.advance(3.1)
+        loop._handle_face_present(face, frame, clock.t)
+        assert not loop.triggered and not c["tts"].spoken
+        clock.advance(20.0)  # hold expired
+        loop._handle_face_present(face, frame, clock.t)
+        assert loop.triggered and len(c["tts"].spoken) == 1
+        loop.join_description_workers(timeout=2.0)
+    finally:
+        c["mem"].close()
+
+
 def test_repeated_new_persons_no_thread_leak(tmp):
     db = os.path.join(tmp, "p7.db")
     mem = MemoryStore(db)
@@ -745,6 +764,7 @@ def main():
         test_face_cosine_0485_matches_existing,
         test_speech_active_blocks_trigger_and_followup,
         test_small_face_greets_without_match_or_enroll,
+        test_conversation_hold_blocks_new_greeting,
         test_matched_and_new_person,
         test_near_face_duplicate_logged,
         test_ru_greeting_translation,

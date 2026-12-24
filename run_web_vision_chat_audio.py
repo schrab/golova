@@ -114,6 +114,47 @@ def capture_one_frame(cam):
     return frame
 
 
+def _audio_debug_on() -> bool:
+    return os.getenv("AUDIO_DEBUG", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _dump_debug_audio(audio, label: str) -> None:
+    """AUDIO_DEBUG diagnostics: log segment RMS/peak and save a WAV for offline inspection."""
+    if not _audio_debug_on():
+        return
+    try:
+        import wave
+        arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+        rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        d = "/tmp/golova_audio_debug"
+        os.makedirs(d, exist_ok=True)
+        ts = time.strftime("%H%M%S")
+        path = os.path.join(d, f"{ts}_{label}.wav")
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes((np.clip(arr, -1.0, 1.0) * 32767).astype(np.int16).tobytes())
+        print(
+            f"[audio-debug] {label} dur={arr.size / SAMPLE_RATE:.2f}s rms={rms:.4f} "
+            f"peak={peak:.4f} -> {path}",
+            flush=True,
+        )
+    except Exception as e:
+        print(f"[audio-debug] dump error: {e}", flush=True)
+
+
+def _segment_stats(audio) -> tuple:
+    try:
+        arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+        rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        return round(arr.size / SAMPLE_RATE, 2), round(rms, 4), round(peak, 4)
+    except Exception:
+        return 0.0, 0.0, 0.0
+
+
 def open_memory_from_env():
     """Open the SQLite memory store unless disabled via MEMORY_DB=0/off."""
     raw = os.getenv("MEMORY_DB")
@@ -183,7 +224,13 @@ def process_utterance(
             if res.get("error"):
                 print(f"STT translate error: {res['error']}")
             if not en_text:
-                print(f"[stt] empty transcript lang=ru dur={duration} error={res.get('error')!r}")
+                seg_dur, seg_rms, seg_peak = _segment_stats(audio)
+                print(
+                    f"[stt] empty transcript lang=ru dur={duration} err={res.get('error')!r} "
+                    f"audio_dur={seg_dur}s rms={seg_rms} peak={seg_peak}",
+                    flush=True,
+                )
+                _dump_debug_audio(audio, "stt_empty_ru")
                 return ""
             console.print(f'You (ru->en): "{en_text}"')
             if not is_meaningful(en_text, "ru"):
@@ -207,7 +254,13 @@ def process_utterance(
             if res.get("error"):
                 print(f"STT error: {res['error']}")
             if not text:
-                print(f"[stt] empty transcript lang=en dur={duration} error={res.get('error')!r}")
+                seg_dur, seg_rms, seg_peak = _segment_stats(audio)
+                print(
+                    f"[stt] empty transcript lang=en dur={duration} err={res.get('error')!r} "
+                    f"audio_dur={seg_dur}s rms={seg_rms} peak={seg_peak}",
+                    flush=True,
+                )
+                _dump_debug_audio(audio, "stt_empty_en")
                 return ""
             console.print(f'You: "{text}"')
             if not is_meaningful(text, "en"):
@@ -221,6 +274,9 @@ def process_utterance(
                 "duration": res.get("duration"),
             })
             question = text
+
+        if os.getenv("AUDIO_DEBUG_DUMP_ALL", "0").strip().lower() in ("1", "true", "yes", "on"):
+            _dump_debug_audio(audio, "utterance")
 
         # ── A2: voice enrollment for the face-identified visitor ──
         if memory is not None and voice_embedder is not None and person_id is not None:
@@ -394,7 +450,9 @@ def process_utterance(
         if runtime_state is not None:
             try:
                 with runtime_state.lock:
-                    runtime_state.last_utterance_at = time.monotonic()
+                    now_done = time.monotonic()
+                    runtime_state.last_utterance_at = now_done
+                    runtime_state.last_interaction_at = now_done
                     runtime_state.follow_up_count = 0
             except Exception:
                 pass
