@@ -846,6 +846,12 @@ class MicRecorder:
                 if last is None:
                     continue
                 now = time.monotonic()
+                # Grace: a fresh capture stream needs ~1.5-3 s before its
+                # first buffer arrives; never evaluate (let alone restart)
+                # inside that window or we kill every infant stream.
+                started = getattr(self, "_capture_started_ts", None)
+                if started is not None and (now - started) < 8.0:
+                    continue
                 stall = now - last
                 # silent-stream check: the reader keeps a rolling max chunk
                 # rms; an orphaned stream never exceeds LSB dither (~3e-5)
@@ -874,6 +880,7 @@ class MicRecorder:
             time.sleep(0.5)
             if proc.poll() is None:
                 self._proc = proc
+                self._capture_started_ts = time.monotonic()
                 threading.Thread(target=self._reader, args=(proc,), daemon=True).start()
                 if not getattr(self, "_watchdog_started", False):
                     self._watchdog_started = True
