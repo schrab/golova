@@ -416,6 +416,12 @@ def test_persons_schema_and_crud(tmp):
     assert mem.get_person(pid)["voice_embedding"] is None
     assert mem.find_person_by_voice(voice, threshold=0.6) is None
     assert not mem.clear_person_voice_embedding(99999)
+    # clearing a face embedding removes it from face matching so the person re-enrolls on a new camera
+    assert mem.clear_person_face_embedding(pid)
+    assert mem.get_person(pid)["face_embedding"] is None
+    assert mem.find_person_by_face(face, threshold=0.5) is None
+    assert mem.nearest_person_by_face(face)[0] is None
+    assert not mem.clear_person_face_embedding(99999)
 
     # updates and encounter counters
     long_desc = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"

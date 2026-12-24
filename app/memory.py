@@ -545,6 +545,20 @@ class MemoryStore:
             self._db.commit()
             return cur.rowcount > 0
 
+    def clear_person_face_embedding(self, person_id: int) -> bool:
+        """Clear a stored face embedding so the person can re-enroll on the current camera.
+
+        Face embeddings are camera-dependent (sensor, FOV/aspect, resolution, color/noise);
+        a stale cross-camera embedding will not match fresh faces. Clear it and merge a
+        fresh duplicate row (or re-enroll) instead of lowering FACE_MATCH_THRESHOLD.
+        """
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE persons SET face_embedding = NULL WHERE id = ?", (int(person_id),)
+            )
+            self._db.commit()
+            return cur.rowcount > 0
+
     def update_person_name(self, person_id: int, name: str) -> bool:
         clean = " ".join((name or "").split()).strip().strip('"').strip("'").strip()
         if not clean:
@@ -936,6 +950,7 @@ def _cli() -> int:
     ap.add_argument("--facts-purge", action="store_true", help="delete all context facts (requires --yes)")
     ap.add_argument("--merge-person", nargs=2, type=int, metavar=("KEEP", "DROP"), help="merge duplicate person DROP into KEEP (fills only NULL fields, moves events, deletes DROP; requires --yes; writes a .pre-merge.bak backup)")
     ap.add_argument("--clear-voice", nargs="+", type=int, metavar="ID", help="clear stored voice embedding(s) so the person re-enrolls on the current mic (writes a .pre-clear-voice.bak backup)")
+    ap.add_argument("--clear-face", nargs="+", type=int, metavar="ID", help="clear stored face embedding(s) so the person can re-enroll on the current camera (writes a .pre-clear-face.bak backup)")
     ap.add_argument("--yes", action="store_true", help="confirm --purge / --facts-purge")
     ap.add_argument("--events", type=int, default=10, help="show N recent events (0 to skip)")
     args = ap.parse_args()
@@ -981,6 +996,16 @@ def _cli() -> int:
                 cleared = [pid for pid in existing if mem.clear_person_voice_embedding(pid)]
                 if cleared:
                     print(f"Cleared voice embedding(s) for person(s) {', '.join(f'#{i}' for i in cleared)}; backup: {backup_path}")
+            if missing:
+                print(f"No person found for id(s): {', '.join(f'#{i}' for i in missing)}")
+        if args.clear_face:
+            existing = [pid for pid in args.clear_face if mem.get_person(pid) is not None]
+            missing = [pid for pid in args.clear_face if pid not in existing]
+            if existing:
+                backup_path = mem.backup(mem.db_path + ".pre-clear-face.bak")
+                cleared = [pid for pid in existing if mem.clear_person_face_embedding(pid)]
+                if cleared:
+                    print(f"Cleared face embedding(s) for person(s) {', '.join(f'#{i}' for i in cleared)}; backup: {backup_path}")
             if missing:
                 print(f"No person found for id(s): {', '.join(f'#{i}' for i in missing)}")
         if args.facts_purge:
