@@ -1085,13 +1085,20 @@ class MicRecorder:
         # 512-sample 16k output block = 12288 B (= chunk_bytes x 12).
         read_n = self.chunk_bytes * 12 if alsa_48k else self.chunk_bytes
         if alsa_48k:
-            # 65-tap Hamming-sinc low-pass (cutoff ~5.3 kHz) for clean 3:1
-            # decimation: the naive 3-tap filter left ~-10 dB of aliasing and
-            # Whisper returned empty transcripts on moderate speech (live
-            # Dec 25 2026). Block-based with overlap so there are no edge
-            # artifacts; blocks stay on a 3-sample-aligned grid.
-            k = np.hamming(65) * np.sinc((np.arange(65) - 32) / 3.0)
-            self._dec_kernel = (k / k.sum()).astype(np.float32)
+            # 65-tap Hamming band-pass (300-3700 Hz) + 3:1 decimation.
+            # The low-pass-only kernel left room rumble (fan/HVAC, mostly
+            # <300 Hz) at the same level as distant speech, so any
+            # noise-tracking gate sat right on the user's voice ("loses
+            # sensitivity over time", live Dec 25 2026). Standard telephony
+            # high-pass removes the rumble and keeps speech intelligible.
+            taps = np.arange(65) - 32
+            fc1 = 300.0 / 48000.0
+            fc2 = 3700.0 / 48000.0
+            k = 2 * fc2 * np.sinc(2 * fc2 * taps) - 2 * fc1 * np.sinc(2 * fc1 * taps)
+            k = k * np.hamming(65)
+            resp = np.abs(np.fft.rfft(k, 4096))
+            k = k / resp.max()  # unity passband gain
+            self._dec_kernel = k.astype(np.float32)
             self._mono_buf = np.empty(0, dtype=np.float32)
             self._dec_block = 24576  # 16 reads x 1536 samples (0.512 s @ 48k)
             self._dec_overlap = 96    # 3 x kernel half-width; 3-aligned
@@ -1271,7 +1278,11 @@ def vad_loop(
         # never treated as silence. With a single 1.5x gate, quiet onsets
         # were blocked ("must speak loud") and sentences split mid-phrase
         # (live Dec 25 2026).
-        start_gate = max(rms_silence_floor, 1.25 * noise_floor)
+        # hard cap: even if the tracked floor ratchets up, the gate may
+        # never exceed this (normal-distance speech onsets live at
+        # 0.004-0.006 post-gain; the band-pass keeps rumble out so the
+        # floor should stay far below it anyway)
+        start_gate = min(max(rms_silence_floor, 1.25 * noise_floor), 0.0045)
         effective_floor = rms_silence_floor if is_speaking else start_gate
 
         if rms < effective_floor:
