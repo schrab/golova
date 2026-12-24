@@ -188,8 +188,24 @@ python3 scripts/download_models.py     # CT2 opus-mt-en-ru + Piper voice + A2 fa
 sudo cp deploy/cosmos-llama.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now cosmos-llama
 
+### Autostart at boot (systemd, installed Dec 25 2026)
+
+```bash
+# one-time install (already done on the Jetson):
+sudo cp ~/golova/deploy/golova-audio.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable golova-audio
+sudo loginctl enable-linger enochroot   # user PipeWire session at boot without login
+sudo systemctl start golova-audio
+```
+- The unit waits for the user PipeWire session (`pactl`) and Cosmos VLM `:8090/health` before starting, and auto-restarts (Restart=on-failure, 10 s) if the chat exits (boot-order, camera/mic/VLM races).
+- Manage with `sudo systemctl start|stop|restart|status golova-audio`; logs: `tail ~/run_web_vision_chat_audio.log` (unit stdout/err) and `journalctl -u golova-audio`.
+- **Stopping with `pkill` no longer keeps it down** — Restart=on-failure brings it back in 10 s; use `sudo systemctl stop golova-audio` instead.
+- Env overrides (e.g. `ASSISTANT_LANG=en`, `AUDIO_DEBUG=1`) go in a drop-in: `/etc/systemd/system/golova-audio.service.d/override.conf` with `[Service]` + `Environment=...`, then `sudo systemctl daemon-reload && sudo systemctl restart golova-audio`.
+
 # Audio vision chat with Russian support (port 8092)
-setsid nohup bash scripts/start_minimal_audio.sh >> ~/run_web_vision_chat_audio.log 2>&1 < /dev/null &
+
+The chat auto-starts at boot via the `golova-audio.service` systemd unit (see below).
+Manual/dev start: `setsid nohup bash scripts/start_minimal_audio.sh >> ~/run_web_vision_chat_audio.log 2>&1 < /dev/null &` (stop the unit first: `sudo systemctl stop golova-audio`)
 
 # Vision-only chat (port 8091)
 setsid nohup bash scripts/start_minimal_ws.sh > ~/run_web_vision_chat_minimal.log 2>&1 < /dev/null &
@@ -200,11 +216,12 @@ setsid nohup bash scripts/start_minimal_ws.sh > ~/run_web_vision_chat_minimal.lo
 On the Jetson the convenience wrappers `~/start_minimal_audio.sh` and `~/start_minimal_ws.sh`
 exec the scripts in this repo.
 
-Stop (self-safe pkill; plain `pkill -f` can kill the ssh shell):
+Stop (with the systemd unit installed, Restart=on-failure would restart it 10 s later):
 
 ```bash
-pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
+sudo systemctl stop golova-audio    # stays down until start/next boot
 ```
+(legacy self-safe pkill without the unit: `pkill -f "[r]un_web_vision_chat_audio.py --port 8092"`; plain `pkill -f` can kill the ssh shell)
 
 ## Environment variables
 

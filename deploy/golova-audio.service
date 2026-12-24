@@ -1,0 +1,28 @@
+[Unit]
+Description=Golova audio vision chat (Russian sandwich + Piper TTS, web UI :8092)
+Documentation=https://github.com/schrab/golova
+After=network-online.target cosmos-llama.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=enochroot
+Group=enochroot
+# PipeWire/pulseaudio-utils are per-user sockets: linger keeps the user session
+# (and its PipeWire) alive at boot without a login.
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=HOME=/home/enochroot
+WorkingDirectory=/home/enochroot/golova
+# Wait for the user PipeWire session (max 2 min), then the VLM (max 3 min).
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 60); do pactl info >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1'
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:8090/health && exit 0; sleep 2; done; exit 1'
+ExecStart=/home/enochroot/start_minimal_audio.sh
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=25
+StandardOutput=append:/home/enochroot/run_web_vision_chat_audio.log
+StandardError=append:/home/enochroot/run_web_vision_chat_audio.log
+
+[Install]
+WantedBy=multi-user.target

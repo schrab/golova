@@ -436,14 +436,20 @@ exec python3 run_web_vision_chat_audio.py --port 8092 "$@"
 ```
 
 ### Start / restart
+
+The chat runs as the `golova-audio.service` systemd unit (installed Dec 25 2026; auto-starts at boot after the user PipeWire session and Cosmos :8090 are up; Restart=on-failure):
 ```bash
-# stop (self-safe pattern; plain pkill -f can kill the ssh shell itself)
-pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
-# start
+sudo systemctl status|start|stop|restart golova-audio
+sudo systemctl stop golova-audio      # pkill alone no longer keeps it down (auto-restart in 10 s)
+tail -20 ~/run_web_vision_chat_audio.log; journalctl -u golova-audio
+```
+One-time install: `sudo cp ~/golova/deploy/golova-audio.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable golova-audio && sudo loginctl enable-linger enochroot`. Env overrides via `/etc/systemd/system/golova-audio.service.d/override.conf` (`[Service]` + `Environment=AUDIO_DEBUG=1` etc.).
+
+Legacy manual/dev start (stop the unit first):
+```bash
 setsid nohup bash ~/start_minimal_audio.sh >> ~/run_web_vision_chat_audio.log 2>&1 < /dev/null &
 # startup takes ~8-12 s (STT load + translate warmup + Piper load)
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8092/   # -> 200
-tail -20 ~/run_web_vision_chat_audio.log
 ```
 
 ### Environment variables (config surface)
