@@ -1243,6 +1243,14 @@ def vad_loop(
 
     silero_thresh = cfg.silero_threshold
     rms_silence_floor = min(0.002, cfg.min_utterance_rms)
+    # Adaptive noise floor (EMA of non-speech chunk rms). At MIC_GAIN=30 the
+    # room ambient (~0.003-0.005 post-gain) sits above the fixed floor, so
+    # Silero was consulted on every noise chunk and periodically classified
+    # fan/room noise as speech: false "не расслышал" triggers plus speech
+    # segments glued together by noise bridges (8+ s mega-segments that STT
+    # could not transcribe -- the "deaf until I speak directly" effect, live
+    # Dec 25 2026). Gate at 1.5x the tracked envelope before Silero.
+    noise_floor = rms_silence_floor
 
     lookback: deque[bytes] = deque(maxlen=lookback_chunks)
     speech_raw: list[bytes] = []
@@ -1257,11 +1265,18 @@ def vad_loop(
             continue
 
         rms = chunk_rms(raw)
+        effective_floor = max(rms_silence_floor, 1.5 * noise_floor)
 
-        if rms < rms_silence_floor:
+        if rms < effective_floor:
             is_speech = False
+            if not is_speaking:
+                # quiet chunk: fold into the adaptive noise envelope
+                noise_floor = 0.98 * noise_floor + 0.02 * max(rms, rms_silence_floor)
         else:
             is_speech = silero(raw) > silero_thresh
+            if not is_speech and not is_speaking:
+                # above the floor but Silero says not speech: it is noise
+                noise_floor = 0.9 * noise_floor + 0.1 * rms
 
         if is_speech:
             silence_count = 0
