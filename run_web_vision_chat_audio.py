@@ -859,7 +859,7 @@ def main():
     stt_device, stt_compute = resolve_stt_config()
     enable_tts = os.getenv("ENABLE_TTS", "0").strip().lower() in ("1", "true", "yes", "on")
     enable_presence = os.getenv("ENABLE_PRESENCE", "1").strip().lower() in ("1", "true", "yes", "on")
-    enable_aec = os.getenv("AEC_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
+    enable_aec = os.getenv("AEC_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
     enable_thinking_filler = os.getenv("ENABLE_THINKING_FILLER", "1").strip().lower() in ("1", "true", "yes", "on")
     barge_in_enabled = os.getenv("BARGE_IN_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
     try:

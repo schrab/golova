@@ -76,7 +76,7 @@ def test_thinking_filler_cache_and_volume(tmp):
         sr = wf.getframerate()
         frames = wf.getnframes()
         data = np.frombuffer(wf.readframes(frames), dtype=np.int16)
-    assert abs(frames / sr - 2.0) < 0.05, frames / sr
+    assert abs(frames / sr - 30.0) < 0.5, frames / sr  # one long ~30 s take, not a 2 s loop
     peak = np.abs(data.astype(np.float32) / 32768.0).max()
     assert 0.30 <= peak <= 0.45, peak  # scaled by THINKING_FILLER_VOLUME ~0.4
     # Same voice/volume/text -> cached, no new synthesis.

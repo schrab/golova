@@ -20,10 +20,12 @@ export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
 # CUDA Whisper worker is the default; STT_DEVICE=cpu reverts to the CPU path.
 export STT_DEVICE="${STT_DEVICE:-cuda}"
 export STT_COMPUTE="${STT_COMPUTE:-auto}"
-# Echo cancellation is ON by default: the launcher loads module-echo-cancel around the
-# I2S mic/playback nodes (i2s_aec_source) so TTS echo is removed while the mic stays open
-# for barge-in. AEC_ENABLED=0 reverts to the raw I2S source (no echo cancellation).
-export AEC_ENABLED="${AEC_ENABLED:-1}"
+# Echo cancellation is OFF by default: the pipewire-pulse webrtc module-echo-cancel was
+# heard to distort I2S2 playback on this hardware (3x distorted vs 3x clean A/B; the digital
+# sink stream is bit-identical, so the artifact is at the APE/I2S2 controller level).
+# The raw I2S mic + VAD floor already reject TTS echo, so barge-in works without AEC.
+# AEC_ENABLED=1 loads module-echo-cancel (i2s_aec_source); MIC_SOURCE/TTS_SINK follow.
+export AEC_ENABLED="${AEC_ENABLED:-0}"
 # Software mic gain (soft-limited). INMP441 I2S mic needs 20x (raw speech rms ~0.0002-0.0003);
 # parecord --channels=1 downmixes (L+R)/2 (-6 dB) so the effective left-channel gain is ~10x.
 # tanh limiter protects loud sound. USB webcam fallback can override MIC_GAIN=3.0.

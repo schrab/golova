@@ -20,8 +20,10 @@ from typing import Optional
 
 import numpy as np
 
-DEFAULT_FILLER_TEXT = "Э-э-э-э-э-э-э-э-э"
-DEFAULT_TARGET_SECS = 2.0
+DEFAULT_FILLER_TEXT = "Эээээээээээээээээээээээээ"
+# One long take (tiled to ~30 s) so the paplay loop-restart gap (~0.1 s)
+# essentially never happens during a THINKING window; no per-loop fades.
+DEFAULT_TARGET_SECS = 30.0
 DEFAULT_VOLUME = 0.4
 
 
@@ -54,6 +56,84 @@ def _fade(samples: np.ndarray, sr: int, ms: float = 20.0) -> np.ndarray:
     return out
 
 
+def _shorttime_env(arr, sr, win_ms=50.0, hop_ms=10.0):
+    win = max(1, int(sr * win_ms / 1000.0))
+    hop = max(1, int(sr * hop_ms / 1000.0))
+    n = max(1, (len(arr) - win) // hop + 1)
+    env = np.sqrt(np.array([(arr[i * hop:i * hop + win] ** 2).mean() for i in range(n)]) + 1e-12)
+    return env.astype(np.float32)
+
+
+def _estimate_pitch(arr, sr, lo_hz=70.0, hi_hz=300.0):
+    seg = arr[len(arr) // 4: len(arr) // 4 + min(len(arr) // 2, int(0.3 * sr))]
+    if seg.size < int(sr * 0.05):
+        return max(1, int(sr / 120.0))
+    seg = seg - seg.mean()
+    ac = np.correlate(seg, seg, "full")[len(seg) - 1:]
+    lo = max(1, int(sr / hi_hz))
+    hi = min(len(ac) - 1, int(sr / lo_hz))
+    if hi <= lo:
+        return max(1, int(sr / 120.0))
+    lag = lo + int(np.argmax(ac[lo:hi]))
+    return max(1, lag)
+
+
+def _solid_loop(arr, sr, target):
+    """Extend one synthesis into a ~target-length sustained vowel.
+
+    Picks the steadiest ~1 s window of the take (minimal short-time envelope
+    variance), then loop-extends it with a pitch-aligned linear crossfade
+    (integer number of glottal periods on both the loop length and the fade),
+    so the result is one continuous vowel: no per-tile attack/decay wobble,
+    no seam click. Falls back to plain tiling for very short/unvoiced takes.
+    """
+    arr = np.asarray(arr, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return arr
+    peak = float(np.abs(arr).max())
+    if peak < 1e-4:
+        if arr.size < target:
+            arr = np.tile(arr, int(np.ceil(target / max(1, arr.size))))
+        return arr[:target].copy()
+    env = _shorttime_env(arr, sr)
+    mask = env > 0.05 * float(env.max())
+    w = max(2, int(100.0 / 10.0))  # ~1 s in 10 ms blocks
+    best_i, best_score = None, None
+    for i in range(0, max(1, len(env) - w)):
+        if not mask[i:i + w].all():
+            continue
+        e = env[i:i + w]
+        m = float(e.mean())
+        score = float(e.var()) / (m * m + 1e-12)
+        if best_score is None or score < best_score:
+            best_score, best_i = score, i
+    if best_i is None:
+        best_i = int(np.argmax(env))
+        w = min(w, len(env) - best_i)
+    start = best_i * max(1, int(sr * 0.01))
+    seg = arr[start:start + int(w * 0.01 * sr)]
+    if seg.size < int(0.25 * sr):
+        seg = arr[start:start + max(int(0.25 * sr), seg.size)]
+    if seg.size < int(0.2 * sr):
+        if arr.size < target:
+            arr = np.tile(arr, int(np.ceil(target / max(1, arr.size))))
+        return arr[:target].copy()
+    seg = seg.copy()
+    lag = _estimate_pitch(seg, sr)
+    seg = seg[: max(1, int(round(seg.size / lag))) * lag]
+    fade_n = max(lag, int(round(sr * 0.12 / lag)) * lag)
+    if fade_n >= seg.size:
+        half = (seg.size // 2 // lag) * lag
+        fade_n = max(lag, half or lag)
+    seg = seg / max(1e-6, float(np.abs(seg).max())) * 0.9
+    out = seg.copy()
+    while out.size < target + fade_n:
+        ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        out[-fade_n:] = out[-fade_n:] * (1.0 - ramp) + seg[:fade_n] * ramp
+        out = np.concatenate([out, seg[fade_n:]])
+    return out[:target].copy()
+
+
 def ensure_thinking_filler(
     tts,
     voice: str,
@@ -80,6 +160,7 @@ def ensure_thinking_filler(
         and meta.get("voice") == voice
         and abs(float(meta.get("volume", -1.0)) - volume) < 1e-6
         and meta.get("text") == text
+        and int(meta.get("algo", 0)) == 2
     ):
         return str(wav_path)
 
@@ -104,11 +185,8 @@ def ensure_thinking_filler(
     if np.max(np.abs(arr)) > 1.5:
         arr = arr / 32768.0
     target = int(round(DEFAULT_TARGET_SECS * sr))
-    if arr.size < target:
-        reps = int(np.ceil(target / max(1, arr.size)))
-        arr = np.tile(arr, reps)
-    arr = arr[:target].copy()
-    arr = _fade(arr, sr, 25.0) * float(volume)
+    arr = _solid_loop(arr, sr, target)
+    arr = _fade(arr, sr, 5.0) * float(volume)
     pcm = np.clip(arr * 32768.0, -32768.0, 32767.0).astype(np.int16)
 
     try:
@@ -124,6 +202,7 @@ def ensure_thinking_filler(
             json.dumps({
                 "voice": voice,
                 "volume": volume,
+                "algo": 2,
                 "text": text,
                 "sample_rate": sr,
                 "duration": len(pcm) / float(sr),
