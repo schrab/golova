@@ -72,7 +72,7 @@ golova/
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
-│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (24 cases)
+│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (25 cases)
 │   └── test_memory.py              # offline memory tests (12 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
@@ -190,6 +190,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 - `transcript` — `{"text": "...", "translated": true, "stt_time": ..., "duration": ...}` (English in ru mode)
 - `token` — in Russian mode, one message per complete translated sentence, streamed in order (chunks after the first start with a space; the UI concatenates them)
 - `done` — `{"ttft": ..., "vlm_time": ..., "tokens": ..., "stt_time": ..., "translate_time": ..., "first_ru_time": ..., "en": "...", "ru": "..."}` (in ru mode)
+- presence greeting/follow-up turns are also broadcast as `token` + `done` (done carries `"presence": "greeting"|"follow-up", "person_id", "speaker", "en", "ru"`) so they appear in the chat log even with no speakers attached
 - `info` — models/config at startup (includes `stt_device`/`stt_compute_type`, `memory`, `presence`, `presence_models`); `ptt_state`, `speaker_state` — existing minimal UI messages
 
 ## Testing
@@ -198,7 +199,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
-python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (24 cases)
+python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (25 cases)
 python3 scripts/test_memory.py               # 19 offline memory/persons/facts/filter/merge/mic-gain tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py

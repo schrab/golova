@@ -587,6 +587,7 @@ def main():
                 cam, face_recognizer, llm, tts, memory, pipeline_busy, runtime_state,
                 presence_stop, mic=mic, ru_mode=ru_mode, console=console,
                 persona=system_prompt, face_threshold=face_threshold,
+                broadcaster=broadcaster,
                 log=lambda msg: print(msg, flush=True),
             )
             presence.start()

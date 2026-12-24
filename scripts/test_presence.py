@@ -93,6 +93,16 @@ class FakeCamera:
         return self.frame
 
 
+class FakeBroadcaster:
+    def __init__(self):
+        self.messages = []
+        self._lock = threading.Lock()
+
+    def send(self, msg):
+        with self._lock:
+            self.messages.append(dict(msg))
+
+
 class ScriptedRecognizer:
     def __init__(self, face):
         self.face = face
@@ -132,16 +142,17 @@ def make_loop(tmp, name, embedding=(1.0, 0.0, 0.0, 0.0), ru_mode=False, translat
     stop_event = threading.Event()
     face = make_face(embedding)
     logs = []
+    broadcaster = FakeBroadcaster()
     loop = PresenceLoop(
         camera, ScriptedRecognizer(face), vlm, tts, mem, busy, state, stop_event,
         mic=mic, ru_mode=ru_mode, translator=translator, persona=vlm.system_prompt,
         silent_timeout_secs=silent_timeout_secs, max_follow_ups=max_follow_ups,
-        clock=clock, log=logs.append,
+        broadcaster=broadcaster, clock=clock, log=logs.append,
     )
     return {
         "mem": mem, "vlm": vlm, "tts": tts, "mic": mic, "camera": camera,
         "state": state, "busy": busy, "stop": stop_event, "face": face,
-        "loop": loop, "logs": logs, "frame": camera.frame,
+        "loop": loop, "logs": logs, "frame": camera.frame, "broadcaster": broadcaster,
     }
 
 
@@ -297,6 +308,8 @@ def test_ru_greeting_translation(tmp):
         loop._handle_face_present(c["face"], c["frame"], 3.1)
         assert c["tts"].spoken == ["RU: Hello! What is your name?"]
         assert loop._last_greeting == ("Hello! What is your name?", "RU: Hello! What is your name?")
+        assert any(m.get("type") == "token" and m.get("text") == "RU: Hello! What is your name?" for m in c["broadcaster"].messages)
+        assert any(m.get("type") == "done" and m.get("ru") == "RU: Hello! What is your name?" for m in c["broadcaster"].messages)
         loop.join_description_workers(timeout=2.0)
     finally:
         mem.close()
@@ -678,6 +691,26 @@ def test_conversation_hold_blocks_new_greeting(tmp):
         c["mem"].close()
 
 
+def test_presence_broadcasts_greeting_and_followup(tmp):
+    clock = FakeClock(13000.0)
+    c = make_loop(tmp, "p23.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        msgs = c["broadcaster"].messages
+        assert any(m["type"] == "token" and m["text"] == "Hello! What is your name?" for m in msgs), msgs
+        greet_done = [m for m in msgs if m["type"] == "done" and m.get("presence") == "greeting"]
+        assert len(greet_done) == 1 and greet_done[0]["en"] == "Hello! What is your name?"
+        clock.advance(12.1)
+        loop._handle_face_present(face, frame, clock.t)
+        msgs = c["broadcaster"].messages
+        assert any(m["type"] == "token" and m["text"] == "What do you think of this room?" for m in msgs), msgs
+        fu_done = [m for m in msgs if m["type"] == "done" and m.get("presence") == "follow-up"]
+        assert len(fu_done) == 1 and fu_done[0]["en"] == "What do you think of this room?"
+    finally:
+        c["mem"].close()
+
+
 def test_repeated_new_persons_no_thread_leak(tmp):
     db = os.path.join(tmp, "p7.db")
     mem = MemoryStore(db)
@@ -765,6 +798,7 @@ def main():
         test_speech_active_blocks_trigger_and_followup,
         test_small_face_greets_without_match_or_enroll,
         test_conversation_hold_blocks_new_greeting,
+        test_presence_broadcasts_greeting_and_followup,
         test_matched_and_new_person,
         test_near_face_duplicate_logged,
         test_ru_greeting_translation,
