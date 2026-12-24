@@ -22,6 +22,8 @@ export STT_DEVICE="${STT_DEVICE:-cuda}"
 export STT_COMPUTE="${STT_COMPUTE:-auto}"
 # A2: raw C525 mic is default (software pause already mutes during TTS; AEC over-suppressed quiet/far speech). AEC_ENABLED=1 reverts.
 export AEC_ENABLED="${AEC_ENABLED:-0}"
+# Software mic gain (soft-limited); hardware Mic capture is already maxed at 100%/+30 dB.
+export MIC_GAIN="${MIC_GAIN:-3.0}"
 # A2: face presence trigger + auto-enrollment (ONNX models in ~/golova/models).
 export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
 export ENABLE_PRESENCE="${ENABLE_PRESENCE:-1}"

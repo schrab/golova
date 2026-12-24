@@ -167,6 +167,7 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables both |
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` mic pause/resume, first chunk after resume, VAD start/end/reject, STT text/empty, filter) |
 | `AEC_ENABLED` | `0` | `0` = raw C525 mic (default; software pause already mutes during TTS; stronger/less attenuated at distance); `1` = WebRTC AEC route |
+| `MIC_GAIN` | `3.0` | software mic pre-gain with tanh soft limiter (hardware Mic is already maxed at 100%/+30 dB); tune 2–4 for distance |
 | `FACE_MATCH_THRESHOLD` | `0.42` | cosine threshold for matching a face embedding (lowered from 0.5 → 0.45 → 0.42 after real same-person matches scored 0.485 and 0.448) |
 | `MIN_FACE_WIDTH_RATIO` | `0.08` | minimum face bbox width / frame width for a presence trigger/greeting |
 | `MATCH_MIN_FACE_WIDTH_RATIO` | `0.15` | minimum face width / frame width before attempting face match/enrollment (small faces greet as unknown, no new row) |
@@ -197,7 +198,7 @@ python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
 python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (23 cases)
-python3 scripts/test_memory.py               # 18 offline memory/persons/facts/filter/merge tests
+python3 scripts/test_memory.py               # 19 offline memory/persons/facts/filter/merge/mic-gain tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
 ```

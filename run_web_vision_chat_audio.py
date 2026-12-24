@@ -418,6 +418,10 @@ def main():
     enable_tts = os.getenv("ENABLE_TTS", "0").strip().lower() in ("1", "true", "yes", "on")
     enable_presence = os.getenv("ENABLE_PRESENCE", "1").strip().lower() in ("1", "true", "yes", "on")
     enable_aec = os.getenv("AEC_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+    try:
+        mic_gain = max(1.0, float(os.getenv("MIC_GAIN", "3.0")))
+    except ValueError:
+        mic_gain = 3.0
     piper_voice = os.getenv("PIPER_VOICE", "ru_RU-dmitri-medium")
     memory = open_memory_from_env()
 
@@ -428,7 +432,7 @@ def main():
         sys.exit(1)
     card, dev, mic_name = result
     hw = f"hw:{card},{dev}"
-    mic = MicRecorder(console, chunk_ms=32)
+    mic = MicRecorder(console, chunk_ms=32, gain=mic_gain)
     if not mic.start(hw, mic_hint=mic_name, echo_cancellation=enable_aec):
         print("Mic start failed")
         sys.exit(1)

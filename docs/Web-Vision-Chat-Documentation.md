@@ -255,7 +255,7 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 |---|---|
 | `python3 scripts/test_recognition.py` | **5/5 PASS** — detector blank frame returns []; embedder same=1.0000 diff=0.2247; voice embedder same=1.0000 diff=0.2166; pick_best filters small/low-score and picks central large; cosine sanity |
 | `python3 scripts/test_presence.py` | **23/23 PASS** — sustained 3 s triggers once; present <3 s no trigger; absent >5 s resets and re-triggers; busy skip then trigger; matched face increments encounter; new face creates row with first_seen; near-face (cos ~0.4) duplicate logged; current_person_id set/cleared; ru greeting translation; threaded run triggers once; 12 repeated new-person triggers spawn 12 async descriptions with all workers exiting (no thread leak); A2.5 follow-up: silent ≥12 s fires once, MAX=1 stops further, MAX=0 never follows, utterance before timeout delays, utterance after follow-up resets budget, face-absent clears follow-up state, busy skips then fires, follow-up prompt includes previous greeting; new-person greeting prompt is one of 3 GREETING_VARIANTS, return visit uses RETURN_VISIT_HINT (look + name, no variant); face cosine 0.485 matches existing person at default 0.45; mic `speech_active` blocks greeting/follow-up while VAD reports an in-progress phrase; 10.9%-width face greets without match/enroll and matches after stepping closer; guard test confirms no banned location words in persona/variants/template/hints/extraction prompts; name regex (my name/I'm X/I am X/This is X/X here/me X/Russian) + VLM fallback rejects non-names |
-| `python3 scripts/test_memory.py` | **18/18 PASS** — persons schema/CRUD/find/purge_unnamed, embedding round-trip, prompt branches/budget (342/349/374/356), process_utterance voice enrollment/name/VLM fallback/speaker_id/busy clean-up, facts schema/add/get/near-duplicate(0.8)/ordering/limit/purge_facts (and purge_unnamed keeps facts), prompt facts injection + FACTS_ENABLED=0 byte-identical revert, process_utterance gated fact extraction with source_event_id, fallback when VLM says none + trigger gate skips VLM, is_meaningful filter accepts single meaningful words ("Britain") and rejects fillers/punctuation, merge_person fills only NULL fields (name from drop if keep unnamed, keep name preserved when both named), moves events, deletes drop |
+| `python3 scripts/test_memory.py` | **19/19 PASS** — persons schema/CRUD/find/purge_unnamed, embedding round-trip, prompt branches/budget (342/349/374/356), process_utterance voice enrollment/name/VLM fallback/speaker_id/busy clean-up, facts schema/add/get/near-duplicate(0.8)/ordering/limit/purge_facts (and purge_unnamed keeps facts), prompt facts injection + FACTS_ENABLED=0 byte-identical revert, process_utterance gated fact extraction with source_event_id, fallback when VLM says none + trigger gate skips VLM, is_meaningful filter accepts single meaningful words ("Britain") and rejects fillers/punctuation, merge_person fills only NULL fields (name from drop if keep unnamed, keep name preserved when both named), moves events, deletes drop, mic gain soft limiter boosts quiet speech ~3x without hard clipping |
 | `python3 scripts/test_streaming.py` / `test_stt_config.py` | 4/4 PASS / PASS (unchanged) |
 | `STT_DEVICE=cuda python3 scripts/smoke_test.py` | **6/6 PASS** — includes `a2_presence_assets` (face detector blank, voice embedder loads, persons columns, launcher ENABLE_PRESENCE default 1) |
 | `GOLOVA_MODELS_DIR=/tmp/a2_dl_test python3 scripts/download_models.py` | downloads UltraFace (1,121,822 B), extracts w600k_mbf (13,616,099 B), downloads WeSpeaker (26,534,127 B); SHA256 matches the live models; idempotent skip on live dir |
@@ -404,6 +404,7 @@ tail -20 ~/run_web_vision_chat_audio.log
 | `PYTHONUNBUFFERED` | `1` (launcher) | unbuffered stdout so presence logs flush immediately |
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics `[audio] …`: mic pause/resume (paused_for, queued/dropped chunks, proc_alive), first chunk after resume, VAD speech_start/end/reject, STT duration/text/empty, filter decisions |
 | `AEC_ENABLED` | `0` (launcher) | `0` = raw C525 mic (software pause already gates TTS playback; measured much stronger than AEC source which attenuated ~0.1–0.4×); `1` = WebRTC AEC route (stale AEC module is unloaded when disabled) |
+| `MIC_GAIN` | `3.0` (launcher) | software capture pre-gain with tanh soft limiter; hardware ALSA `Mic` is already at max 16/100%/+30 dB and PipeWire source volume 100%/0 dB, so this is the only remaining sensitivity boost; constant gain cancels in WeSpeaker fbank CMN; tune 2–4 |
 
 ### Revert to English mode
 ```bash
@@ -438,7 +439,7 @@ How it works:
 
 | Check | Result |
 |---|---|
-| `python3 scripts/test_memory.py` (offline: persistence, summarize/merge, prompt budget, worker busy-skip, `process_utterance` logging with/without memory, env switch; later additions: `wal_checkpoint` + A2 persons schema/CRUD/purge/prompt branches/voice enrollment/name + facts schema/dedupe/purge/prompt injection/gated extraction/fallback + is_meaningful filter + merge_person) | 8/8 PASS at A1 (now 18/18) |
+| `python3 scripts/test_memory.py` (offline: persistence, summarize/merge, prompt budget, worker busy-skip, `process_utterance` logging with/without memory, env switch; later additions: `wal_checkpoint` + A2 persons schema/CRUD/purge/prompt branches/voice enrollment/name + facts schema/dedupe/purge/prompt injection/gated extraction/fallback + is_meaningful filter + merge_person + mic gain) | 8/8 PASS at A1 (now 19/19) |
 | `python3 scripts/smoke_test.py` (adds `memory_sqlite` check) | 5/5 PASS |
 | Integration via real Cosmos VLM + live camera frame (temp DB) | answer 3.68 s logged with EN transcript + EN/RU answers; summary generated in 0.81 s (RU translation present); next-day prompt contained `Yesterday: …` + earlier moments |
 | Service restart with memory (cold start HTTP 200 ~10 s) | startup log `[mem] db=/home/enochroot/golova-memory.db events=0 summaries=0 persons=0`, `summary job every 3600s`; 2.0 GiB available, Swap 0B, OOM 0 |
@@ -447,7 +448,7 @@ Note: synthetic TTS playback through the speakers cannot serve as a live mic tes
 
 ### Low-risk tail items (Dec 24 2026)
 
-- **SQLite WAL checkpointing** — see Memory System above: `PRAGMA wal_autocheckpoint=1000` is active and explicit, `journal_size_limit=4 MB`, and `PRAGMA wal_checkpoint(TRUNCATE)` runs on service startup, `close()`, and every hourly summary tick. Verified live WAL 222,512 B → 0 B after restart; test added (`scripts/test_memory.py` now 18 cases after A2/A2.5/audio hardening).
+- **SQLite WAL checkpointing** — see Memory System above: `PRAGMA wal_autocheckpoint=1000` is active and explicit, `journal_size_limit=4 MB`, and `PRAGMA wal_checkpoint(TRUNCATE)` runs on service startup, `close()`, and every hourly summary tick. Verified live WAL 222,512 B → 0 B after restart; test added (`scripts/test_memory.py` now 19 cases after A2/A2.5/audio hardening).
 - **Camera JPEG quality q80 → q70** — both `run_web_vision_chat_audio.py` and `run_web_vision_chat_minimal.py` now open `Camera(..., jpeg_quality=70)`. Measured on live WS frames: avg JPEG 36,992 → **27,344 bytes** (−26.1%, median 36,883 → 27,406; 22 frames each), reducing WS/host decode bandwidth and JPEG encode CPU with no visible change to VLM inputs. Revert: set `jpeg_quality=80` in the two `Camera(...)` calls.
 - **Service restart with both changes:** HTTP 200 after 9 s, `Config: lang=ru ru_mode=True stt=small/cuda/float16 ... tts=True memory=True`, chat/Cosmos 200, available ~1.69 GiB, Swap 0B, OOM 0.
 
@@ -580,7 +581,7 @@ Process RSS (A2 live): `llama-server` 3452 MB (`-ngl 999 -c 4096 --image-min-tok
 | `~/backups/ctranslate2-4.9.4-cpu.tgz` | Backup of the CPU CTranslate2 package |
 | `/etc/ld.so.conf.d/cuda-13-2.conf` | CUDA 13.2 library path for ldconfig |
 | `~/golova/app/memory.py` | SQLite memory store + `SummaryWorker` + bounded prompt builder (CLI) |
-| `~/golova/scripts/test_memory.py` | Offline memory/persons/facts/filter/merge tests (18 cases, temp DBs, no models/mic/camera) |
+| `~/golova/scripts/test_memory.py` | Offline memory/persons/facts/filter/merge/mic-gain tests (19 cases, temp DBs, no models/mic/camera) |
 | `~/golova-memory.db` | Live SQLite memory DB (WAL; events, summaries, persons, facts, schema_meta; `MEMORY_DB` overrides) |
 | `~/golova/app/piper_worker.py` | Piper TTS JSON-lines subprocess worker |
 | `~/golova/app/piper_tts_client.py` | `PiperTTS` client + sentence splitting + `paplay` + respawn |
@@ -656,7 +657,7 @@ Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russ
 cd ~/golova
 python3 scripts/test_recognition.py     # 5/5 offline ONNX face/voice tests
 python3 scripts/test_presence.py        # 23/23 offline presence/variants/follow-up/facts/name tests
-python3 scripts/test_memory.py          # 18/18 offline memory/persons/facts/filter/merge tests
+python3 scripts/test_memory.py          # 19/19 offline memory/persons/facts/filter/merge/mic-gain tests
 GOLOVA_MODELS_DIR=/tmp/a2_models python3 scripts/download_models.py   # fetch A2 ONNX models (idempotent)
 python3 -m app.memory --persons --events 0        # list persons (id, name, encounters, face/voice, look)
 python3 -m app.memory --persons --unnamed --events 0
@@ -673,7 +674,7 @@ Live checks: stand in front of the camera ~3 s → one host greeting using a ran
 ### Memory checks
 ```bash
 cd ~/golova
-python3 scripts/test_memory.py          # 18/18 offline tests
+python3 scripts/test_memory.py          # 19/19 offline tests
 python3 -m app.memory --stats --events 5 # counts + recent events
 python3 -m app.memory --persons --events 0 # A2 visitors
 python3 -m app.memory --summarize       # manual hourly summary run (real VLM)
@@ -715,6 +716,7 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 | A2.5 follow-up repeats the same question | VLM not told what it already asked | Follow-up prompt embeds `_short(last_greeting_en, 10)` in `FOLLOW_UP_TEMPLATE` and asks a different light question; `MAX_FOLLOW_UPS=1` limits to one retry (0 disables); tune `SILENT_TIMEOUT_SECS`/`MAX_FOLLOW_UPS` |
 | Facts missed or prompt polluted by location words | Real Cosmos sometimes answers "none" for a clear "this is …" statement (e.g. "This is a gallery"); old persona/location wording | VLM extraction is best-effort; a deterministic fallback catches clear place statements with a place word (rejects vague "It's a nice day"); persona/variants/follow-up/extraction prompts guard-tested to contain no exhibition/gallery/museum/visitor wording; `FACTS_ENABLED=0` cleanly disables facts |
 | First utterance after a response is lost | Live debug (`AUDIO_DEBUG=1`) showed capture continuous (`parecord` alive; pause/resume only toggles `listening`), source unmuted 100%, AEC/raw volume fine; the captured 1.20 s post-response utterance transcribed fine (`Britain`, 0.44 s STT) but was dropped by the ru filler filter requiring ≥2 meaningful words | Filter now accepts **≥1 meaningful non-filler word** in both languages (punctuation-only/fillers still dropped); dropped utterances log `[filter] dropped short/filler lang=… text=…` instead of disappearing silently; `test_is_meaningful_filter` added. Measure with `AUDIO_DEBUG=1` if it recurs |
+| Quiet/distant speech not recognized (only works close to webcam) | Hardware ALSA `Mic` already max 16/100%/+30 dB, PipeWire source 100%/0 dB; raw mic RMS at normal distance still low (user: only short distance works) | Software `MIC_GAIN=3.0` pre-gain with tanh soft limiter applied in `MicRecorder._reader` (`apply_mic_gain`); test `test_mic_gain_soft_limiter`; tune 2–4 via env; constant gain cancels in WeSpeaker fbank CMN |
 | AEC attenuation right after playback / quiet or distant speech | AEC probe: raw vs `reachy_aec_source` RMS ratio ~0.10–0.15 during/just after TTS playback (idle ~0.4; loud near-end speech ratio ~0.73–1.12). Live user reported phrases missed after responses/at distance; VAD showed repeated Listening starts with Whisper empty transcripts (stt log added) | Raw C525 mic is now default (`AEC_ENABLED=0`; software pause already discards audio during TTS; stale AEC module cleaned up). Raw-mic retest: levels ~0.09–0.11 RMS, both phrases transcribed cleanly, no echo ghosts. Revert with `AEC_ENABLED=1` if feedback appears |
 | VLM runaway repetition ("I remember... I remember...") | No response token cap (LLM max_tokens was 512) and a confusing prompt/context | Chat LLM `max_tokens` lowered to **160** (~1–2 sentences); prevents 512-token loops and serial TTS blowups |
 | Awkward appearance/body comments | Earlier persona asked to notice "clothing"; soak produced "shirtless in this room" follow-up | Persona now explicitly says "Keep comments friendly and appropriate — avoid remarks about bodies or appearance"; "clothing" removed; guard test asserts both; persona still 320 chars / ≤80 tokens |

@@ -844,6 +844,23 @@ def test_merge_person(tmp):
     mem.close()
 
 
+def test_mic_gain_soft_limiter(_tmp=None):
+    from app.pipeline import apply_mic_gain
+    quiet = (0.01 * np.sin(np.linspace(0, 2 * np.pi * 50, 512)) * 32768.0).astype(np.int16).tobytes()
+    boosted = apply_mic_gain(quiet, 3.0)
+    assert apply_mic_gain(quiet, 1.0) == quiet
+    def rms(raw):
+        x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        return float(np.sqrt(np.mean(x * x)))
+    r0, r1 = rms(quiet), rms(boosted)
+    assert r0 > 0.005 and 2.5 * r0 <= r1 <= 3.1 * r0, (r0, r1)
+    loud = (0.9 * np.sin(np.linspace(0, 2 * np.pi * 50, 512)) * 32768.0).astype(np.int16).tobytes()
+    loud_out = np.frombuffer(apply_mic_gain(loud, 3.0), dtype=np.int16)
+    assert int(np.abs(loud_out).max()) < 32767  # tanh soft limiter, no hard clipping
+    silent = np.zeros(512, dtype=np.int16).tobytes()
+    assert apply_mic_gain(silent, 3.0) == silent
+
+
 def main():
     tests = [
         ("event_log_persistence", test_event_log_persistence),
@@ -864,6 +881,7 @@ def main():
         ("facts_extraction_fallback_and_trigger_gate", test_facts_extraction_fallback_and_trigger_gate),
         ("is_meaningful_filter", test_is_meaningful_filter),
         ("merge_person", test_merge_person),
+        ("mic_gain_soft_limiter", test_mic_gain_soft_limiter),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_mem_test_") as tmp:

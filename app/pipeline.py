@@ -60,6 +60,15 @@ def audio_debug(msg: str) -> None:
     """Boundary diagnostics when AUDIO_DEBUG=1 (mic pause/resume, VAD, STT, filter)."""
     if os.getenv("AUDIO_DEBUG", "0").strip().lower() in ("1", "true", "yes", "on"):
         print(f"[audio] {time.monotonic():.3f} {msg}", flush=True)
+
+
+def apply_mic_gain(raw: bytes, gain: float) -> bytes:
+    """Raise quiet mic audio with a tanh soft limiter (constant gain cancels in voice fbank CMN)."""
+    if not raw or gain <= 1.0001:
+        return raw
+    x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    y = np.tanh(x * float(gain))
+    return np.clip(y * 32768.0, -32768.0, 32767.0).astype(np.int16).tobytes()
 SILERO_CHUNK_SAMPLES = 512  # Silero VAD requires exactly 512 samples (32ms) at 16kHz
 CHANNELS = 1
 
@@ -525,9 +534,10 @@ class SpeechSegment:
 class MicRecorder:
     """Manages mic recording via parecord/arecord with a background reader thread."""
 
-    def __init__(self, console: Console, chunk_ms: int = 30):
+    def __init__(self, console: Console, chunk_ms: int = 30, gain: float = 1.0):
         self.console = console
         self.chunk_ms = chunk_ms
+        self.gain = max(1.0, float(gain))
         self.chunk_samples = int(SAMPLE_RATE * chunk_ms / 1000)
         self.chunk_bytes = self.chunk_samples * CHANNELS * 2
         self.audio_q: queue.Queue[bytes] = queue.Queue()
@@ -754,8 +764,8 @@ class MicRecorder:
             if proc is self._proc and self.listening.is_set():
                 if self._waiting_first_chunk:
                     self._waiting_first_chunk = False
-                    audio_debug("mic first_chunk_after_resume (stream continuous)")
-                self.audio_q.put(raw)
+                    audio_debug(f"mic first_chunk_after_resume gain={self.gain:.1f} (stream continuous)")
+                self.audio_q.put(apply_mic_gain(raw, self.gain))
             elif proc is self._proc:
                 self._dropped_chunks += 1
 
