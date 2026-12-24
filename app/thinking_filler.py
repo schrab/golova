@@ -79,13 +79,15 @@ def _estimate_pitch(arr, sr, lo_hz=70.0, hi_hz=300.0):
 
 
 def _solid_loop(arr, sr, target):
-    """Extend one synthesis into a ~target-length sustained vowel.
+    """Extend one synthesis into a ~target-length truly sustained vowel.
 
-    Picks the steadiest ~1 s window of the take (minimal short-time envelope
-    variance), then loop-extends it with a pitch-aligned linear crossfade
-    (integer number of glottal periods on both the loop length and the fade),
-    so the result is one continuous vowel: no per-tile attack/decay wobble,
-    no seam click. Falls back to plain tiling for very short/unvoiced takes.
+    Piper renders a long run of the same vowel as repeated syllabic pulses
+    (~2-3 Hz beat), so tiling or looping a ~1 s window reproduces that wobble.
+    v3: pick the steadiest single syllable nucleus (~250 ms), flatten its
+    envelope (divide out the slow beat/prosody), then loop it with a
+    pitch-aligned linear crossfade (integer glottal periods). Result: one
+    continuous held vowel. Falls back to plain tiling for short/unvoiced
+    takes.
     """
     arr = np.asarray(arr, dtype=np.float32).reshape(-1)
     if arr.size == 0:
@@ -95,12 +97,16 @@ def _solid_loop(arr, sr, target):
         if arr.size < target:
             arr = np.tile(arr, int(np.ceil(target / max(1, arr.size))))
         return arr[:target].copy()
-    env = _shorttime_env(arr, sr)
-    mask = env > 0.05 * float(env.max())
-    w = max(2, int(100.0 / 10.0))  # ~1 s in 10 ms blocks
+
+    hop_s = 0.005
+    env = _shorttime_env(arr, sr, win_ms=20.0, hop_ms=5.0)
+    speech = env > 0.05 * float(env.max())
+
+    # steadiest ~250 ms nucleus inside speech (minimal envelope variance)
+    w = max(2, int(0.25 / hop_s))
     best_i, best_score = None, None
     for i in range(0, max(1, len(env) - w)):
-        if not mask[i:i + w].all():
+        if not speech[i:i + w].all():
             continue
         e = env[i:i + w]
         m = float(e.mean())
@@ -110,18 +116,31 @@ def _solid_loop(arr, sr, target):
     if best_i is None:
         best_i = int(np.argmax(env))
         w = min(w, len(env) - best_i)
-    start = best_i * max(1, int(sr * 0.01))
-    seg = arr[start:start + int(w * 0.01 * sr)]
-    if seg.size < int(0.25 * sr):
-        seg = arr[start:start + max(int(0.25 * sr), seg.size)]
-    if seg.size < int(0.2 * sr):
+    start = best_i * max(1, int(sr * hop_s))
+    seg = arr[start:start + int(w * hop_s * sr)]
+    if seg.size < int(0.12 * sr):
+        seg = arr[start:start + max(int(0.12 * sr), seg.size)]
+    if seg.size < int(0.08 * sr):
         if arr.size < target:
             arr = np.tile(arr, int(np.ceil(target / max(1, arr.size))))
         return arr[:target].copy()
     seg = seg.copy()
+
+    # flatten the slow envelope (kills the syllable beat); keep micro-dynamics
+    win = max(4, int(0.02 * sr))
+    hop = max(1, int(0.005 * sr))
+    n = max(1, (len(seg) - win) // hop + 1)
+    segenv = np.sqrt(np.array([(seg[i * hop:i * hop + win] ** 2).mean() for i in range(n)]) + 1e-12)
+    segenv = np.convolve(segenv, np.ones(9) / 9.0, mode="same")
+    gain = float(segenv.mean()) / np.maximum(segenv, 1e-9)
+    gain = np.clip(gain, 0.6, 1.6)
+    centers = np.arange(n) * hop + win / 2.0
+    seg = seg * np.interp(np.arange(len(seg), dtype=np.float64), centers, gain).astype(np.float32)
+
+    # pitch-aligned loop
     lag = _estimate_pitch(seg, sr)
     seg = seg[: max(1, int(round(seg.size / lag))) * lag]
-    fade_n = max(lag, int(round(sr * 0.12 / lag)) * lag)
+    fade_n = max(lag, int(round(sr * 0.08 / lag)) * lag)
     if fade_n >= seg.size:
         half = (seg.size // 2 // lag) * lag
         fade_n = max(lag, half or lag)
@@ -160,7 +179,7 @@ def ensure_thinking_filler(
         and meta.get("voice") == voice
         and abs(float(meta.get("volume", -1.0)) - volume) < 1e-6
         and meta.get("text") == text
-        and int(meta.get("algo", 0)) == 2
+        and int(meta.get("algo", 0)) == 3
     ):
         return str(wav_path)
 
@@ -202,7 +221,7 @@ def ensure_thinking_filler(
             json.dumps({
                 "voice": voice,
                 "volume": volume,
-                "algo": 2,
+                "algo": 3,
                 "text": text,
                 "sample_rate": sr,
                 "duration": len(pcm) / float(sr),
