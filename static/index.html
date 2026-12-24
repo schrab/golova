@@ -1,26 +1,14 @@
 <!--
  SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  SPDX-License-Identifier: Apache-2.0
-
- Licensed under the Apache License, Version 2.0 (the "License");
- you may not use this file except in compliance with the License.
- You may obtain a copy of the License at
-
- http://www.apache.org/licenses/LICENSE-2.0
-
- Unless required by applicable law or agreed to in writing, software
- distributed under the License is distributed on an "AS IS" BASIS,
- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- See the License for the specific language governing permissions and
- limitations under the License.
 -->
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Reachy Mini Vision Chat</title>
+<title>Golova</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%2376b900'/%3E%3C/svg%3E">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 :root{
@@ -36,8 +24,7 @@ a{color:var(--accent)}
 
 header{display:flex;align-items:center;justify-content:space-between;
   padding:8px 20px;background:var(--card);border-bottom:1px solid var(--border);flex-shrink:0}
-.logo{font-size:1.1rem;font-weight:700;display:flex;align-items:center;gap:8px}
-.logo span{color:var(--accent)}
+.logo{font-size:1.15rem;font-weight:700;letter-spacing:.2px}
 .conn-status{font-size:.9rem;padding:3px 10px;border-radius:12px;display:flex;align-items:center;gap:5px}
 .conn-status.ok{background:#1a3d00;color:var(--accent)}
 .conn-status.err{background:#3d1010;color:var(--danger)}
@@ -45,7 +32,6 @@ header{display:flex;align-items:center;justify-content:space-between;
 .conn-status.ok .conn-dot{background:var(--accent)}
 .conn-status.err .conn-dot{background:var(--danger)}
 .header-right{display:flex;align-items:center;gap:12px}
-.badge{font-size:.85rem;padding:2px 8px;border-radius:4px;background:var(--border);color:var(--dim)}
 .client-count{font-size:.85rem;color:var(--dim)}
 
 .main{display:flex;flex:1;overflow:hidden}
@@ -76,47 +62,17 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 .live-badge.off{background:var(--border);color:var(--dim)}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.5}}
 .cam-info{padding:4px 12px;font-size:.75rem;color:var(--dim);text-align:center}
-.cam-overlay{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none}
 
-/* Face tracking panel */
-.face-panel{flex-shrink:0}
-.face-body{display:flex;gap:14px;padding:10px 12px;min-height:120px}
-.face-crop-wrap{width:120px;height:120px;flex-shrink:0;background:#000;border-radius:6px;overflow:hidden;
-  display:flex;align-items:center;justify-content:center;border:1px solid var(--border)}
-.face-crop-wrap canvas{width:100%;height:100%;object-fit:contain}
-.face-crop-placeholder{color:var(--dim);font-size:.8rem;text-align:center;padding:8px}
-.face-info{flex:1;display:flex;flex-direction:column;gap:8px;min-width:0;justify-content:center}
-.track-badge{font-size:.7rem;padding:2px 7px;border-radius:10px;font-weight:700;letter-spacing:.5px}
-.track-badge.on{background:#1a3d00;color:var(--accent)}
-.track-badge.off{background:var(--border);color:var(--dim)}
-.track-status-row{display:flex;align-items:center;gap:8px}
-.track-dot{width:10px;height:10px;border-radius:50%;background:var(--dim);flex-shrink:0;transition:background .3s}
-.track-dot.searching{background:var(--warn);animation:pulse 1.2s infinite}
-.track-dot.tracking{background:#58a6ff}
-.track-dot.centered{background:var(--accent);box-shadow:0 0 6px var(--accent)}
-.track-label{font-size:1.05rem;font-weight:700}
-.track-stats{font-size:.8rem;color:var(--dim)}
-.track-axes{display:flex;flex-direction:column;gap:5px}
-.axis-row{display:flex;align-items:center;gap:6px;font-size:.72rem;color:var(--dim)}
-.axis-cap{width:14px;flex-shrink:0;text-transform:uppercase}
-.axis-bar{position:relative;flex:1;height:5px;background:var(--bg);border-radius:3px;overflow:hidden}
-.axis-bar::before{content:'';position:absolute;left:50%;top:0;width:1px;height:100%;background:var(--border)}
-.axis-fill{position:absolute;top:0;height:100%;background:#58a6ff;border-radius:3px;transition:left .15s,width .15s}
-.axis-fill.centered{background:var(--accent)}
-
-/* Pipeline */
+/* Pipeline controls */
 .pipe-panel{flex-shrink:0}
-.pipe-row{display:flex;align-items:center;gap:14px;padding:12px 16px 10px;flex-wrap:wrap}
-.pipe-stages{display:flex;align-items:center;gap:10px;flex:1;flex-wrap:wrap;min-width:min(500px,100%)}
-.flow-step{display:flex;align-items:center;gap:10px}
-.flow-arrow{color:#58a6ff;font-size:1.25rem;font-weight:700;line-height:1;opacity:.9}
-.stage{font-size:1rem;padding:7px 14px;border-radius:18px;background:var(--bg);color:var(--dim);transition:all .3s;white-space:nowrap}
-.stage.active{background:var(--accent-dim);color:var(--accent);font-weight:600}
-.pipe-status{display:flex;align-items:center;gap:7px;font-size:.95rem;color:var(--dim);white-space:nowrap;margin-left:auto}
+.pipe-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 16px 10px;flex-wrap:wrap}
+.pipe-status{display:flex;align-items:center;gap:7px;font-size:.95rem;color:var(--dim);white-space:nowrap}
 .pipe-status::before{content:'';width:8px;height:8px;border-radius:50%;background:var(--dim);flex-shrink:0}
 .pipe-status.live::before{background:var(--accent);box-shadow:0 0 6px var(--accent)}
 .pipe-status.busy::before{background:#58a6ff;box-shadow:0 0 6px #58a6ff}
 .pipe-status.muted::before{background:#8b949e}
+.pipe-status.error{color:var(--danger)}
+.pipe-status.error::before{background:var(--danger);box-shadow:0 0 6px var(--danger)}
 .ptt-btn{display:flex;align-items:center;gap:6px;padding:7px 14px;border-radius:6px;
   border:1px solid;cursor:pointer;font-size:.95rem;font-weight:600;font-family:inherit;transition:all .2s;outline:none;flex-shrink:0}
 .ptt-btn svg{width:16px;height:16px;flex-shrink:0}
@@ -131,8 +87,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   border-radius:6px;padding:7px 10px;font:inherit;outline:none}
 .speaker-select:focus{border-color:#58a6ff}
 .speaker-select:disabled{color:var(--dim);opacity:.7}
-.speaker-status{color:var(--accent);font-size:.85rem;white-space:nowrap}
-.speaker-status.err{color:var(--danger)}
+.speaker-status{color:var(--danger);font-size:.85rem;white-space:nowrap}
 .volume-route{display:grid;grid-template-columns:auto 34px minmax(90px,1fr) 50px 34px;align-items:center;gap:10px;padding:2px 16px 13px;font-size:.9rem}
 .volume-btn{height:32px;border:1px solid var(--border);border-radius:6px;background:#21262d;color:var(--text);cursor:pointer;font:600 1.05rem/1 inherit}
 .volume-btn:hover:not(:disabled){border-color:#58a6ff;background:#30363d}
@@ -143,8 +98,8 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 
 /* System compact */
 .sys-panel{flex-shrink:0}
-.sys-grid{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:4px 10px;padding:8px 12px;font-size:.82rem}
-.sys-grid .label{color:var(--dim)}
+.sys-grid{display:grid;grid-template-columns:auto minmax(0,1fr);gap:5px 12px;padding:8px 12px;font-size:.82rem}
+.sys-grid .label{color:var(--dim);white-space:nowrap}
 .sys-grid .val{text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* System resources */
@@ -159,6 +114,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 .stat-bar-fill.green{background:var(--accent)}
 .stat-bar-fill.amber{background:var(--warn)}
 .stat-bar-fill.red{background:var(--danger)}
+.platform-stat{grid-column:1/-1}
 .platform-stat .resource-top{margin-bottom:0;height:17px}
 
 /* Conversation */
@@ -178,58 +134,33 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   .left{flex:0 0 auto;flex-basis:auto!important;width:100%;min-width:0;border-bottom:1px solid var(--border);max-height:50vh}
   .right{min-width:0;min-height:35vh}
   .splitter{display:none}
-}
   .cam-panel{min-height:260px}
+}
 </style>
 </head>
 <body>
 
 <header>
-  <div class="logo">&#129302; Reachy Mini <span>Vision Chat</span> <span style="color:var(--dim);font-weight:400;font-size:.95rem">&mdash; on <span id="headerPlatform">Jetson</span></span></div>
+  <div class="logo">Golova</div>
   <div class="header-right">
     <span class="client-count" id="clientCount"></span>
-    <span class="badge" id="platformBadge">Jetson</span>
     <div class="conn-status err" id="connStatus"><span class="conn-dot"></span> Disconnected</div>
   </div>
 </header>
 
 <div class="main">
-  <!-- Left: robot camera, face tracking, and resource metrics -->
+  <!-- Left: camera and resource metrics -->
   <div class="left">
     <div class="panel cam-panel">
       <div class="panel-hdr">
-        <span>Robot View</span>
+        <span>Camera</span>
         <span class="live-badge off" id="liveBadge">LIVE</span>
       </div>
       <div class="cam-wrap">
-        <img id="camImg" src="" alt="" style="display:none" crossorigin="anonymous">
-        <canvas class="cam-overlay" id="faceOverlay"></canvas>
+        <img id="camImg" src="" alt="Live camera" style="display:none" crossorigin="anonymous">
         <div class="cam-placeholder" id="camPlaceholder">Waiting for camera...</div>
       </div>
       <div class="cam-info" id="camInfo">No frames yet</div>
-    </div>
-    <div class="panel face-panel">
-      <div class="panel-hdr">
-        <span>Face Tracking</span>
-        <span class="track-badge off" id="trackBadge">OFF</span>
-      </div>
-      <div class="face-body">
-        <div class="face-crop-wrap">
-          <canvas id="faceCropCanvas" width="120" height="120"></canvas>
-          <div class="face-crop-placeholder" id="faceCropPlaceholder">No face<br>detected</div>
-        </div>
-        <div class="face-info">
-          <div class="track-status-row">
-            <span class="track-dot" id="trackDot"></span>
-            <span class="track-label" id="trackLabel" style="color:var(--dim)">No face</span>
-          </div>
-          <div class="track-stats" id="trackStats">Waiting for camera...</div>
-          <div class="track-axes">
-            <div class="axis-row"><span class="axis-cap">X</span><div class="axis-bar"><div class="axis-fill" id="axisX"></div></div></div>
-            <div class="axis-row"><span class="axis-cap">Y</span><div class="axis-bar"><div class="axis-fill" id="axisY"></div></div></div>
-          </div>
-        </div>
-      </div>
     </div>
 
     <div class="panel resource-panel">
@@ -259,7 +190,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
         <div class="resource-stat platform-stat">
           <div class="resource-top">
             <span class="resource-label">Platform</span>
-            <span class="resource-value" id="platformFooter">Jetson</span>
+            <span class="resource-value" id="platformFooter">--</span>
           </div>
         </div>
       </div>
@@ -271,29 +202,13 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     aria-valuemin="25" aria-valuemax="70" aria-valuenow="48"
     tabindex="0" title="Drag to resize; double-click to reset"></div>
 
-
-  <!-- Right: pipeline controls, system details, and conversation -->
+  <!-- Right: controls, system details, conversation -->
   <div class="right">
     <div class="panel pipe-panel">
       <div class="pipe-row">
-        <div class="pipe-stages" id="pipeStages">
-          <div class="stage active" data-stage="listening">&#127908; Listen</div>
-          <div class="flow-step">
-            <span class="flow-arrow" aria-hidden="true">&#8594;</span>
-            <div class="stage" data-stage="transcribing">&#128221; STT</div>
-          </div>
-          <div class="flow-step">
-            <span class="flow-arrow" aria-hidden="true">&#8594;</span>
-            <div class="stage" data-stage="thinking">&#129504; VLM</div>
-          </div>
-          <div class="flow-step">
-            <span class="flow-arrow" aria-hidden="true">&#8594;</span>
-            <div class="stage" data-stage="speaking">&#128266; TTS</div>
-          </div>
-        </div>
         <span class="pipe-status" id="pipeStatus" role="status" aria-live="polite">Connecting...</span>
         <button class="ptt-btn live" id="pttBtn" title="Waiting for microphone state" aria-label="Microphone control" disabled>
-          <svg id="micIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/><line id="micSlash" x1="1" y1="1" x2="23" y2="23" stroke="currentColor" stroke-width="2.5"/></svg>
+          <svg id="micIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/><line id="micSlash" x1="1" y1="1" x2="23" y2="23" stroke="currentColor" stroke-width="2.5"/></svg>
           <span id="pttLabel">Connecting...</span>
         </button>
       </div>
@@ -319,11 +234,8 @@ body.resizing iframe,body.resizing img{pointer-events:none}
         <span class="label">STT</span><span class="val" id="modelSTT">--</span>
         <span class="label">Status</span><span class="val" id="robotConn">--</span>
         <span class="label">VLM</span><span class="val" id="modelVLM">--</span>
-        <span class="label">Motors</span><span class="val" id="robotMotors">--</span>
         <span class="label">TTS</span><span class="val" id="modelTTS">--</span>
-        <span class="label">Head</span><span class="val" id="robotHead">--</span>
         <span class="label">VAD</span><span class="val" id="modelVAD">--</span>
-        <span class="label">Tracking</span><span class="val" id="robotTracking">--</span>
       </div>
     </div>
 
@@ -334,8 +246,8 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       </div>
       <div class="messages" id="messages">
         <div class="empty-state" id="emptyState">
-          <div>Speak to Reachy Mini to start a conversation.</div>
-          <div style="font-size:.8rem;margin-top:6px;color:var(--dim)">The robot listens, sees via camera, and responds via VLM + TTS.</div>
+          <div>Speak to Golova to start a conversation.</div>
+          <div style="font-size:.8rem;margin-top:6px;color:var(--dim)">Golova listens, sees through the camera, and answers with voice and text.</div>
         </div>
       </div>
     </div>
@@ -347,20 +259,18 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   const $ = id => document.getElementById(id);
 
   let ws = null, frameCount = 0, msgIdx = 0, currentAssistant = null;
-  let reconnectTimer = null, pttActive = null, pipelineStage = 'connecting', faceBoxTimer = null;
-  const camNatural = {w:640, h:480};
-  let lastFaceBox = null, lastCentered = false, trackingEnabled = false;
-  let faceHoldTimer = null;
-  const FACE_HOLD_MS = 2500;
+  let reconnectTimer = null, pttActive = null, pipelineStage = 'connecting';
+  let statsTimer = null;
 
   /* ── WebSocket ──────────────────── */
   function connect(){
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(`${proto}://${location.host}/ws`);
+    ws = new WebSocket(proto + '://' + location.host + '/ws');
     ws.onopen = () => {
       $('connStatus').className = 'conn-status ok';
       $('connStatus').innerHTML = '<span class="conn-dot"></span> Connected';
       if(reconnectTimer){ clearTimeout(reconnectTimer); reconnectTimer = null; }
+      pollStats();
     };
     ws.onclose = () => {
       $('connStatus').className = 'conn-status err';
@@ -377,7 +287,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       $('speakerSelect').disabled = true;
       setVolumeControls(false);
       $('volumeValue').textContent = '--%';
-      $('speakerStatus').textContent = 'Offline';
+      $('speakerStatus').textContent = '';
       reconnectTimer = setTimeout(connect, 3000);
     };
     ws.onerror = () => ws.close();
@@ -385,142 +295,28 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       let msg;
       try{ msg = JSON.parse(ev.data); } catch(e){ return; }
       switch(msg.type){
-        case 'frame':        onFrame(msg); break;
-        case 'status':       onStatus(msg); break;
-        case 'transcript':   onTranscript(msg); break;
-        case 'token':        onToken(msg); break;
-        case 'done':         onDone(msg); break;
-        case 'stats':        onStats(msg); break;
-        case 'robot':        onRobot(msg); break;
-        case 'info':         onInfo(msg); break;
-        case 'ptt_state':    onPttState(msg); break;
-        case 'speaker_state':onSpeakerState(msg); break;
+        case 'frame':         onFrame(msg); break;
+        case 'status':        onStatus(msg); break;
+        case 'transcript':    onTranscript(msg); break;
+        case 'token':         onToken(msg); break;
+        case 'done':          onDone(msg); break;
+        case 'stats':         onStats(msg); break;
+        case 'info':          onInfo(msg); break;
+        case 'ptt_state':     onPttState(msg); break;
+        case 'speaker_state': onSpeakerState(msg); break;
       }
     };
   }
 
   /* ── Frame handler ─────────────── */
-  let pendingFaceBox = null;
-
   function onFrame(msg){
     const img = $('camImg');
-
-    const hasFace = msg.face_detected && msg.face_box;
-    pendingFaceBox = hasFace ? msg.face_box : null;
-    const faceLost = msg.face_detected === false;
-    if(msg.centered != null) lastCentered = msg.centered;
-
-    img.onload = function(){
-      if(img.naturalWidth){ camNatural.w = img.naturalWidth; camNatural.h = img.naturalHeight; }
-      const cv = $('faceOverlay');
-      cv.width = cv.offsetWidth;
-      cv.height = cv.offsetHeight;
-
-      if(pendingFaceBox){
-        lastFaceBox = pendingFaceBox;
-        drawFaceBox(pendingFaceBox, lastCentered);
-        cropFace(pendingFaceBox);
-        showFaceCrop(true);
-        updateTrackPanel(pendingFaceBox, lastCentered);
-        resetFaceHold();
-      } else if(faceLost){
-        clearFaceBox();
-        scheduleFaceHide();
-      }
-    };
-
     img.src = 'data:image/jpeg;base64,' + msg.data;
     img.style.display = 'block';
     $('camPlaceholder').style.display = 'none';
     $('liveBadge').className = 'live-badge on';
     frameCount++;
-    $('camInfo').textContent = `Frame #${frameCount}`;
-  }
-
-  /* ── Face crop visibility with hold timer ── */
-  function resetFaceHold(){
-    if(faceHoldTimer){ clearTimeout(faceHoldTimer); faceHoldTimer = null; }
-  }
-
-  function scheduleFaceHide(){
-    if(faceHoldTimer) return;
-    faceHoldTimer = setTimeout(() => {
-      faceHoldTimer = null;
-      showFaceCrop(false);
-      setTrackIdle();
-    }, FACE_HOLD_MS);
-  }
-
-  function showFaceCrop(visible){
-    $('faceCropPlaceholder').style.display = visible ? 'none' : '';
-    $('faceCropCanvas').style.display = visible ? '' : 'none';
-  }
-
-  /* ── Face tracking panel ───────── */
-  function setTrackIdle(){
-    const dot = $('trackDot'), lbl = $('trackLabel');
-    dot.className = 'track-dot' + (trackingEnabled ? ' searching' : '');
-    lbl.textContent = trackingEnabled ? 'Searching\u2026' : 'No face';
-    lbl.style.color = 'var(--dim)';
-    $('trackStats').textContent = trackingEnabled ? 'Head holding position' : 'Tracking disabled';
-    setAxis('axisX', 0, true); setAxis('axisY', 0, true);
-  }
-
-  function updateTrackPanel(box, centered){
-    const cx = camNatural.w/2, cy = camNatural.h/2;
-    const fx = (box[0]+box[2])/2, fy = (box[1]+box[3])/2;
-    const ox = (fx - cx)/cx, oy = (fy - cy)/cy;   // -1..1
-
-    const dot = $('trackDot'), lbl = $('trackLabel');
-    if(centered){
-      dot.className = 'track-dot centered';
-      lbl.textContent = 'Centered'; lbl.style.color = 'var(--accent)';
-    } else {
-      dot.className = 'track-dot tracking';
-      lbl.textContent = 'Tracking'; lbl.style.color = '#58a6ff';
-    }
-    $('trackStats').textContent = 'offset ' + signed(ox) + ' \u00b7 ' + signed(oy);
-    setAxis('axisX', ox, centered);
-    setAxis('axisY', oy, centered);
-  }
-
-  function signed(v){ const p = Math.round(Math.abs(v)*100); return (v>=0?'+':'\u2212')+p+'%'; }
-
-  function setAxis(id, off, centered){
-    const fill = $(id);
-    const v = Math.max(-1, Math.min(1, off));
-    const half = Math.abs(v) * 50;          // % of half-width
-    fill.style.left = (v >= 0 ? 50 : 50 - half) + '%';
-    fill.style.width = half + '%';
-    fill.className = 'axis-fill' + (centered ? ' centered' : '');
-  }
-
-  function cropFace(box){
-    const img = $('camImg');
-    if(!img.naturalWidth) return;
-    const cv = $('faceCropCanvas');
-    const ctx = cv.getContext('2d');
-
-    const x1 = box[0], y1 = box[1], x2 = box[2], y2 = box[3];
-    const fw = x2 - x1, fh = y2 - y1;
-    if(fw < 5 || fh < 5) return;
-
-    const pad = Math.max(fw, fh) * 0.25;
-    const sx = Math.max(0, x1 - pad);
-    const sy = Math.max(0, y1 - pad);
-    const sw = Math.min(img.naturalWidth - sx, fw + pad * 2);
-    const sh = Math.min(img.naturalHeight - sy, fh + pad * 2);
-
-    const size = Math.max(sw, sh);
-    cv.width = 120;
-    cv.height = 120;
-
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, 120, 120);
-    const scale = 120 / size;
-    const dx = (120 - sw * scale) / 2;
-    const dy = (120 - sh * scale) / 2;
-    ctx.drawImage(img, sx, sy, sw, sh, dx, dy, sw * scale, sh * scale);
+    $('camInfo').textContent = 'Frame #' + frameCount;
   }
 
   /* ── Pipeline / transcript / chat ── */
@@ -537,18 +333,32 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       recording:'Recording...', transcribing:'Transcribing...',
       thinking:'Thinking...', speaking:'Speaking...'
     };
+    let text = labels[stage];
+    let isError = false;
+    if(!text && stage.indexOf('error') === 0){
+      text = stage.indexOf('error:') === 0 ? 'Error: ' + stage.slice(6).trim() : 'Error';
+      isError = true;
+    }
+    if(!text) text = stage;
     const status = $('pipeStatus');
-    status.textContent = labels[stage] || stage;
+    status.textContent = text;
     status.className = 'pipe-status ' + (
+      isError ? 'error' :
       stage === 'muted' ? 'muted' : stage === 'listening' ? 'live' :
       stage === 'connecting' ? '' : 'busy'
     );
+
+    const sys = $('robotConn');
+    if(sys){
+      if(isError) sys.textContent = text;
+      else if(stage === 'connecting' || stage === 'muted') sys.textContent = 'Ready';
+      else sys.textContent = text.replace('...', '');
+      sys.style.color = isError ? 'var(--danger)' : '';
+    }
   }
 
   function onStatus(msg){
-    const stages = $('pipeStages').querySelectorAll('.stage');
-    for(let s of stages) s.classList.toggle('active', s.dataset.stage === msg.stage);
-    pipelineStage = msg.stage;
+    pipelineStage = msg.stage || 'listening';
     renderPipelineStatus();
   }
 
@@ -556,9 +366,9 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     hideEmpty();
     const div = document.createElement('div');
     div.className = 'msg user';
-    div.innerHTML = `<div class="content">${esc(msg.text)}</div>`
-      + `<div class="meta">${msg.stt_time ? 'STT '+msg.stt_time.toFixed(1)+'s' : ''}`
-      + `${msg.duration ? ' \u00b7 '+msg.duration.toFixed(1)+'s' : ''}</div>`;
+    div.innerHTML = '<div class="content">' + esc(msg.text) + '</div>'
+      + '<div class="meta">' + (msg.stt_time ? 'STT ' + msg.stt_time.toFixed(1) + 's' : '')
+      + (msg.duration ? ' \u00b7 ' + msg.duration.toFixed(1) + 's' : '') + '</div>';
     $('messages').appendChild(div);
     scrollChat();
     msgIdx++;
@@ -582,70 +392,89 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       currentAssistant.querySelector('.content').classList.remove('cursor-blink');
       const meta = currentAssistant.querySelector('.meta');
       const parts = [];
-      if(msg.ttft != null) parts.push('TTFT '+msg.ttft.toFixed(1)+'s');
-      if(msg.vlm_time != null) parts.push('VLM '+msg.vlm_time.toFixed(1)+'s');
-      if(msg.tokens != null) parts.push(msg.tokens+' tok');
+      if(msg.presence === 'greeting') parts.push('Greeting');
+      else if(msg.presence === 'follow-up') parts.push('Follow-up');
+      if(msg.ttft != null) parts.push('TTFT ' + msg.ttft.toFixed(1) + 's');
+      if(msg.vlm_time != null) parts.push('VLM ' + msg.vlm_time.toFixed(1) + 's');
+      if(msg.tokens != null) parts.push(msg.tokens + ' tok');
       meta.textContent = parts.join(' \u00b7 ');
       currentAssistant = null;
       msgIdx++;
       updateMsgCount();
     }
+    if(msg.error){
+      pipelineStage = 'error: ' + msg.error;
+      renderPipelineStatus();
+    } else if(pipelineStage.indexOf('error') === 0){
+      pipelineStage = pttActive === false ? 'muted' : 'listening';
+      renderPipelineStatus();
+    }
   }
 
-  /* ── Stats / Robot / Info ────── */
-  function onStats(msg){
-    if(Number.isFinite(msg.cpu)) setBar('cpu', msg.cpu);
-    if(Number.isFinite(msg.gpu)) setBar('gpu', msg.gpu);
-    if(Number.isFinite(msg.ram_used) && Number.isFinite(msg.ram_total) && msg.ram_total > 0){
-      const ramPercent=msg.ram_used/msg.ram_total*100;
-      $('ramBar').style.width=Math.min(100, ramPercent).toFixed(0)+'%';
-      barColor($('ramBar'), ramPercent);
-      $('ramVal').textContent=msg.ram_used.toFixed(1)+' / '+msg.ram_total.toFixed(1)+' GB';
-      $('ramVal').title=$('ramVal').textContent;
+  /* ── Stats / Info ────── */
+  function applyStats(msg){
+    if(Number.isFinite(msg.cpu_pct)){
+      setBar('cpu', msg.cpu_pct);
+    } else if(Number.isFinite(msg.cpu)){
+      setBar('cpu', msg.cpu);
     }
-    if(msg.models) updateModels(msg.models);
+    const gpu = Number.isFinite(msg.gpu_pct) ? msg.gpu_pct : (Number.isFinite(msg.gpu) ? msg.gpu : null);
+    if(gpu !== null){
+      setBar('gpu', gpu);
+    } else {
+      $('gpuVal').textContent = '--';
+      $('gpuBar').style.width = '0%';
+      $('gpuBar').className = 'stat-bar-fill green';
+    }
+    if(Number.isFinite(msg.ram_used_mb) && Number.isFinite(msg.ram_total_mb) && msg.ram_total_mb > 0){
+      const usedGiB = msg.ram_used_mb / 1024;
+      const totalGiB = msg.ram_total_mb / 1024;
+      const pct = msg.ram_used_mb / msg.ram_total_mb * 100;
+      $('ramVal').textContent = usedGiB.toFixed(1) + ' / ' + totalGiB.toFixed(1) + ' GiB';
+      $('ramVal').title = $('ramVal').textContent;
+      $('ramBar').style.width = Math.min(100, pct).toFixed(0) + '%';
+      barColor($('ramBar'), pct);
+    }
     if(msg.platform){
-      $('platformBadge').textContent=msg.platform;
-      $('platformFooter').textContent=msg.platform;
-      $('platformFooter').title=msg.platform;
-      $('headerPlatform').textContent=msg.platform;
+      $('platformFooter').textContent = msg.platform;
+      $('platformFooter').title = msg.platform_full || msg.platform;
     }
-    if(msg.clients != null) $('clientCount').textContent = msg.clients+' viewer'+(msg.clients!==1?'s':'');
+    if(msg.vad){
+      $('modelVAD').textContent = 'Silero VAD ' + msg.vad;
+    }
   }
 
-  function onRobot(msg){
-    $('robotConn').textContent = msg.connected ? '\u2713 Connected' : '\u2717 Disconnected';
-    $('robotConn').style.color = msg.connected ? 'var(--accent)' : 'var(--danger)';
-    if(msg.motors != null) $('robotMotors').textContent = msg.motors ? 'Enabled' : 'Disabled';
-    if(msg.head != null) $('robotHead').textContent = msg.head;
+  function onStats(msg){
+    applyStats(msg);
+  }
 
-    const trackingOn = msg.tracking != null;
-    trackingEnabled = trackingOn;
-    const badge = $('trackBadge');
-    badge.className = 'track-badge ' + (trackingOn ? 'on' : 'off');
-    badge.textContent = trackingOn ? 'ON' : 'OFF';
-
-    const t = $('robotTracking');
-    if(trackingOn){ t.textContent = msg.tracking ? 'Active' : 'Idle'; t.style.color = msg.tracking ? 'var(--accent)' : 'var(--dim)'; }
-    else { t.textContent = 'Off'; t.style.color = 'var(--dim)'; }
-
-    // When the tracker reports no face, reflect it in the panel (unless a
-    // recent frame is still holding the crop visible).
-    if(msg.face_detected === false && !faceHoldTimer && $('faceCropCanvas').style.display === 'none'){
-      setTrackIdle();
-    }
+  function pollStats(){
+    fetch('/stats', {cache:'no-store'})
+      .then(r => r.ok ? r.json() : null)
+      .then(d => { if(d) applyStats(d); })
+      .catch(() => {});
   }
 
   function onInfo(msg){
     if(msg.models) updateModels(msg.models);
-    if(msg.platform){ $('platformBadge').textContent=msg.platform; $('platformFooter').textContent=msg.platform; $('platformFooter').title=msg.platform; $('headerPlatform').textContent=msg.platform; }
+    const sys = msg.system || {};
+    if(sys.stt) $('modelSTT').textContent = sys.stt;
+    if(sys.vlm) $('modelVLM').textContent = sys.vlm;
+    if(sys.tts) $('modelTTS').textContent = sys.tts;
+    if(sys.vad) $('modelVAD').textContent = sys.vad;
+    if(sys.status) $('robotConn').textContent = sys.status;
+    if(sys.platform || msg.platform){
+      const p = sys.platform || msg.platform;
+      $('platformFooter').textContent = p;
+      $('platformFooter').title = p;
+    }
   }
 
   function updateModels(m){
-    if(m.stt) $('modelSTT').textContent=m.stt;
-    if(m.vlm) $('modelVLM').textContent=m.vlm;
-    if(m.tts) $('modelTTS').textContent=m.tts;
-    if(m.vad) $('modelVAD').textContent=m.vad;
+    if(m.stt) $('modelSTT').textContent = m.stt;
+    if(m.vlm) $('modelVLM').textContent = m.vlm;
+    if(m.tts) $('modelTTS').textContent = m.tts;
+    if(m.vad) $('modelVAD').textContent = m.vad;
   }
 
   function onPttState(msg){
@@ -677,13 +506,13 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 
     if(!speakers.length){
       const option=document.createElement('option');
-      option.textContent='No speaker outputs found';
+      option.textContent='Default output';
       select.appendChild(option);
       select.disabled=true;
       setVolumeControls(false);
       $('volumeValue').textContent='--%';
       status.textContent=msg.error || '';
-      status.className='speaker-status err';
+      status.className='speaker-status';
       return;
     }
 
@@ -704,7 +533,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       setVolumeControls(false);
       $('volumeValue').textContent='--%';
     }
-    status.textContent=msg.error || (msg.aec_enabled ? 'AEC Active' : 'Direct');
+    status.textContent=msg.error || '';
     status.className='speaker-status' + (msg.error ? ' err' : '');
   }
 
@@ -748,7 +577,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   $('volumeUp').addEventListener('click', ()=>setVolumeFromUi(Number($('speakerVolume').value)+5, true));
 
   /* ── Resizable camera/control split ── */
-  const splitKey='reachy-layout-split';
+  const splitKey='golova-layout-split';
   const splitter=$('layoutSplitter'), leftPane=document.querySelector('.left'), main=document.querySelector('.main');
   function setSplit(percent, persist){
     if(window.innerWidth <= 768) return;
@@ -792,50 +621,12 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   setSplit(Number.isFinite(savedSplit) ? savedSplit : 48, false);
   window.addEventListener('resize', ()=>setSplit(parseFloat(leftPane.style.flexBasis)||48, false));
 
-  /* ── Drawing helpers ───────────── */
-  function drawFaceBox(box, centered){
-    const cv=$('faceOverlay'), ctx=cv.getContext('2d');
-    const cw=cv.width, ch=cv.height;
-    if(!cw||!ch) return;
-    const nw=camNatural.w, nh=camNatural.h, s=Math.min(cw/nw,ch/nh);
-    const ox=(cw-nw*s)/2, oy=(ch-nh*s)/2;
-    ctx.clearRect(0,0,cw,ch);
-
-    // Center target crosshair
-    const tcx=ox+nw*s/2, tcy=oy+nh*s/2, r=10;
-    ctx.strokeStyle='rgba(255,255,255,.35)'; ctx.lineWidth=1; ctx.setLineDash([]);
-    ctx.beginPath();
-    ctx.moveTo(tcx-r,tcy); ctx.lineTo(tcx+r,tcy);
-    ctx.moveTo(tcx,tcy-r); ctx.lineTo(tcx,tcy+r);
-    ctx.stroke();
-
-    // Face box (green when centered, blue while tracking)
-    const color = centered ? '#76b900' : '#58a6ff';
-    ctx.strokeStyle=color; ctx.lineWidth=2; ctx.setLineDash([6,3]);
-    ctx.strokeRect(ox+box[0]*s, oy+box[1]*s, (box[2]-box[0])*s, (box[3]-box[1])*s);
-    ctx.setLineDash([]);
-
-    // Line from face center toward target center
-    const fcx=ox+(box[0]+box[2])/2*s, fcy=oy+(box[1]+box[3])/2*s;
-    ctx.strokeStyle=color; ctx.globalAlpha=.5; ctx.lineWidth=1;
-    ctx.beginPath(); ctx.moveTo(fcx,fcy); ctx.lineTo(tcx,tcy); ctx.stroke();
-    ctx.globalAlpha=1;
-
-    if(faceBoxTimer) clearTimeout(faceBoxTimer);
-    faceBoxTimer = setTimeout(()=>ctx.clearRect(0,0,cw,ch), 600);
-  }
-
-  function clearFaceBox(){
-    const cv=$('faceOverlay'), ctx=cv.getContext('2d');
-    ctx.clearRect(0,0,cv.width,cv.height);
-    if(faceBoxTimer){ clearTimeout(faceBoxTimer); faceBoxTimer=null; }
-  }
-
+  /* ── Helpers ───────────── */
   function scrollChat(){ const m=$('messages'); m.scrollTop=m.scrollHeight; }
   function hideEmpty(){ const e=$('emptyState'); if(e) e.remove(); }
   function esc(s){ const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
   function setBar(prefix, percent){
-    const value=Math.max(0, Math.min(100, Number(percent)));
+    const value=Math.max(0, Math.min(100, Number(percent)||0));
     const bar=$(prefix+'Bar');
     bar.style.width=value.toFixed(0)+'%';
     barColor(bar, value);
@@ -846,7 +637,10 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   }
   function updateMsgCount(){ $('msgCount').textContent=msgIdx+' message'+(msgIdx!==1?'s':''); }
 
+  renderPipelineStatus();
   connect();
+  pollStats();
+  statsTimer=setInterval(pollStats, 2000);
 })();
 </script>
 </body>

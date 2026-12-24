@@ -22,14 +22,129 @@ that serves the single-page frontend and a WebSocket endpoint.
 
 import asyncio
 import json
+import os
+import platform
+import re
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 STATIC_DIR = Path(__file__).parent.parent / "static"
+
+
+def platform_names() -> tuple[str, str]:
+    """Return (short, full) platform name from the Jetson device tree."""
+    full = ""
+    try:
+        full = Path("/proc/device-tree/model").read_bytes().decode("utf-8", "replace").strip("\x00 ").strip()
+    except Exception:
+        full = ""
+    if not full:
+        full = platform.platform()
+    short = full
+    for key in ("Orin Nano", "Orin NX", "Orin AGX", "Xavier NX", "Xavier AGX", "TX2", "Nano"):
+        if key.lower() in full.lower():
+            short = f"Jetson {key}"
+            break
+    else:
+        short = full[:40]
+    return short, full
+
+
+def _gpu_pct() -> Optional[float]:
+    """Jetson GPU load from sysfs (0..1000 -> 0..100%); None when unavailable."""
+    for path in ("/sys/devices/platform/gpu.0/load", "/sys/devices/gpu.0/load"):
+        try:
+            raw = float(Path(path).read_text().strip())
+            return round(max(0.0, min(100.0, raw / 10.0)), 1)
+        except Exception:
+            continue
+    return None
+
+
+def _ram_usage_mb() -> tuple[int, int]:
+    total_kb = avail_kb = None
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemTotal:"):
+                total_kb = int(line.split()[1])
+            elif line.startswith("MemAvailable:"):
+                avail_kb = int(line.split()[1])
+            if total_kb is not None and avail_kb is not None:
+                break
+    except Exception:
+        pass
+    if not total_kb or avail_kb is None:
+        return 0, 0
+    total_mb = int(round(total_kb / 1024.0))
+    used_mb = int(round((total_kb - avail_kb) / 1024.0))
+    return used_mb, total_mb
+
+
+class SystemStats(threading.Thread):
+    """Background CPU sampler + live RAM/GPU/platform snapshot for /stats."""
+
+    def __init__(self):
+        super().__init__(daemon=True, name="system-stats")
+        self._lock = threading.Lock()
+        self._prev_cpu: Optional[tuple[float, float]] = None
+        self._cpu_pct = 0.0
+        self._stop = threading.Event()
+        self._first_sample = True
+        self._sample_cpu()
+
+    def _sample_cpu(self) -> None:
+        try:
+            parts = Path("/proc/stat").read_text().splitlines()[0].split()
+            vals = [float(x) for x in parts[1:]]
+            if len(vals) < 4:
+                return
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0.0)
+            total = sum(vals)
+            with self._lock:
+                if self._prev_cpu is not None:
+                    d_total = total - self._prev_cpu[1]
+                    d_idle = idle - self._prev_cpu[0]
+                    if d_total > 0:
+                        self._cpu_pct = round(max(0.0, min(100.0, (d_total - d_idle) / d_total * 100.0)), 1)
+                self._prev_cpu = (idle, total)
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        while not self._stop.wait(1.0):
+            self._sample_cpu()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            cpu = self._cpu_pct
+        used_mb, total_mb = _ram_usage_mb()
+        short, full = platform_names()
+        return {
+            "cpu_pct": cpu,
+            "gpu_pct": _gpu_pct(),
+            "ram_used_mb": used_mb,
+            "ram_total_mb": total_mb,
+            "platform": short,
+            "platform_full": full,
+        }
+
+
+_SYSTEM_STATS: Optional[SystemStats] = None
+_SYSTEM_STATS_LOCK = threading.Lock()
+
+
+def get_system_stats() -> SystemStats:
+    global _SYSTEM_STATS
+    with _SYSTEM_STATS_LOCK:
+        if _SYSTEM_STATS is None:
+            _SYSTEM_STATS = SystemStats()
+            _SYSTEM_STATS.start()
+        return _SYSTEM_STATS
 
 
 class Broadcaster:
@@ -52,6 +167,8 @@ class Broadcaster:
         self._speaker_getter: Optional[Callable[[], dict]] = None
         self._speaker_setter: Optional[Callable[[str], dict]] = None
         self._speaker_volume_setter: Optional[Callable[[int], dict]] = None
+        self._info_provider: Optional[Callable[[], dict]] = None
+        self._vad_getter: Optional[Callable[[], str]] = None
 
     def set_loop(self, loop: asyncio.AbstractEventLoop):
         self._loop = loop
@@ -90,6 +207,29 @@ class Broadcaster:
         self._speaker_getter = getter
         self._speaker_setter = setter
         self._speaker_volume_setter = volume_setter
+
+    def set_info_provider(self, provider: Callable[[], dict]):
+        """Provide a fresh info message for every newly connected UI client."""
+        self._info_provider = provider
+
+    def get_info_payload(self) -> Optional[dict]:
+        if not self._info_provider:
+            return None
+        try:
+            return self._info_provider()
+        except Exception as exc:
+            return {"type": "info", "error": str(exc)}
+
+    def configure_vad(self, getter: Callable[[], str]):
+        self._vad_getter = getter
+
+    def get_vad_state(self) -> Optional[str]:
+        if not self._vad_getter:
+            return None
+        try:
+            return str(self._vad_getter())
+        except Exception:
+            return None
 
     def get_speaker_state(self) -> dict:
         if not self._speaker_getter:
@@ -170,11 +310,20 @@ class Broadcaster:
 
 
 def create_app(broadcaster: Broadcaster) -> FastAPI:
-    app = FastAPI(title="Reachy Mini Vision Chat")
+    app = FastAPI(title="Golova")
 
     @app.on_event("startup")
     async def _startup():
         broadcaster.set_loop(asyncio.get_event_loop())
+        get_system_stats()
+
+    @app.get("/stats")
+    async def _stats():
+        stats = get_system_stats().snapshot()
+        vad = broadcaster.get_vad_state()
+        if vad:
+            stats["vad"] = vad
+        return JSONResponse(stats)
 
     @app.get("/")
     async def _index():
@@ -192,6 +341,9 @@ def create_app(broadcaster: Broadcaster) -> FastAPI:
         q: asyncio.Queue = asyncio.Queue(maxsize=128)
         broadcaster.register(q)
 
+        info = broadcaster.get_info_payload()
+        if info:
+            q.put_nowait(info)
         q.put_nowait({"type": "ptt_state", "active": broadcaster.ptt_active})
         q.put_nowait(broadcaster.get_speaker_state())
 

@@ -47,6 +47,7 @@ import argparse
 import os
 import sys
 import threading
+import subprocess
 import time
 from pathlib import Path
 
@@ -72,7 +73,7 @@ from app.recognition import FaceRecognizer, VoiceEmbedder
 from app.stt import STT, resolve_stt_config
 from app.streaming import StreamingRuPipeline
 from app.translate import tr_en2ru, tr_en2ru_safe  # re-exported for tests
-from app.web import Broadcaster, start_web_server
+from app.web import Broadcaster, platform_names, start_web_server
 
 console = Console()
 
@@ -112,6 +113,63 @@ def frame_broadcast(cam, broadcaster, fps=10.0):
 def capture_one_frame(cam):
     frame = cam.read_live()
     return frame
+
+
+def _pactl_sink_descriptions() -> dict:
+    """Human-readable Description per PulseAudio/PipeWire sink id."""
+    try:
+        r = subprocess.run(["pactl", "list", "sinks"], capture_output=True, text=True, timeout=3)
+    except Exception:
+        return {}
+    out, cur = {}, None
+    for line in r.stdout.splitlines():
+        s = line.strip()
+        if s.startswith("Name:"):
+            cur = s.split(":", 1)[1].strip()
+        elif s.startswith("Description:") and cur:
+            out[cur] = s.split(":", 1)[1].strip()
+    return out
+
+
+def _speaker_state_for_ui(mic, tts) -> dict:
+    """Speaker selector state: real descriptions, or always at least one output entry."""
+    try:
+        state = dict(mic.speaker_state())
+    except Exception as exc:
+        state = {"speakers": [], "selected": None, "error": str(exc)}
+    speakers = list(state.get("speakers") or [])
+    if speakers:
+        desc = _pactl_sink_descriptions()
+        enriched = []
+        for sp in speakers:
+            item = dict(sp)
+            if item.get("id") in desc:
+                item["label"] = desc[item["id"]]
+            enriched.append(item)
+        state["speakers"] = enriched
+        return state
+    tts_sink = getattr(tts, "sink", None) if tts is not None else None
+    if tts_sink:
+        low = tts_sink.lower()
+        label = "Stub output (null sink)" if ("null" in low or "stub" in low) else f"Default output ({tts_sink})"
+        rid = tts_sink
+    else:
+        try:
+            default_sink = subprocess.run(
+                ["pactl", "get-default-sink"], capture_output=True, text=True, timeout=3
+            ).stdout.strip()
+        except Exception:
+            default_sink = ""
+        desc = _pactl_sink_descriptions()
+        if default_sink:
+            rid = default_sink
+            label = desc.get(default_sink, default_sink)
+        else:
+            rid = "default"
+            label = "Default output"
+    state["speakers"] = [{"id": rid, "label": label}]
+    state["selected"] = rid
+    return state
 
 
 def _audio_debug_on() -> bool:
@@ -563,6 +621,14 @@ def main():
             tts = None
 
     broadcaster = Broadcaster()
+    broadcaster.configure_speakers(
+        lambda: _speaker_state_for_ui(mic, tts),
+        mic.select_speaker,
+        mic.set_speaker_volume,
+    )
+    broadcaster.configure_vad(
+        lambda: "speaking" if getattr(mic, "speech_active", None) is not None and mic.speech_active.is_set() else "idle"
+    )
 
     # ── A2: presence trigger + auto-enrollment (ONNX, env-gated) ──
     runtime_state = RuntimeState()
@@ -581,9 +647,9 @@ def main():
             else:
                 print(f"[presence] voice embedder model missing: {voice_path} (voice enrollment disabled)", flush=True)
             try:
-                face_threshold = float(os.getenv("FACE_MATCH_THRESHOLD", "0.5"))
+                face_threshold = float(os.getenv("FACE_MATCH_THRESHOLD", "0.42"))
             except ValueError:
-                face_threshold = 0.5
+                face_threshold = 0.42
             presence_stop = threading.Event()
             presence = PresenceLoop(
                 cam, face_recognizer, llm, tts, memory, pipeline_busy, runtime_state,
@@ -614,27 +680,47 @@ def main():
     )
 
     # ── Web server ─────────────────────────────────────────────
+    def build_info_payload() -> dict:
+        plat_short, _plat_full = platform_names()
+        vad_state = "speaking" if mic.speech_active.is_set() else "idle"
+        stt_label = f"faster-whisper {stt_model} / {stt.device} / {stt.compute_type}"
+        vlm_label = llm.model or "unknown"
+        tts_label = f"Piper {piper_voice}" if tts else "off"
+        vad_label = f"Silero VAD {vad_state}"
+        return {
+            "type": "info",
+            "models": {"stt": stt_label, "vlm": vlm_label, "tts": tts_label, "vad": vad_label},
+            "platform": plat_short,
+            "system": {
+                "stt": stt_label,
+                "vlm": vlm_label,
+                "tts": tts_label,
+                "vad": vad_label,
+                "status": "Ready",
+                "platform": plat_short,
+            },
+            "config": {
+                "assistant_lang": assistant_lang,
+                "ru_mode": ru_mode,
+                "stt_model": stt_model,
+                "stt_lang": stt_lang,
+                "stt_device": stt.device,
+                "stt_compute_type": stt.compute_type,
+                "tts": bool(tts),
+                "piper_voice": piper_voice if tts else None,
+                "memory": bool(memory),
+                "memory_db": memory.db_path if memory else None,
+                "presence": bool(presence),
+                "presence_models": presence_models,
+                "aec_enabled": enable_aec,
+                "mic_gain": mic_gain,
+            },
+        }
+
+    broadcaster.set_info_provider(build_info_payload)
     start_web_server(broadcaster, host="0.0.0.0", port=args.port)
     time.sleep(0.5)
-    broadcaster.send({
-        "type": "info",
-        "models": {"vlm": llm.model},
-        "platform": "Reachy Mini Vision Chat (audio)",
-        "config": {
-            "assistant_lang": assistant_lang,
-            "ru_mode": ru_mode,
-            "stt_model": stt_model,
-            "stt_lang": stt_lang,
-            "stt_device": stt.device,
-            "stt_compute_type": stt.compute_type,
-            "tts": bool(tts),
-            "piper_voice": piper_voice if tts else None,
-            "memory": bool(memory),
-            "memory_db": memory.db_path if memory else None,
-            "presence": bool(presence),
-            "presence_models": presence_models,
-        },
-    })
+    broadcaster.send(build_info_payload())
 
     # ── Background: frame broadcast ────────────────────────────
     threading.Thread(

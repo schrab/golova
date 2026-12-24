@@ -1,4 +1,4 @@
-# Web Vision Chat — Reachy Mini Jetson Assistant (Vision + Audio + Russian)
+# Golova — Web Vision Chat (Jetson Assistant, Vision + Audio + Russian)
 
 **Date:** Thu Dec 24 2026  
 **Target:** NVIDIA Jetson Orin Nano 8GB (Super), JetPack 7.2 (L4T r38), Python 3.12  
@@ -187,6 +187,19 @@ setsid nohup bash ~/start_minimal_ws.sh > ~/run_web_vision_chat_minimal.log 2>&1
   - `{"type":"done","ttft":..,"vlm_time":..,"tokens":..,"stt_time":..,"translate_time":..,"first_ru_time":..,"en":"<EN answer>","ru":"<RU answer>"}`
 - TTS (when `ENABLE_TTS=1`): the streaming TTS worker calls `PiperTTS.speak(sentence)` per translated sentence; Piper synthesizes it in the worker, writes a temp WAV (22.05 kHz) and plays via `paplay`, starting while the VLM is still generating. `wait_tts()` drains playback before `mic.resume()`.
 - Errors never crash the loop: translation failure -> English passthrough (merged into the stream); VLM failure -> `done` with `error` (mic resumes); Piper worker crash -> respawned on next sentence, text-only continues if it cannot; pipeline threads are always shut down in a `finally` block
+
+### Web UI revamp (Dec 24 2026)
+
+**Scope:** `static/index.html`, `app/web.py`, `run_web_vision_chat_audio.py` (audio chat UI on port 8092 only; pipeline/presence/memory/STT/recognition untouched; WS message types unchanged, `info` extended).
+
+- **Header rebrand:** logo/title is plain **Golova**; removed `headerPlatform`, `platformBadge` and all "Reachy Mini Vision Chat (audio)" text. Header keeps connection status + client count.
+- **Face Tracking removed:** deleted the face panel (`faceCropCanvas`, `trackDot/trackLabel/trackStats`, `axisX/axisY`) and the camera `faceOverlay` canvas with all JS handlers/CSS; left column is camera + System Resources only.
+- **Pipeline stage chips removed:** deleted `.pipe-stages` / `[data-stage]` and JS toggling `.stage.active`; mute button + `#pipeStatus` remain in `.pipe-row`.
+- **System Resources (real data):** new `GET /stats` (polled every 2 s) backed by `app.web.SystemStats`:
+  `cpu_pct` from `/proc/stat` two-sample delta (background thread samples every 1 s, cached), `ram_used_mb = round((MemTotal - MemAvailable)/1024)` + `ram_total_mb` from `/proc/meminfo`, `gpu_pct` from `/sys/devices/platform/gpu.0/load` (0..1000 scale; `null` if absent → UI shows `--`), `platform` short from `/proc/device-tree/model` (e.g. `Jetson Orin Nano`) with `platform_full` in `title`, plus `vad` state. RAM shown as `used / total` GiB.
+- **System panel trimmed/populated:** removed Motors/Head/Tracking rows; live rows are `STT` (`faster-whisper <model> / <device> / <compute>`), `VLM` (GGUF name), `TTS` (`Piper <voice>` or `off`), `VAD` (`Silero VAD idle|speaking`) and `Status` (Ready/Listening/Transcribing/Thinking/Speaking/Error). Backend `broadcaster.set_info_provider()` sends a fresh `info` on every WS connect containing `models`, `system`, `platform` and `config`.
+- **Speaker selector:** `run_web_vision_chat_audio.py` wraps `mic.speaker_state()` with `_pactl_sink_descriptions()` (`pactl list sinks` → human-readable `Description`) and guarantees at least one entry: real sink(s), else `Stub output (null sink)` if `TTS_SINK` is null/stub, else `Default output` from `pactl get-default-sink`; the selector is enabled with the selected device name and uses existing WS `set_speaker` / `set_speaker_volume`; `#speakerStatus` is blank when healthy.
+- **Verification:** live service restarted (chat :8092 200 in 9 s, Cosmos :8090 200, 1671 MiB available, Swap 0B, OOM 0). `GET /stats` → `{"cpu_pct":0.0,"gpu_pct":0.0,"ram_used_mb":5826,"ram_total_mb":7485,"platform":"Jetson Orin Nano","platform_full":"NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super","vad":"idle"}`. WS connect returned `info` with `models.{stt,vlm,tts,vad}` = `faster-whisper small / cuda / float16`, `Cosmos-Reason2-2B-Q4_K_M.gguf`, `Piper ru_RU-dmitri-medium`, `Silero VAD idle`, and `speaker_state` with `Built-in Audio Analog Stereo` selected (volume 40). Chromium live page: title/header `Golova`, no Face Tracking/pipeline-stage/face-overlay elements, no Reachy/Vision Chat text, zero console errors (inline favicon; live resource values updating), platform shown full-width. Tests unchanged and passing: `test_presence` 25/25, `test_memory` 19/19, `test_recognition` 5/5, `test_streaming` 4/4, `test_stt_config` PASS, `smoke_test` 6/6.
 
 ### Streaming sentence translation + TTS (P1, Dec 24 2026)
 
@@ -564,6 +577,8 @@ Process RSS (A2 live): `llama-server` 3452 MB (`-ngl 999 -c 4096 --image-min-tok
 | `~/golova/app/` | Needed app modules (`audio`, `camera`, `config`, `llm`, `pipeline`, `stt`, `web`, `translate`, `piper_tts_client`, `piper_worker`) |
 | `~/golova/app/translate.py` | Inline CT2 en->ru translator (`tr_en2ru`, `tr_en2ru_safe`) |
 | `~/golova/app/streaming.py` | Incremental sentence splitter + streaming translator/TTS pipeline (`SentenceStream`, `StreamingRuPipeline`) |
+| `~/golova/static/index.html` | Golova Web UI (header branding, camera + resources, mute/speaker controls, system panel, chat; no face-tracking panel/overlay or pipeline-stage chips) |
+| `~/golova/app/web.py` | FastAPI `/` + `/stats` + `/ws` server, `Broadcaster`, `SystemStats` (CPU/RAM/GPU/platform), info/speaker/VAD getters |
 | `~/golova/app/recognition.py` | ONNX face detector/embedder + WeSpeaker voice embedder + pure NumPy Kaldi fbank (`FaceRecognizer`, `VoiceEmbedder`, `compute_fbank`) |
 | `~/golova/app/presence.py` | `PresenceLoop`, `RuntimeState`, `DescriptionWorker`, name regex/VLM extraction |
 | `~/golova/scripts/test_recognition.py` | Offline A2 ONNX recognition tests (5 cases) |
@@ -651,7 +666,15 @@ paplay /tmp/t.wav
 ```
 
 ### WebSocket check
-Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russian -> receive `transcript` (English, `translated:true`), `token` (Russian), `done` with `en`/`ru`/`stt_time`/`translate_time`/`vlm_time`, and audible Russian speech from speakers.
+Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russian -> receive `transcript` (English, `translated:true`), `token` (Russian), `done` with `en`/`ru`/`stt_time`/`translate_time`/`vlm_time`, and audible Russian speech from speakers. On connect the first messages are `info` (models + `system` + `config`), `ptt_state`, `speaker_state`.
+
+### UI / stats check
+```bash
+curl -s http://127.0.0.1:8092/stats            # live cpu_pct / gpu_pct / ram_used_mb / ram_total_mb / platform / platform_full / vad
+curl -s http://127.0.0.1:8092/ | grep -oE "Golova|Reachy|Jetson|Vision Chat" | sort | uniq -c   # only Golova in HTML
+```
+Open `http://<jetson-ip>:8092/`: header `Golova` + Connected, System Resources updates within 2 s, System panel shows
+STT/VLM/TTS/VAD/Status, speaker dropdown enabled with the real sink description (or `Stub output`/`Default output`), no console errors.
 
 ### A2 presence / recognition checks
 ```bash
