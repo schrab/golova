@@ -29,7 +29,7 @@ No Reachy robot control/motors, no wake word.
 | A2 presence/auto-enrollment (ONNX CPU) | `app/presence.py`, `app/recognition.py` | — |
 
 ```
-I2S2 mic (INMP441, left ch) -> PipeWire --channels=1 -> gain (MIC_GAIN=30, tanh) -> Silero VAD (always on, never paused; optional webrtc AEC route via AEC_ENABLED=1)
+I2S2 mic (INMP441, left ch) -> arecord hw (native S32_LE 2ch 48k) -> (L+R)/2 + 65-tap band-pass FIR (300-3700 Hz) + 3:1 decimation -> 16k mono -> gain (MIC_GAIN=30, tanh) -> Silero VAD (adaptive noise floor, never paused; optional webrtc AEC route via AEC_ENABLED=1)
 Silero VAD -> faster-whisper (language=ru, task=translate; CUDA fp16 worker, CPU fallback) -> EN transcript (UI/log)
 VAD speech_start during THINKING/SPEAKING -> barge-in: stop filler/paplay, cancel streaming/TTS, done{interrupted:true}, next utterance
 Camera (IMX219 CSI via nvarguscamerasrc/GStreamer) + EN transcript -> Cosmos-Reason2-2B (:8090) -> EN answer (streamed)
@@ -164,7 +164,7 @@ Hardware (connected and verified): MAX98357A **mono** I2S DAC + INMP441 mono mic
 - NVIDIA Jetson Orin Nano 8GB, JetPack 7.2, Python 3.12 (tested with `llama-server` from
   `/opt/jetson-gemma4-assistant/bin-turboquant/llama-server`)
 - Camera: **IMX219** on the 24-pin CSI connector (current hardware: physical CAM1 with `IMX219-C` overlay, 15-to-22-pin adapter), GStreamer/`nvarguscamerasrc`, system `python3-opencv` 4.6 with **GStreamer: YES** + `v4l-utils` (pip `cv2` lacks GStreamer). USB webcam remains as `CAMERA_SOURCE=usb` fallback.
-- Mic input: PipeWire/PulseAudio capture (current fallback `platform-sound` / APE ADMAIF); USB webcam mic works via `resolve_mic_input()` when present. Tools: `paplay`, `parecord`, `pactl` from `pulseaudio-utils`.
+- Mic input: pure-ALSA `hw` capture by default (APE ADMAIF/I2S2, `MIC_BACKEND=alsa`; `pipewire` reverts to the parecord route); USB webcam mic works via `resolve_mic_input()` when present. Tools: `paplay`, `parecord`, `pactl` from `pulseaudio-utils`.
 - Python packages:
 
 ```bash
@@ -252,7 +252,8 @@ sudo systemctl stop golova-audio    # stays down until start/next boot
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` VAD start/end/reject, STT text/empty, filter, barge-in); mic pause/resume no longer occurs per turn |
 | `AEC_ENABLED` | `0` | `1` = launcher loads WebRTC `module-echo-cancel` (`i2s_aec_source`, exact args; idempotent; native PipeWire config fallback) and exports `MIC_SOURCE=i2s_aec_source` -- **heard to distort I2S2 playback on this hardware, hence off by default**; `0` (default) = raw I2S source (clean sound; echo rejected by VAD floor + Silero) |
 | `I2S_KEEPALIVE` | `1` | keeps the I2S sink permanently RUNNING via a silent `paplay --raw /dev/zero` stream: playback suspend/resume transitions intermittently orphaned the long-lived capture stream (mic/VAD silently idle until the next graph event or restart; live Dec 25 2026), and `MicRecorder` now also has a 5 s stall watchdog that restarts `parecord` automatically (`[audio] mic stall` under `AUDIO_DEBUG=1`); `0` disables the keep-alive |
-| `MIC_SOURCE` | derived by launcher (`i2s_aec_source` with AEC on; raw I2S source with AEC off) | highest-precedence capture source for `resolve_mic_input()`; leave unset to fall through to `i2s_mic` → USB Audio → `platform-sound` |
+| `MIC_BACKEND` | `alsa` | `alsa` = pure-ALSA capture: native `hw:X,0` S32_LE 2ch 48k arecord + software (L+R)/2 + band-pass FIR (300-3700 Hz) + 3:1 decimation to 16k mono — plughw silently ignores requested format/rate and streams native, and PipeWire capture streams intermittently degraded to trickle/burst delivery (the root cause of the recurring VAD-idle deafness); `pipewire` = legacy parecord route (forced when `AEC_ENABLED=1`) |
+| `MIC_SOURCE` | derived by launcher (`i2s_aec_source` with AEC on; raw I2S source with AEC off; only used by the `pipewire` backend) | highest-precedence capture source for `resolve_mic_input()`; leave unset to fall through to `i2s_mic` → USB Audio → `platform-sound` |
 | `MIC_GAIN` | `30.0` | software mic pre-gain with tanh soft limiter; INMP441 raw speech ~0.0002-0.0003 rms needs ~30× (onsets were marginal at 20×; measured post-gain peaks ≤0.03 at 20× → ≤0.045 at 30×, far from the tanh limiter); PipeWire `--channels=1` downmix halves left-channel level so effective left gain is ~10×; normal-distance RMS target ~0.004-0.006; clipping check at 20: loud ~3 s speech at ~20 cm must give `np.abs(wave).max() < 0.95` (target < 0.9), else back off to 15; never exceed 25 without re-measuring; use 3.0 for USB webcam mic |
 | `ENABLE_THINKING_FILLER` | `1` | pre-synthesize/cache the ~30 s vowel-cycle filler ("Ааа… Ооо… Ууу… Ыыы" ×2, looped whole) at `cache/thinking_filler.wav` (regenerated if missing or voice/text changed; THINKING_FILLER_TEXT overrides) and loop it on `TTS_SINK` during THINKING; `0` disables |
 | `THINKING_FILLER_VOLUME` | `0.4` | filler amplitude scale, clamped to 0.35–0.45 |
@@ -373,7 +374,9 @@ pipeline waits for playback. The mic is never paused: VAD runs on its own thread
 ## Audio pipeline: AEC, thinking filler, barge-in (Dec 24 2026)
 
 ```
-INMP441 (I2S2, left ch) -> parecord --channels=1 -> gain MIC_GAIN=20 (tanh)
+INMP441 (I2S2, left ch) -> arecord hw:1,0 (native S32_LE 2ch 48k)
+  -> (L+R)/2 downmix -> 65-tap Hamming band-pass FIR (300-3700 Hz; removes fan/HVAC rumble)
+  -> 3:1 decimation to 16k mono 512-sample chunks -> gain MIC_GAIN=30 (tanh)
   -> (AEC_ENABLED=1 only: module-echo-cancel i2s_aec_source, webrtc; TTS_SINK must equal its sink_master;
      default route is the raw I2S source with no module in the path)
   -> Silero VAD thread (always listening; never paused during TTS)
@@ -399,6 +402,8 @@ INMP441 (I2S2, left ch) -> parecord --channels=1 -> gain MIC_GAIN=20 (tanh)
   (0.4, clamped 0.35–0.45), looped via `paplay --device=TTS_SINK`. Started after STT before the VLM call,
   stopped before the first TTS sentence and on barge-in/VLM error/shutdown; the ~0.1 s paplay
   loop-restart gap practically never occurs inside a THINKING window.
+- **STT robustness:** this mic delivers normal-distance speech at very low absolute levels; quiet utterances are normalized to a 0.25 peak before Whisper (its greedy beam=1 decode returned empty on quiet-but-clean audio), and segments Whisper cannot decode broadcast «(не расслышал)» in the UI instead of being silently dropped.
+- **Mic watchdog:** a `mic_health` heartbeat logs listening/queue/drop state every 5 s; the capture watchdog auto-restarts arecord/parecord on no-data (5 s), all-silent buffers, or trickle rate (<10 chunks/s, expect ~31), with an 8 s grace for fresh streams; a VAD-level exception restarts the VAD loop instead of killing the service.
 - **Barge-in semantics:** VAD `speech_start` during THINKING/SPEAKING sets `barge_in_event`, stops filler,
   kills the active `paplay` via `PiperTTS.stop_playback()`, discards queued TTS sentences and aborts the
   streaming translator; a single `done` with `"interrupted": true` and partial `ru`/`en` is sent. Tokens
