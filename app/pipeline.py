@@ -827,6 +827,35 @@ class MicRecorder:
             "-c", str(CHANNELS), "-t", "raw",
         ]
 
+    def _capture_watchdog(self):
+        """Restart capture when the PipeWire stream stalls (no chunks for 5 s).
+
+        Live Dec 25 2026: after sink suspend/resume transitions a long-lived
+        parecord stream can be orphaned (node RUNNING, no buffers delivered);
+        the mic shows "VAD idle" until the next graph event or a restart.
+        A kill+respawn heals it immediately. Quiet audio still produces ~31
+        chunks/s, so a 5 s gap means a stalled stream, not silence.
+        """
+        while self.alive:
+            time.sleep(1.0)
+            try:
+                last = getattr(self, "_last_chunk_ts", None)
+                if last is None:
+                    continue
+                stall = time.monotonic() - last
+                if stall < 5.0:
+                    continue
+                self._last_chunk_ts = time.monotonic()  # avoid restart storms
+                audio_debug(f"mic stall {stall:.1f}s; restarting capture")
+                self.console.print(f"  [yellow]mic stalled {stall:.0f}s; restarting capture[/yellow]")
+                with self._route_lock:
+                    self._stop_capture()
+                    ok = self._start_capture()
+                if not ok:
+                    audio_debug("mic capture restart failed; will retry")
+            except Exception as exc:
+                audio_debug(f"capture watchdog error: {exc}")
+
     def _start_capture(self) -> bool:
         rec_cmd = self._record_command()
         for attempt in range(3):
@@ -835,6 +864,11 @@ class MicRecorder:
             if proc.poll() is None:
                 self._proc = proc
                 threading.Thread(target=self._reader, args=(proc,), daemon=True).start()
+                if not getattr(self, "_watchdog_started", False):
+                    self._watchdog_started = True
+                    threading.Thread(
+                        target=self._capture_watchdog, daemon=True, name="capture-watchdog"
+                    ).start()
                 return True
             err = proc.stderr.read().decode(errors="replace").strip()
             self.console.print(f"  [red]Mic attempt {attempt+1} failed: {err}[/red]")
@@ -951,6 +985,7 @@ class MicRecorder:
         return self._add_aec_state(self.speaker_selector.set_volume(volume))
 
     def _reader(self, proc: subprocess.Popen):
+        self._last_chunk_ts = time.monotonic()
         while self.alive and proc.poll() is None:
             raw = proc.stdout.read(self.chunk_bytes)
             if not raw:
@@ -959,6 +994,7 @@ class MicRecorder:
                     if err:
                         self.console.print(f"\n  [red]audio capture died: {err}[/red]")
                 break
+            self._last_chunk_ts = time.monotonic()
             if proc is self._proc and self.listening.is_set():
                 if self._waiting_first_chunk:
                     self._waiting_first_chunk = False

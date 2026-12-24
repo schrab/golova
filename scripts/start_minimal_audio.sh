@@ -194,6 +194,25 @@ else
   export MIC_SOURCE="${RAW_SOURCE:-${MIC_SOURCE:-}}"
   export TTS_SINK="${TTS_SINK:-${RAW_SINK:-}}"
 fi
+# ── I2S sink keep-alive (prevents capture-stream stalls) ──────────────────
+# Live Dec 25 2026: with nothing holding the I2S sink open, every playback
+# start/stop suspends/resumes the shared I2S2 graph, and the long-lived capture
+# stream was intermittently orphaned (node RUNNING but no buffers -> "VAD idle"
+# until the next graph event or restart). AEC-on sessions never stalled because
+# the module held the sink open. A permanent digital-silence stream keeps the
+# sink RUNNING (speaker stays silent; normal graph quantum, unlike the AEC
+# module's 10 ms one that distorted playback).
+if [ "${AEC_ENABLED}" != "1" ] && [ "${I2S_KEEPALIVE:-1}" = "1" ] && [ -n "${RAW_SINK:-}" ]; then
+  if paplay --help 2>&1 | grep -q -- --raw; then
+    pkill -f "paplay --raw" 2>/dev/null || true
+    setsid nohup paplay --raw --format=s16le --rate=48000 --channels=2 \
+      --device="${RAW_SINK}" /dev/zero >/dev/null 2>&1 &
+    echo "[i2s] sink keep-alive: paplay --raw /dev/zero -> ${RAW_SINK} (I2S_KEEPALIVE=0 disables)"
+  else
+    echo "[i2s] paplay lacks --raw; sink keep-alive skipped (mic watchdog still active)"
+  fi
+fi
+
 if [ -n "${TTS_SINK:-}" ] && [ -n "${RAW_SINK:-}" ] && [ "${TTS_SINK}" != "${RAW_SINK}" ]; then
   echo "[aec] WARNING: TTS_SINK=${TTS_SINK} does not match I2S playback sink_master=${RAW_SINK}"
 fi

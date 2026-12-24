@@ -79,15 +79,17 @@ def _estimate_pitch(arr, sr, lo_hz=70.0, hi_hz=300.0):
 
 
 def _solid_loop(arr, sr, target):
-    """Extend one synthesis into a ~target-length truly sustained vowel.
+    """Extend one synthesis into a ~target-length sustained vowel.
 
-    Piper renders a long run of the same vowel as repeated syllabic pulses
-    (~2-3 Hz beat), so tiling or looping a ~1 s window reproduces that wobble.
-    v3: pick the steadiest single syllable nucleus (~250 ms), flatten its
-    envelope (divide out the slow beat/prosody), then loop it with a
-    pitch-aligned linear crossfade (integer glottal periods). Result: one
-    continuous held vowel. Falls back to plain tiling for short/unvoiced
-    takes.
+    Piper renders a long run of the same vowel as syllabic pulses (~2-4 Hz)
+    with deep valleys, so only sub-pulse windows can be flattened flat.
+    v7 (final, user-chosen from live A/B of 7 variants): pick up to 3
+    non-overlapping steadiest ~250 ms nuclei, flatten each (divide out the
+    slow envelope, clamped), trim each to whole pitch periods, splice them
+    with 60 ms linear crossfades into one ~0.75 s loop, then loop-extend
+    that with a pitch-aligned crossfade. Flattest measured variant (ratio
+    ~1.07) and less repetitive than a single-nucleus loop. Falls back to
+    plain tiling for short/unvoiced takes.
     """
     arr = np.asarray(arr, dtype=np.float32).reshape(-1)
     if arr.size == 0:
@@ -99,52 +101,78 @@ def _solid_loop(arr, sr, target):
         return arr[:target].copy()
 
     hop_s = 0.005
+    hop_n = max(1, int(sr * hop_s))
     env = _shorttime_env(arr, sr, win_ms=20.0, hop_ms=5.0)
     speech = env > 0.05 * float(env.max())
 
-    # steadiest ~250 ms nucleus inside speech (minimal envelope variance)
+    # candidate nuclei: steadiest ~250 ms windows fully inside speech
     w = max(2, int(0.25 / hop_s))
-    best_i, best_score = None, None
+    candidates = []
     for i in range(0, max(1, len(env) - w)):
         if not speech[i:i + w].all():
             continue
         e = env[i:i + w]
-        m = float(e.mean())
-        score = float(e.var()) / (m * m + 1e-12)
-        if best_score is None or score < best_score:
-            best_score, best_i = score, i
-    if best_i is None:
-        best_i = int(np.argmax(env))
-        w = min(w, len(env) - best_i)
-    start = best_i * max(1, int(sr * hop_s))
-    seg = arr[start:start + int(w * hop_s * sr)]
-    if seg.size < int(0.12 * sr):
-        seg = arr[start:start + max(int(0.12 * sr), seg.size)]
-    if seg.size < int(0.08 * sr):
-        if arr.size < target:
-            arr = np.tile(arr, int(np.ceil(target / max(1, arr.size))))
-        return arr[:target].copy()
-    seg = seg.copy()
+        m_ = float(e.mean())
+        score = float(e.var()) / (m_ * m_ + 1e-12)
+        candidates.append((score, i))
+    candidates.sort(key=lambda t: t[0])
 
-    # flatten the slow envelope (kills the syllable beat); keep micro-dynamics
-    win = max(4, int(0.02 * sr))
-    hop = max(1, int(0.005 * sr))
-    n = max(1, (len(seg) - win) // hop + 1)
-    segenv = np.sqrt(np.array([(seg[i * hop:i * hop + win] ** 2).mean() for i in range(n)]) + 1e-12)
-    segenv = np.convolve(segenv, np.ones(9) / 9.0, mode="same")
-    gain = float(segenv.mean()) / np.maximum(segenv, 1e-9)
-    gain = np.clip(gain, 0.6, 1.6)
-    centers = np.arange(n) * hop + win / 2.0
-    seg = seg * np.interp(np.arange(len(seg), dtype=np.float64), centers, gain).astype(np.float32)
+    chosen = []
+    min_gap = int(0.25 * sr)
+    for score, i in candidates:
+        start_i = i * hop_n
+        if any(abs(start_i - c[0]) < min_gap for c in chosen):
+            continue
+        seg_i = arr[start_i:start_i + int(w * hop_s * sr)]
+        if seg_i.size < int(0.15 * sr):
+            continue
+        chosen.append((start_i, seg_i))
+        if len(chosen) == 3:
+            break
+    if not chosen:
+        start_i = int(np.argmax(env)) * hop_n
+        seg_i = arr[start_i:start_i + max(int(0.25 * sr), 1)]
+        if seg_i.size < int(0.08 * sr):
+            if arr.size < target:
+                arr = np.tile(arr, int(np.ceil(target / max(1, arr.size))))
+            return arr[:target].copy()
+        chosen = [(start_i, seg_i)]
 
-    # pitch-aligned loop
+    def _flatten(seg_i):
+        win = max(4, int(0.02 * sr))
+        hop = max(1, int(0.005 * sr))
+        n = max(1, (len(seg_i) - win) // hop + 1)
+        se = np.sqrt(np.array([(seg_i[i * hop:i * hop + win] ** 2).mean() for i in range(n)]) + 1e-12)
+        se = np.convolve(se, np.ones(9) / 9.0, mode="same")
+        g = float(se.mean()) / np.maximum(se, 1e-9)
+        g = np.clip(g, 0.6, 1.6)
+        centers = np.arange(n) * hop + win / 2.0
+        return seg_i * np.interp(np.arange(len(seg_i), dtype=np.float64), centers, g).astype(np.float32)
+
+    parts = []
+    for _, seg_i in chosen:
+        seg_i = _flatten(seg_i.copy())
+        lag = _estimate_pitch(seg_i, sr)
+        seg_i = seg_i[: max(1, int(round(seg_i.size / lag))) * lag]
+        seg_i = seg_i / max(1e-6, float(np.abs(seg_i).max())) * 0.9
+        parts.append((lag, seg_i))
+
+    # splice nuclei with 60 ms linear crossfades
+    seg = parts[0][1].copy()
+    for lag_i, nxt in parts[1:]:
+        f = max(1, int(sr * 0.06))
+        if f >= seg.size or f >= nxt.size:
+            f = min(seg.size, nxt.size) // 2 or 1
+        ramp = np.linspace(0.0, 1.0, f, dtype=np.float32)
+        seg[-f:] = seg[-f:] * (1.0 - ramp) + nxt[:f] * ramp
+        seg = np.concatenate([seg, nxt[f:]])
+
+    # loop-extend with a pitch-aligned crossfade
     lag = _estimate_pitch(seg, sr)
-    seg = seg[: max(1, int(round(seg.size / lag))) * lag]
-    fade_n = max(lag, int(round(sr * 0.08 / lag)) * lag)
+    fade_n = max(lag, int(round(sr * 0.1 / lag)) * lag)
     if fade_n >= seg.size:
         half = (seg.size // 2 // lag) * lag
         fade_n = max(lag, half or lag)
-    seg = seg / max(1e-6, float(np.abs(seg).max())) * 0.9
     out = seg.copy()
     while out.size < target + fade_n:
         ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
@@ -179,7 +207,7 @@ def ensure_thinking_filler(
         and meta.get("voice") == voice
         and abs(float(meta.get("volume", -1.0)) - volume) < 1e-6
         and meta.get("text") == text
-        and int(meta.get("algo", 0)) == 3
+        and int(meta.get("algo", 0)) == 7
     ):
         return str(wav_path)
 
@@ -221,7 +249,7 @@ def ensure_thinking_filler(
             json.dumps({
                 "voice": voice,
                 "volume": volume,
-                "algo": 3,
+                "algo": 7,
                 "text": text,
                 "sample_rate": sr,
                 "duration": len(pcm) / float(sr),
@@ -253,6 +281,7 @@ class ThinkingFiller:
         self.enabled = bool(enabled)
         self._log = log
         self._stop_event = threading.Event()
+        self._gen = 0
         self._lock = threading.RLock()
         self._proc_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
@@ -270,6 +299,7 @@ class ThinkingFiller:
             if self._thread is not None and self._thread.is_alive():
                 return True
             self._stop_event.clear()
+            self._gen += 1
             self._thread = threading.Thread(
                 target=self._run, daemon=True, name="thinking-filler"
             )
@@ -297,7 +327,8 @@ class ThinkingFiller:
                 pass
 
     def _run(self):
-        while not self._stop_event.is_set():
+        gen = self._gen
+        while self._gen == gen and not self._stop_event.is_set():
             try:
                 proc = subprocess.Popen(
                     self._command(),
@@ -309,7 +340,7 @@ class ThinkingFiller:
                 break
             with self._proc_lock:
                 self._proc = proc
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or self._gen != gen:
                 self._terminate(proc)
             try:
                 proc.wait()
@@ -318,16 +349,27 @@ class ThinkingFiller:
             with self._proc_lock:
                 if self._proc is proc:
                     self._proc = None
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or self._gen != gen:
                 break
             if proc.returncode not in (0, None):
                 time.sleep(0.05)
 
     def stop(self) -> bool:
         self._stop_event.set()
+        self._gen += 1
         with self._proc_lock:
             proc = self._proc
         self._terminate(proc)
+        # Sledgehammer: kill any paplay still playing the filler WAV (unique
+        # path; TTS paplays use temp files). Guarantees no filler/TTS overlap
+        # even if a stop/start race missed the tracked process.
+        try:
+            subprocess.run(
+                ["pkill", "-f", f"paplay.*{self.wav_path}"],
+                capture_output=True, timeout=1.0,
+            )
+        except Exception:
+            pass
         t = self._thread
         if t is not None and t is not threading.current_thread():
             t.join(timeout=2.0)

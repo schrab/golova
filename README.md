@@ -234,6 +234,7 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables both |
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` VAD start/end/reject, STT text/empty, filter, barge-in); mic pause/resume no longer occurs per turn |
 | `AEC_ENABLED` | `0` | `1` = launcher loads WebRTC `module-echo-cancel` (`i2s_aec_source`, exact args; idempotent; native PipeWire config fallback) and exports `MIC_SOURCE=i2s_aec_source` -- **heard to distort I2S2 playback on this hardware, hence off by default**; `0` (default) = raw I2S source (clean sound; echo rejected by VAD floor + Silero) |
+| `I2S_KEEPALIVE` | `1` | keeps the I2S sink permanently RUNNING via a silent `paplay --raw /dev/zero` stream: playback suspend/resume transitions intermittently orphaned the long-lived capture stream (mic/VAD silently idle until the next graph event or restart; live Dec 25 2026), and `MicRecorder` now also has a 5 s stall watchdog that restarts `parecord` automatically (`[audio] mic stall` under `AUDIO_DEBUG=1`); `0` disables the keep-alive |
 | `MIC_SOURCE` | derived by launcher (`i2s_aec_source` with AEC on; raw I2S source with AEC off) | highest-precedence capture source for `resolve_mic_input()`; leave unset to fall through to `i2s_mic` → USB Audio → `platform-sound` |
 | `MIC_GAIN` | `20.0` | software mic pre-gain with tanh soft limiter; INMP441 raw speech ~0.0002-0.0003 rms needs ~20×; PipeWire `--channels=1` downmix halves left-channel level so effective left gain is ~10×; normal-distance RMS target ~0.004-0.006; clipping check at 20: loud ~3 s speech at ~20 cm must give `np.abs(wave).max() < 0.95` (target < 0.9), else back off to 15; never exceed 25 without re-measuring; use 3.0 for USB webcam mic |
 | `ENABLE_THINKING_FILLER` | `1` | pre-synthesize/cache one long ~30 s solid low mumble "Ээээ…" at `cache/thinking_filler.wav` (sustained-vowel loop; regenerated if missing or voice/text changed) and loop it on `TTS_SINK` during THINKING; `0` disables |
@@ -377,7 +378,7 @@ INMP441 (I2S2, left ch) -> parecord --channels=1 -> gain MIC_GAIN=20 (tanh)
   uninterrupted (mic still never paused).
 - **Thinking filler** (`app/thinking_filler.py`): synthesized once at startup with the current
   `PIPER_VOICE` into `~/golova/cache/thinking_filler.wav` (+ `.json` metadata; regenerated when the voice,
-  volume, or text changes or the WAV is missing), ~30 s of solid low mumble (Ээээ…, one continuous sustained vowel: steadiest ~1 s of the take loop-extended with a pitch-aligned crossfade, 5 ms edge fades only), scaled by `THINKING_FILLER_VOLUME`
+  volume, or text changes or the WAV is missing), ~30 s of solid low mumble (Ээээ…, three flattened ~250 ms nuclei spliced into one ~0.75 s loop, then pitch-aligned loop-extended -- flattest and the user-chosen variant of 7 A/B tested live), scaled by `THINKING_FILLER_VOLUME`
   (0.4, clamped 0.35–0.45), looped via `paplay --device=TTS_SINK`. Started after STT before the VLM call,
   stopped before the first TTS sentence and on barge-in/VLM error/shutdown; the ~0.1 s paplay
   loop-restart gap practically never occurs inside a THINKING window.
