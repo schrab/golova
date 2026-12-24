@@ -562,6 +562,8 @@ def main():
             console.print("[yellow]TTS requested but Piper failed to load; continuing text-only[/yellow]")
             tts = None
 
+    broadcaster = Broadcaster()
+
     # ── A2: presence trigger + auto-enrollment (ONNX, env-gated) ──
     runtime_state = RuntimeState()
     voice_embedder = None
@@ -612,7 +614,6 @@ def main():
     )
 
     # ── Web server ─────────────────────────────────────────────
-    broadcaster = Broadcaster()
     start_web_server(broadcaster, host="0.0.0.0", port=args.port)
     time.sleep(0.5)
     broadcaster.send({
