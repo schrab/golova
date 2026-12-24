@@ -23,7 +23,7 @@ Mic (USB Audio) -> Silero VAD (vad_loop) -> faster-whisper small (CUDA fp16 work
     |  task="translate"  (single STT pass, Russian speech -> English text)
     v
 English transcript (shown in UI as `transcript`, printed on console)
-    + Camera frame (/dev/video0) -> Cosmos VLM (llama.cpp :8090)
+    + Camera frame (IMX219 CSI via nvarguscamerasrc/GStreamer, 640x360 widescreen) -> Cosmos VLM (llama.cpp :8090)
     v
 English VLM answer (streamed token by token)
     |  complete English sentence boundary detected -> CT2 opus-mt-en-ru int8
@@ -37,7 +37,7 @@ Russian sentence -> WebSocket `token` (one per translated sentence) + `done` (en
 
 **Presence / host path (A2/A2.5, `ENABLE_PRESENCE=1`):**
 ```
-Camera (raw BGR latest frame, 3 fps capture) -> PresenceLoop poll (2.5 s)
+Camera (IMX219 CSI BGR latest frame, 640x360, 3 fps capture) -> PresenceLoop poll (2.5 s)
     -> UltraFace RFB-320 detect -> pick_best (trigger >=8% width, score >=0.5, central+large)
        -> greeting allowed at >=8%; face match/enroll only at >=15% width (small faces greet as unknown, no row)
     -> face sustained >=3 s and pipeline not busy (one trigger; no repeat while present)
@@ -187,6 +187,16 @@ setsid nohup bash ~/start_minimal_ws.sh > ~/run_web_vision_chat_minimal.log 2>&1
   - `{"type":"done","ttft":..,"vlm_time":..,"tokens":..,"stt_time":..,"translate_time":..,"first_ru_time":..,"en":"<EN answer>","ru":"<RU answer>"}`
 - TTS (when `ENABLE_TTS=1`): the streaming TTS worker calls `PiperTTS.speak(sentence)` per translated sentence; Piper synthesizes it in the worker, writes a temp WAV (22.05 kHz) and plays via `paplay`, starting while the VLM is still generating. `wait_tts()` drains playback before `mic.resume()`.
 - Errors never crash the loop: translation failure -> English passthrough (merged into the stream); VLM failure -> `done` with `error` (mic resumes); Piper worker crash -> respawned on next sentence, text-only continues if it cannot; pipeline threads are always shut down in a `finally` block
+
+### Camera (IMX219 CSI / GStreamer, Dec 24 2026)
+
+The audio chat now captures from the CSI **IMX219** by default (`app/camera.py`, `CAMERA_SOURCE=auto` tries CSI then USB/V4L2):
+- **Boot/overlay:** IMX219 is wired to **physical CAM1** and uses the `IMX219-C` overlay (`/boot/tegra234-p3767-camera-p3768-imx219-C.dtbo`) in `/boot/extlinux/extlinux.conf` (`DEFAULT JetsonIO`, `FDT /boot/dtb/kernel_tegra234-p3768-0000+p3767-0005-nv-super.dtb`, `OVERLAYS ...imx219-C.dtbo`; audio UDA1334A overlay removed from this config). CAM0/IMX219-A probed at `9-0010` but failed with `-121` (no I2C ACK; bus 9/10 empty) — hardware/cable/adapter issue, not DTB. Boot chain: stock L4TLauncher ExtLinuxBoot arg-buffer bug is fixed in a patched copy `/boot/efi/EFI/BOOT/L4TLauncher_fixed.efi` (entry `Boot0009* L4TLauncherFixed`, `BootOrder: 0009,000A,...`; Ubuntu/GRUB `000A` fallback). Patch details/reapply after UEFI updates are in `docs/jetson-rebuild-notes.md` §3.1b. GRUB `devicetree` is unsupported on Orin UEFI 39.2.1 (invalid FDT header magic, EFI stub generates empty DTB) and `A_kernel-dtb`/`B_kernel-dtb` writes had no effect under GRUB (restored from backups); L4TLauncher is the supported path.
+- **Pipeline:** `nvarguscamerasrc sensor-id=0 ! video/x-raw(memory:NVMM), width=1920, height=1080, framerate=30/1 ! nvvidconv ! video/x-raw, format=BGRx, width=640, height=360 ! appsink drop=true max-buffers=1`. Argus exposes the single sensor as `sensor-id=0` even on physical CAM1. `nvvidconv` scales on VIC to 640×360 BGRx (no CPU `videoconvert`); Python copies/slices BGR once per capture with `np.ascontiguousarray(frame[:, :, :3])`. Mode 2 is 1920×1080@30; mode 4 is 1280×720@60. BGRx channel order verified on a live WS frame: red flag/yellow star are red/yellow (no swap).
+- **Output/aspect:** full 16:9 lens view, captured at 1920×1080@30 and scaled to **640×360** (no crop/stretch; `fit_frame` center-crops only if input aspect differs). `get_frame()` returns BGR NumPy `(360,640,3)`; `capture_fps=10` (was 3); JPEG q70 encode 2.77 ms/frame (640×360, ~2.8% of a core at 10 fps); presence/face thresholds remain ratio-based (face detection worked on 640×360, width ratio 0.13 logged). A 4:3 1640×1232 capture + 640×480 output was rejected by the user (cropped wide view), so widescreen 640×360 is the default.
+- **Python/OpenCV:** `apt install python3-opencv v4l-utils`; system OpenCV 4.6 reports `GStreamer: YES (1.24.1)`. Ubuntu cv2 was built for NumPy 1.x, so pip cv2 5.1.0 was moved to `~/.local/lib/python3.12/site-packages/cv2.pip-5.1.0.bak` and user-site NumPy 2.5.5 to `numpy.pip-2.5.5.bak`; system NumPy 1.26.4 is active. Other user-site packages still import and all unit tests pass.
+- **Mic fallback:** with the USB webcam gone there is no USB Audio card; `run_web_vision_chat_audio.py::resolve_mic_input()` now uses `MIC_HINT` env or `USB Audio`, then falls back to the APE/PipeWire capture source (`Mic input: hw:1,0 (platform-sound)`, `PA source: platform-sound`). This source currently records silence until the I2S mic path is configured; service/UI/camera start normally.
+- **Verified:** `ls /dev/video0` + `v4l2-ctl --list-devices` show `vi-output, imx219 9-0010`; `v4l2-ctl --set-fmt-video=width=1280,height=720,pixelformat=RG10 --stream-mmap --stream-count=30 -d /dev/video0` streams ~21.19 fps; isolated CPU benchmark: 1280×720@60 + CPU `videoconvert` = 56.9% main + 40.7% nvargus vs 1920×1080@30 → 640×360 BGRx = 17.3% main + 18.7% nvargus (~2.7× less combined); live service log `[camera] opened CSI GStreamer sensor-id=0 capture=1920x1080@30 output=640x360`; live CPU delta ~33% main + ~19% nvargus; WS 26 frame messages / 26 unique in 2.55 s (~10 fps distinct); browser UI shows 640×360 live frames with zero current console errors; `scripts/test_camera.py` **5/5** (pipeline string, CSI BGRx capture+slice, aspect fit, forced USB, auto fallback). The first live preview was saved to `/tmp/imx219_preview2.jpg` after AE/AWB settle; user approved orientation/colors (lens focus to be adjusted manually).
 
 ### Web UI revamp (Dec 24 2026)
 
@@ -419,6 +429,14 @@ tail -20 ~/run_web_vision_chat_audio.log
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics `[audio] …`: mic pause/resume (paused_for, queued/dropped chunks, proc_alive), first chunk after resume, VAD speech_start/end/reject, STT duration/text/empty, filter decisions |
 | `AEC_ENABLED` | `0` (launcher) | `0` = raw C525 mic (software pause already gates TTS playback; measured much stronger than AEC source which attenuated ~0.1–0.4×); `1` = WebRTC AEC route (stale AEC module is unloaded when disabled) |
 | `MIC_GAIN` | `3.0` (launcher) | software capture pre-gain with tanh soft limiter; hardware ALSA `Mic` is already at max 16/100%/+30 dB and PipeWire source volume 100%/0 dB, so this is the only remaining sensitivity boost; constant gain cancels in WeSpeaker fbank CMN; tune 2–4 |
+| `MIC_HINT` | unset | optional ALSA/PipeWire capture hint tried first in `resolve_mic_input()` (e.g. `USB Audio`, `platform-sound`, or a future `i2s_mic` source); default order USB Audio -> APE/platform-sound -> default PipeWire source |
+| `MIC_PA_HINT` | unset | optional PipeWire source hint paired with `MIC_HINT` when ALSA and PipeWire names differ |
+| `CAMERA_SOURCE` | `auto` | `auto` = CSI GStreamer then USB/V4L2; `csi`/`gst`/`imx219` forces CSI; `usb`/`v4l2` reverts to USB webcam |
+| `CAMERA_SENSOR_ID` | `0` | Argus sensor index (0 for the single IMX219 even on physical CAM1 with IMX219-C overlay; 1 only with multi-camera/dual overlay enumeration) |
+| `CAMERA_CAPTURE_WIDTH` / `CAMERA_CAPTURE_HEIGHT` | `1920` / `1080` | CSI capture size (mode 2 @30 fps, 16:9 full lens view; VIC scales to 640×360 BGRx) |
+| `CAMERA_SENSOR_FPS` | `30` | CSI capture framerate (1920×1080 mode is 30 fps; 1280×720 mode is 60 fps) |
+| `CAMERA_SENSOR_MODE` | unset | optional `nvarguscamerasrc sensor_mode=` override |
+| `CAMERA_PIPELINE` | unset | optional full GStreamer pipeline override (must end in `appsink drop=true max-buffers=1`) |
 
 ### Revert to English mode
 ```bash
@@ -579,6 +597,8 @@ Process RSS (A2 live): `llama-server` 3452 MB (`-ngl 999 -c 4096 --image-min-tok
 | `~/golova/app/streaming.py` | Incremental sentence splitter + streaming translator/TTS pipeline (`SentenceStream`, `StreamingRuPipeline`) |
 | `~/golova/static/index.html` | Golova Web UI (header branding, camera + resources, mute/speaker controls, system panel, chat; no face-tracking panel/overlay or pipeline-stage chips) |
 | `~/golova/app/web.py` | FastAPI `/` + `/stats` + `/ws` server, `Broadcaster`, `SystemStats` (CPU/RAM/GPU/platform), info/speaker/VAD getters |
+| `~/golova/app/camera.py` | Camera: CSI IMX219 via `nvarguscamerasrc`/GStreamer (`CAMERA_SOURCE=auto|csi|usb`), 640×360 aspect-preserving widescreen output, background 3 fps ring buffer, JPEG q70 |
+| `~/golova/scripts/test_camera.py` | Offline Camera CSI/GStreamer pipeline, downscale, aspect-fit and USB fallback tests (5 cases) |
 | `~/golova/app/recognition.py` | ONNX face detector/embedder + WeSpeaker voice embedder + pure NumPy Kaldi fbank (`FaceRecognizer`, `VoiceEmbedder`, `compute_fbank`) |
 | `~/golova/app/presence.py` | `PresenceLoop`, `RuntimeState`, `DescriptionWorker`, name regex/VLM extraction |
 | `~/golova/scripts/test_recognition.py` | Offline A2 ONNX recognition tests (5 cases) |
@@ -667,6 +687,16 @@ paplay /tmp/t.wav
 
 ### WebSocket check
 Connect to `ws://<jetson-ip>:8092/ws`: live `frame` messages stream; ask in Russian -> receive `transcript` (English, `translated:true`), `token` (Russian), `done` with `en`/`ru`/`stt_time`/`translate_time`/`vlm_time`, and audible Russian speech from speakers. On connect the first messages are `info` (models + `system` + `config`), `ptt_state`, `speaker_state`.
+
+### Camera check (IMX219 CSI)
+```bash
+ls -l /dev/video0 && v4l2-ctl --list-devices
+v4l2-ctl --set-fmt-video=width=1280,height=720,pixelformat=RG10 --stream-mmap --stream-count=30 -d /dev/video0
+python3 scripts/test_camera.py                 # 5/5 offline
+grep "\[camera\] opened" ~/run_web_vision_chat_audio.log | tail -1   # opened CSI GStreamer sensor-id=0 capture=1920x1080@30 output=640x360
+python3 -c "import cv2; print([l for l in cv2.getBuildInformation().splitlines() if 'GStreamer' in l])"  # YES (1.24.1)
+```
+Expect ~21 fps on the V4L2 stream test and 640×360 live frames in the UI.
 
 ### UI / stats check
 ```bash
@@ -770,7 +800,7 @@ No OOM-killer entries in `dmesg` at any checkpoint (`oom_killer=0`).
 | `[stt] CUDA CTranslate2 site not found` / `CUDA worker init failed` | isolated wheel not extracted, bad cuDNN/ldconfig, or GPU unavailable | Run `bash scripts/setup_cuda_stt.sh`; service falls back to CPU int8 automatically |
 | WebSocket rejected / wrong path | wrong path or missing WS deps | `ws://<host>:<port>/ws`; install `uvicorn[standard] websockets wsproto` |
 | Token fragmentation (word salad UI) | one `token` per streamed VLM fragment | Keep sentence-boundary chunks: `StreamingRuPipeline` sends one `token` per complete translated sentence (not per word) in order, then one `done` |
-| Camera "can't open by index" | another process holds `/dev/video0` | Stop the other vision-chat instance first |
+| Camera "can't open by index" | another process holds `/dev/video0` or GStreamer pipeline fails | Stop the other vision-chat instance first; verify system `cv2` has GStreamer YES and use `nvvidconv ! video/x-raw, format=BGRx ! videoconvert ! video/x-raw, format=BGR` (VIC rejects direct BGR); CAM0 probe `-121` with empty `i2cdetect` bus = no sensor ACK (module/adapter/cable) — current camera works on CAM1 with `IMX219-C`; do not use GRUB `devicetree` on Orin |
 | TTS feedback loop | mic active during playback | `speak()` runs before `mic.resume()`; optional `TTS_SINK` to route elsewhere |
 | Deprecation warning `import piper` | piper-tts 1.9.2 renamed package | Use `from piper_tts import PiperVoice, SynthesisConfig` |
 

@@ -1,6 +1,6 @@
 # Golova — Web Vision Chat on NVIDIA Jetson (EN + RU)
 
-Minimal, self-contained web vision chat for an NVIDIA Jetson Orin Nano with a USB webcam:
+Minimal, self-contained web vision chat for an NVIDIA Jetson Orin Nano with an IMX219 CSI camera (USB webcam fallback):
 live camera feed in the browser, Silero VAD, faster-whisper STT (CUDA fp16 worker, CPU fallback),
 Cosmos-Reason2-2B VLM served by `llama-server`, and a Russian "translation sandwich"
 (Whisper translate ru→en → VLM → CTranslate2 opus-mt-en-ru) with Piper Russian TTS. In Russian mode
@@ -30,7 +30,7 @@ No Reachy robot control/motors, no wake word.
 
 ```
 Mic (USB Audio) -> Silero VAD -> faster-whisper (language=ru, task=translate; CUDA fp16 worker, CPU fallback) -> EN transcript (UI/log)
-Camera (/dev/video0) + EN transcript -> Cosmos-Reason2-2B (:8090) -> EN answer (streamed)
+Camera (IMX219 CSI via nvarguscamerasrc/GStreamer) + EN transcript -> Cosmos-Reason2-2B (:8090) -> EN answer (streamed)
 complete EN sentence -> CT2 opus-mt-en-ru int8 (app/translate.py via app/streaming.py) -> RU sentence -> WS token + Piper TTS queue
 Piper TTS worker (ru_RU-dmitri-medium) -> paplay (starts while VLM still generating) -> mic.resume() after playback
 
@@ -76,8 +76,9 @@ golova/
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
+│   ├── test_camera.py              # offline Camera CSI/GStreamer + aspect tests (5 cases)
 │   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (25 cases)
-│   └── test_memory.py              # offline memory tests (12 cases, temp DBs)
+│   └── test_memory.py              # offline memory tests (19 cases, temp DBs)
 ├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
 ├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
 ├── docs/                           # project documentation (start with Web-Vision-Chat-Documentation.md)
@@ -98,11 +99,51 @@ Models and large binaries are **not** committed (see `.gitignore`):
 - CUDA CTranslate2 wheel (JetPack 7.2 / CUDA 13.2 / sm_87): extracted to `~/golova-cuda/ct2` by
   `scripts/setup_cuda_stt.sh`, never installed into site-packages (main environment keeps CPU CT2 4.9.4)
 
+## Camera (IMX219 CSI / GStreamer)
+
+The audio chat uses CSI capture by default (`app/camera.py`, `CAMERA_SOURCE=auto` tries CSI before
+USB/V4L2). Capture pipeline:
+
+```
+nvarguscamerasrc sensor-id=0 ! video/x-raw(memory:NVMM), width=1920, height=1080, framerate=30/1 !
+nvvidconv ! video/x-raw, format=BGRx, width=640, height=360 !
+appsink drop=true max-buffers=1
+```
+
+- `nvarguscamerasrc` mode 2 (1920×1080@30) gives the full 16:9 sensor view; `nvvidconv` scales on VIC to
+  **640×360 BGRx** (no crop/stretch), and `Camera` copies/slices BGR once per capture
+  (`np.ascontiguousarray(frame[:, :, :3])`) before storing, so consumers never read a moving BGRx buffer.
+  `get_frame()` still returns BGR `numpy` frames `(360,640,3)`; `capture_fps=10` (was 3) so the 10 fps WS
+  frame stream delivers distinct frames (verified 26/26 unique in 2.55 s). `fit_frame` center-crops only if an
+  input aspect differs.
+- Current hardware is on **physical CAM1** with the `IMX219-C` overlay (`/boot/tegra234-p3767-camera-p3768-imx219-C.dtbo`);
+  CAM0 produced no I2C ACK (probe `-121`). Because a single sensor is enumerated, Argus uses **`sensor-id=0`**.
+- `nvvidconv` outputs `BGRx` directly at 640×360 (no CPU `videoconvert`). Isolated benchmark: old
+  1280×720@60 + `videoconvert` = **56.9%** main + **40.7%** nvargus; 1080p30 → 640×360 BGRx = **17.3%** main +
+  **18.7%** nvargus (~2.7× less combined CPU). Live service ~33% main + ~19% nvargus at 10 fps; JPEG q70 encode
+  is 2.77 ms/frame (~2.8% of a core at 10 fps). BGRx channel order was verified on a live WS frame (red flag
+  and yellow star are red/yellow, no swap); `nvvidconv` lists BGR/RGBx in caps but BGRx + slice is used because
+  VIC rejects direct BGR in the tested pipeline.
+- Boot chain: patched L4TLauncher is default (`Boot0009* L4TLauncherFixed`, `BootOrder: 0009,000A,...`;
+  Ubuntu/GRUB `000A` is fallback). `/boot/extlinux/extlinux.conf` has `DEFAULT JetsonIO`, `FDT` base DTB, and
+  `OVERLAYS /boot/tegra234-p3767-camera-p3768-imx219-C.dtbo`; details/reapply steps are in
+  `docs/jetson-rebuild-notes.md` §3.1b. Do **not** use GRUB `devicetree` (known Orin UEFI limitation) and note
+  that `A_kernel-dtb`/`B_kernel-dtb` only apply through L4TLauncher.
+- Python env: system `python3-opencv` 4.6 (`GStreamer: YES (1.24.1)`) + system NumPy 1.26.4 are active;
+  pip `cv2` 5.1.0 is moved aside as `~/.local/lib/python3.12/site-packages/cv2.pip-5.1.0.bak` and user-site
+  NumPy 2.5.5 as `numpy.pip-2.5.5.bak` (system cv2 was built against NumPy 1.x).
+- Verified: `v4l2-ctl --set-fmt-video=width=1280,height=720,pixelformat=RG10 --stream-mmap --stream-count=30 -d /dev/video0`
+  streams ~21 fps; live service logs `[camera] opened CSI GStreamer sensor-id=0 capture=1920x1080@30 output=640x360`;
+  WS frames are 640×360 JPEG q70 (distinct at 10 fps); presence face detection works on 640×360 (face width
+  ratio 0.13 logged, greeting-only path); offline `scripts/test_camera.py` 5/5.
+- Revert to old USB webcam: `CAMERA_SOURCE=usb bash ~/start_minimal_audio.sh` (or set `CAMERA_SOURCE=usb` in the launcher env).
+
 ## Requirements
 
 - NVIDIA Jetson Orin Nano 8GB, JetPack 7.2, Python 3.12 (tested with `llama-server` from
   `/opt/jetson-gemma4-assistant/bin-turboquant/llama-server`)
-- USB webcam + mic (tested: "HD Webcam C525"), PulseAudio/PipeWire tools (`paplay`, `parecord`, `pactl` from `pulseaudio-utils`)
+- Camera: **IMX219** on the 24-pin CSI connector (current hardware: physical CAM1 with `IMX219-C` overlay, 15-to-22-pin adapter), GStreamer/`nvarguscamerasrc`, system `python3-opencv` 4.6 with **GStreamer: YES** + `v4l-utils` (pip `cv2` lacks GStreamer). USB webcam remains as `CAMERA_SOURCE=usb` fallback.
+- Mic input: PipeWire/PulseAudio capture (current fallback `platform-sound` / APE ADMAIF); USB webcam mic works via `resolve_mic_input()` when present. Tools: `paplay`, `parecord`, `pactl` from `pulseaudio-utils`.
 - Python packages:
 
 ```bash
@@ -173,6 +214,14 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` mic pause/resume, first chunk after resume, VAD start/end/reject, STT text/empty, filter) |
 | `AEC_ENABLED` | `0` | `0` = raw C525 mic (default; software pause already mutes during TTS; stronger/less attenuated at distance); `1` = WebRTC AEC route |
 | `MIC_GAIN` | `3.0` | software mic pre-gain with tanh soft limiter (hardware Mic is already maxed at 100%/+30 dB); tune 2–4 for distance |
+| `MIC_HINT` | unset (auto: USB Audio → platform-sound) | optional ALSA/PipeWire capture name hint for `resolve_mic_input()` (e.g. `USB Audio`, `platform-sound`, or a future `i2s_mic` source) |
+| `MIC_PA_HINT` | unset | optional PipeWire source hint paired with `MIC_HINT` when the ALSA name differs from the PipeWire source name |
+| `CAMERA_SOURCE` | `auto` | `auto` tries CSI GStreamer then USB/V4L2; `csi`/`gst`/`imx219` forces CSI; `usb`/`v4l2` reverts to USB webcam |
+| `CAMERA_SENSOR_ID` | `0` | Argus camera index (`0` for the single IMX219 exposed by IMX219-A/C overlay, even when wired to physical CAM1) |
+| `CAMERA_CAPTURE_WIDTH` / `CAMERA_CAPTURE_HEIGHT` | `1920` / `1080` | CSI sensor capture size (mode 2 @30 fps; 16:9 full view; VIC scales to 640×360) |
+| `CAMERA_SENSOR_FPS` | `30` | CSI capture framerate (1920×1080 mode is 30 fps; 1280×720 mode is 60 fps) |
+| `CAMERA_SENSOR_MODE` | unset | optional `nvarguscamerasrc sensor_mode=` override (e.g. `4` for 1280×720@60) |
+| `CAMERA_PIPELINE` | unset | optional full GStreamer pipeline override (must end in `appsink drop=true max-buffers=1`) |
 | `FACE_MATCH_THRESHOLD` | `0.42` | cosine threshold for matching a face embedding (lowered from 0.5 → 0.45 → 0.42 after real same-person matches scored 0.485 and 0.448) |
 | `MIN_FACE_WIDTH_RATIO` | `0.08` | minimum face bbox width / frame width for a presence trigger/greeting |
 | `MATCH_MIN_FACE_WIDTH_RATIO` | `0.15` | minimum face width / frame width before attempting face match/enrollment (small faces greet as unknown, no new row) |
@@ -222,6 +271,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 
 ```bash
 python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution (offline)
+python3 scripts/test_camera.py               # Camera CSI/GStreamer pipeline, aspect fit, fallback (5 cases)
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
 python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (25 cases)

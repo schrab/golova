@@ -24,6 +24,15 @@ export STT_COMPUTE="${STT_COMPUTE:-auto}"
 export AEC_ENABLED="${AEC_ENABLED:-0}"
 # Software mic gain (soft-limited); hardware Mic capture is already maxed at 100%/+30 dB.
 export MIC_GAIN="${MIC_GAIN:-3.0}"
+# Camera: CSI IMX219 via nvarguscamerasrc/GStreamer by default; CAMERA_SOURCE=usb reverts to the V4L2 webcam.
+# Current hardware uses the IMX219-C overlay (physical CAM1); Argus exposes that single sensor as sensor-id=0.
+# 1920x1080@30 (mode 2) -> VIC scales to 640x360 BGRx; Camera captures at 10 fps.
+export CAMERA_SOURCE="${CAMERA_SOURCE:-auto}"
+export CAMERA_SENSOR_ID="${CAMERA_SENSOR_ID:-0}"
+export CAMERA_CAPTURE_WIDTH="${CAMERA_CAPTURE_WIDTH:-1920}"
+export CAMERA_CAPTURE_HEIGHT="${CAMERA_CAPTURE_HEIGHT:-1080}"
+export CAMERA_SENSOR_FPS="${CAMERA_SENSOR_FPS:-30}"
+# Optional IMX219 tuning: CAMERA_SENSOR_MODE=4 forces nvarguscamerasrc sensor_mode; CAMERA_PIPELINE overrides the full pipeline.
 # A2: face presence trigger + auto-enrollment (ONNX models in ~/golova/models).
 export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
 export ENABLE_PRESENCE="${ENABLE_PRESENCE:-1}"

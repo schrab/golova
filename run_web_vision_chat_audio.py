@@ -61,7 +61,7 @@ from app.camera import Camera
 from app.config import VADConfig
 from app.llm import LLM
 from app.memory import MemoryStore, SummaryWorker
-from app.pipeline import SAMPLE_RATE, MicRecorder, audio_debug, load_silero, vad_loop, warmup_stt
+from app.pipeline import SAMPLE_RATE, MicRecorder, audio_debug, find_pa_source, load_silero, vad_loop, warmup_stt
 from app.presence import (
     HOST_PERSONA,
     PresenceLoop,
@@ -113,6 +113,40 @@ def frame_broadcast(cam, broadcaster, fps=10.0):
 def capture_one_frame(cam):
     frame = cam.read_live()
     return frame
+
+
+def resolve_mic_input():
+    """Resolve (card, device, mic_hint) for MicRecorder.
+
+    Order: MIC_HINT env (ALSA name or PipeWire source hint) -> USB Audio ->
+    any ALSA capture card (APE/platform-sound) with a PipeWire source ->
+    PipeWire default source. Returns None only when no input exists at all.
+    """
+    hint = (os.getenv("MIC_HINT", "") or "").strip()
+    if hint:
+        result = find_alsa_device(name_hint=hint)
+        if result:
+            card, dev, _name = result
+            pa_hint = (os.getenv("MIC_PA_HINT", "") or "").strip() or hint
+            return card, dev, pa_hint
+        if find_pa_source(hint):
+            return 1, 0, hint
+    result = find_alsa_device(name_hint="USB Audio")
+    if result:
+        card, dev, name = result
+        return card, dev, name
+    for alsa_hint in ("APE", "platform-sound", "HDA"):
+        result = find_alsa_device(name_hint=alsa_hint)
+        if result:
+            card, dev, name = result
+            for pa_hint in ("platform-sound", "analog", name):
+                if find_pa_source(pa_hint):
+                    return card, dev, pa_hint
+            return card, dev, name
+    for pa_hint in ("platform-sound", "analog"):
+        if find_pa_source(pa_hint):
+            return 1, 0, pa_hint
+    return None
 
 
 def _pactl_sink_descriptions() -> dict:
@@ -542,14 +576,15 @@ def main():
     memory = open_memory_from_env()
 
     # ── Mic setup ──────────────────────────────────────────────
-    result = find_alsa_device(name_hint="USB Audio")
-    if not result:
+    mic_input = resolve_mic_input()
+    if not mic_input:
         print("No mic found!")
         sys.exit(1)
-    card, dev, mic_name = result
+    card, dev, mic_hint = mic_input
     hw = f"hw:{card},{dev}"
+    print(f"Mic input: {hw} ({mic_hint})", flush=True)
     mic = MicRecorder(console, chunk_ms=32, gain=mic_gain)
-    if not mic.start(hw, mic_hint=mic_name, echo_cancellation=enable_aec):
+    if not mic.start(hw, mic_hint=mic_hint, echo_cancellation=enable_aec):
         print("Mic start failed")
         sys.exit(1)
 
@@ -572,7 +607,7 @@ def main():
     silero_model = load_silero(console)
 
     # ── Camera setup ───────────────────────────────────────────
-    cam = Camera(device=0, width=640, height=480, jpeg_quality=70)
+    cam = Camera(device=0, width=640, height=360, jpeg_quality=70)
     if not cam.start():
         print("Camera failed")
         sys.exit(1)
