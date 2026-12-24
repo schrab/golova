@@ -1,0 +1,45 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+    overlay-name = "Jetson 40pin I2S2 (UDA1334A DAC + INMP441 mic)";
+    jetson-header-name = "Jetson 40pin Header";
+    compatible = "nvidia,p3768-0000+p3767-0000", "nvidia,p3768-0000+p3767-0001", "nvidia,p3768-0000+p3767-0003", "nvidia,p3768-0000+p3767-0004", "nvidia,p3768-0000+p3767-0005", "nvidia,p3768-0000+p3767-0000-super", "nvidia,p3768-0000+p3767-0001-super", "nvidia,p3768-0000+p3767-0003-super", "nvidia,p3768-0000+p3767-0004-super", "nvidia,p3768-0000+p3767-0005-super", "nvidia,p3509-0000+p3767-0000", "nvidia,p3509-0000+p3767-0001", "nvidia,p3509-0000+p3767-0003", "nvidia,p3509-0000+p3767-0004", "nvidia,p3509-0000+p3767-0005";
+    fragment@0 {
+        target = <&pinmux>;
+        __overlay__ {
+            pinctrl-names = "default";
+            pinctrl-0 = <&jetson_io_pinmux>;
+            jetson_io_pinmux: exp-header-pinmux {
+                hdr40-pin12 {
+                    nvidia,pins = "soc_gpio41_ph7";
+                    nvidia,function = "i2s2";
+                    nvidia,pull = <1>;
+                    nvidia,tristate = <0>;
+                    nvidia,enable-input = <1>;
+                };
+                hdr40-pin35 {
+                    nvidia,pins = "soc_gpio44_pi2";
+                    nvidia,function = "i2s2";
+                    nvidia,pull = <1>;
+                    nvidia,tristate = <0>;
+                    nvidia,enable-input = <1>;
+                };
+                hdr40-pin38 {
+                    nvidia,pins = "soc_gpio43_pi1";
+                    nvidia,function = "i2s2";
+                    nvidia,pull = <1>;
+                    nvidia,tristate = <0>;
+                    nvidia,enable-input = <1>;
+                };
+                hdr40-pin40 {
+                    nvidia,pins = "soc_gpio42_pi0";
+                    nvidia,function = "i2s2";
+                    nvidia,pull = <1>;
+                    nvidia,tristate = <0>;
+                    nvidia,enable-input = <0>;
+                };
+            };
+        };
+    };
+};

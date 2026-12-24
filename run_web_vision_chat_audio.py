@@ -118,9 +118,10 @@ def capture_one_frame(cam):
 def resolve_mic_input():
     """Resolve (card, device, mic_hint) for MicRecorder.
 
-    Order: MIC_HINT env (ALSA name or PipeWire source hint) -> USB Audio ->
-    any ALSA capture card (APE/platform-sound) with a PipeWire source ->
-    PipeWire default source. Returns None only when no input exists at all.
+    Order: MIC_HINT env (ALSA name or PipeWire source hint) -> i2s_mic
+    PipeWire source (I2S 40-pin mic) -> USB Audio -> any ALSA capture card
+    (APE/platform-sound) with a PipeWire source -> PipeWire default source.
+    Returns None only when no input exists at all.
     """
     hint = (os.getenv("MIC_HINT", "") or "").strip()
     if hint:
@@ -131,6 +132,8 @@ def resolve_mic_input():
             return card, dev, pa_hint
         if find_pa_source(hint):
             return 1, 0, hint
+    if find_pa_source("i2s_mic"):
+        return 1, 0, "i2s_mic"
     result = find_alsa_device(name_hint="USB Audio")
     if result:
         card, dev, name = result

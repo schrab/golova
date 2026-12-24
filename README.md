@@ -69,6 +69,8 @@ golova/
 ├── config/*.yaml                   # VAD and app settings
 ├── scripts/
 │   ├── start_minimal_audio.sh      # launcher (Russian defaults, env-overridable)
+│   ├── setup_i2s_audio.sh          # optional 40-pin I2S2 mic/DAC route + i2s_mic/i2s_out PulseAudio nodes
+│   ├── i2s2_4pin.dts               # source for custom 4-pin I2S2 DT overlay (header pins 12/35/38/40)
 │   ├── start_minimal_ws.sh         # launcher for vision-only chat
 │   ├── download_models.py          # download CT2 en->ru, Piper voice, A2 face/voice ONNX models
 │   ├── setup_cuda_stt.sh           # isolated CUDA CTranslate2 + cuDNN setup / --check
@@ -139,6 +141,15 @@ appsink drop=true max-buffers=1
   / 552 prompt tokens vs 640×480 1.21 s / 565 tokens (both answered "Red" for the red flag); offline
   `scripts/test_camera.py` 5/5.
 - Revert to old USB webcam: `CAMERA_SOURCE=usb bash ~/start_minimal_audio.sh` (or set `CAMERA_SOURCE=usb` in the launcher env).
+
+## I2S mic / DAC (40-pin header, prepared Dec 24 2026)
+
+Hardware planned: MAX98357A DAC + INMP441 mic, both I2S2 slaves sharing BCLK pin 12 / LRCLK pin 35; DAC DIN pin 40; mic SD pin 38.
+- `extlinux.conf` uses the custom 4-pin I2S2 pinmux overlay `tegra234-hdr40-i2s2-4pin.dtbo` alongside `tegra234-p3767-camera-p3768-imx219-C.dtbo` (backup `/root/extlinux.conf.pre-i2s.bak`). The stock Adafruit UDA1334A overlay only sets pins 12/35/40; the custom overlay adds pin 38 (`SOC_GPIO43_PI1`) so INMP441 capture works. Verified pins 50/51/52/53 = function `i2s2`; camera still bound.
+- On Orin Nano APE/I2S2, the actual mixer controls are `I2S2 Mux=ADMAIF1`, `ADMAIF1 Mux=I2S2`, `I2S2 Sample Rate=48000`, `I2S2 Sample Bits=32`, `I2S2 Sample Channels=2`, `I2S2 codec frame mode=i2s`, `I2S2 codec master mode=cbs-cfs` (the driver sets Sample Bits/Channels when a stream opens; the "Audio Bit Format"/"Client Bit Format" names from older guides do not exist on this kernel).
+- Run `bash scripts/setup_i2s_audio.sh` after wiring. It applies the amixer route and tries to load PulseAudio/PipeWire `i2s_mic` (`module-alsa-source device=hw:APE,0`) and `i2s_out` (`module-alsa-sink device=hw:APE,0`), sets defaults when present, and falls back to the existing `platform-sound` nodes if the card is busy. Set `I2S_AUDIO=1` to run it automatically on each launcher start (default `0`).
+- `resolve_mic_input()` prefers `i2s_mic` when that PipeWire source exists, then `USB Audio`, then APE/`platform-sound`.
+- Current status: hardware **not wired yet**. Direct `speaker-test -D hw:APE,0 -c 2 -r 48000 -F S32_LE -t sine -f 1000 -l 1` and 5 s `arecord -D plughw:APE,0 -f S32_LE -r 48000 -c 2` both run (I2S2 registers active); capture is digital zero until the mic is connected. Golova currently falls back to `platform-sound` (silent mic) so camera/UI work.
 
 ## Requirements
 
@@ -216,7 +227,8 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` mic pause/resume, first chunk after resume, VAD start/end/reject, STT text/empty, filter) |
 | `AEC_ENABLED` | `0` | `0` = raw C525 mic (default; software pause already mutes during TTS; stronger/less attenuated at distance); `1` = WebRTC AEC route |
 | `MIC_GAIN` | `3.0` | software mic pre-gain with tanh soft limiter (hardware Mic is already maxed at 100%/+30 dB); tune 2–4 for distance |
-| `MIC_HINT` | unset (auto: USB Audio → platform-sound) | optional ALSA/PipeWire capture name hint for `resolve_mic_input()` (e.g. `USB Audio`, `platform-sound`, or a future `i2s_mic` source) |
+| `I2S_AUDIO` | `0` | `1` runs `scripts/setup_i2s_audio.sh` at launcher start (configures APE I2S2 route and `i2s_mic`/`i2s_out` when wired); default 0 leaves it manual |
+| `MIC_HINT` | unset (auto: i2s_mic → USB Audio → platform-sound) | optional ALSA/PipeWire capture name hint for `resolve_mic_input()` (e.g. `USB Audio`, `platform-sound`, or a future `i2s_mic` source) |
 | `MIC_PA_HINT` | unset | optional PipeWire source hint paired with `MIC_HINT` when the ALSA name differs from the PipeWire source name |
 | `CAMERA_SOURCE` | `auto` | `auto` tries CSI GStreamer then USB/V4L2; `csi`/`gst`/`imx219` forces CSI; `usb`/`v4l2` reverts to USB webcam |
 | `CAMERA_SENSOR_ID` | `0` | Argus camera index (`0` for the single IMX219 exposed by IMX219-A/C overlay, even when wired to physical CAM1) |
