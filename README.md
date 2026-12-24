@@ -197,13 +197,17 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 - System Resources polls `GET /stats` every 2 s: `{"cpu_pct", "gpu_pct", "ram_used_mb", "ram_total_mb",
   "platform", "platform_full", "vad"}`. CPU = `/proc/stat` two-sample delta (1 s background sampler);
   RAM used = `MemTotal − MemAvailable` from `/proc/meminfo`; GPU = `/sys/devices/platform/gpu.0/load`
-  (0..1000 → %, `null` when unavailable → UI `--`); platform = `/proc/device-tree/model` short name
+  (0..1000 → %, `null` when unavailable → UI `--`; verified live: 0% at idle, 99.9% during a VLM
+  request matching `tegrastats GR3D_FREQ 99%`); platform = `/proc/device-tree/model` short name
   (e.g. `Jetson Orin Nano`, full string in `title`).
 - System panel rows: `STT` (`faster-whisper <model> / <device> / <compute>`), `VLM`, `TTS`
   (`Piper <voice>` or `off`), `VAD` (`Silero VAD <idle|speaking>`), `Status` (Ready/Listening/Transcribing/Thinking/Speaking/Error).
 - Speaker selector shows real PulseAudio sink descriptions (`pactl list sinks` → `Description`), or always one
   fallback entry (`Stub output (null sink)` / `Default output`) so it is never empty; selection uses the
-  existing WS `set_speaker` command.
+  existing WS `set_speaker` command, which runs `pactl set-default-sink` live. With `TTS_SINK` unset
+  (default) Piper's `paplay` follows the default sink, so switching takes effect immediately without a
+  restart; if `TTS_SINK` is pinned at startup, `paplay --device=<TTS_SINK>` overrides the default — restart
+  without `TTS_SINK` or with the new value to change the pinned route.
 
 ## WebSocket messages (port 8092)
 
@@ -211,7 +215,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 - `transcript` — `{"text": "...", "translated": true, "stt_time": ..., "duration": ...}` (English in ru mode)
 - `token` — in Russian mode, one message per complete translated sentence, streamed in order (chunks after the first start with a space; the UI concatenates them)
 - `done` — `{"ttft": ..., "vlm_time": ..., "tokens": ..., "stt_time": ..., "translate_time": ..., "first_ru_time": ..., "en": "...", "ru": "..."}` (in ru mode)
-- presence greeting/follow-up turns are also broadcast as `token` + `done` (done carries `"presence": "greeting"|"follow-up", "person_id", "speaker", "en", "ru"`) so they appear in the chat log even with no speakers attached
+- presence greeting/follow-up turns are also broadcast as `token` + `done` (done carries `"presence": "greeting"|"follow-up", "person_id", "speaker", "en", "ru", "vlm_time", "translate_time", "tts_time", "total_time"`; `vlm_time` is the VLM call only, `tts_time` is blocking Piper/paplay playback) so they appear in the chat log even with no speakers attached
 - `info` — models/config at startup/on connect: `models.{stt,vlm,tts,vad}`, `system.{stt,vlm,tts,vad,status,platform}`, `platform` (short), and `config` (includes `aec_enabled`, `mic_gain`, `stt_device`/`stt_compute_type`, `memory`, `presence`, `presence_models`); `ptt_state`, `speaker_state` — existing UI messages (`speaker_state` carries human-readable sink labels and always at least one entry)
 
 ## Testing

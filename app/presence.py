@@ -566,18 +566,24 @@ class PresenceLoop(threading.Thread):
                 self.runtime_state.follow_up_count = 0
                 self.runtime_state.last_greeting_en = None
 
-    def _broadcast_presence(self, response_en: str, spoken: str, kind: str, person_id, person=None, elapsed: float = 0.0):
+    def _broadcast_presence(self, response_en: str, spoken: str, kind: str, person_id, person=None, timings=None):
         """Mirror a presence greeting/follow-up into the Web UI chat log."""
         b = self.broadcaster
         if b is None or not response_en:
             return
+        if isinstance(timings, (int, float)):
+            timings = {"vlm": float(timings)}
+        timings = timings or {}
         text = spoken or response_en
         try:
             b.send({"type": "token", "text": text})
             b.send({
                 "type": "done",
                 "ttft": None,
-                "vlm_time": round(float(elapsed), 2),
+                "vlm_time": round(float(timings.get("vlm", 0.0)), 2),
+                "translate_time": round(float(timings.get("translate", 0.0)), 2),
+                "tts_time": round(float(timings.get("tts", 0.0)), 2),
+                "total_time": round(float(timings.get("total", 0.0)), 2),
                 "tokens": len(response_en.split()),
                 "presence": kind,
                 "person_id": person_id,
@@ -589,7 +595,11 @@ class PresenceLoop(threading.Thread):
             self._log(f"[presence] broadcast error: {exc}")
 
     def _generate_and_speak(self, frame, system_prompt: str, prompt: str, *, max_tokens: int = 64, temperature: float = 0.7):
-        """Shared VLM -> optional ru translation -> Piper TTS path for greeting/follow-up."""
+        """Shared VLM -> optional ru translation -> Piper TTS path for greeting/follow-up.
+
+        Returns (response_en, spoken, timings) where timings separates VLM generation
+        from translation and blocking TTS playback.
+        """
         t_gen = time.perf_counter()
         response_en = _query_vlm(
             self.vlm,
@@ -599,24 +609,37 @@ class PresenceLoop(threading.Thread):
             max_tokens=max_tokens,
             temperature=temperature,
         )
+        vlm_elapsed = time.perf_counter() - t_gen
+        translate_elapsed = 0.0
+        tts_elapsed = 0.0
         spoken = ""
         if response_en:
             if self.ru_mode:
+                t_tr = time.perf_counter()
                 try:
                     spoken = self.translator(response_en) or response_en
                 except Exception as exc:
                     self._log(f"[trans] presence en2ru failed: {exc}; using English")
                     spoken = response_en
+                translate_elapsed = time.perf_counter() - t_tr
             else:
                 spoken = response_en
             if self.tts is not None:
+                t_tts = time.perf_counter()
                 try:
                     self.tts.speak(spoken)
                 except Exception as exc:
                     self._log(f"[presence] TTS error: {exc}")
+                tts_elapsed = time.perf_counter() - t_tts
             else:
                 self._log(f"[presence] (no TTS) {spoken[:160]!r}")
-        return response_en, spoken, time.perf_counter() - t_gen
+        timings = {
+            "vlm": vlm_elapsed,
+            "translate": translate_elapsed,
+            "tts": tts_elapsed,
+            "total": time.perf_counter() - t_gen,
+        }
+        return response_en, spoken, timings
 
     def _pause_mic_if_quiet(self) -> tuple[bool, bool]:
         """Atomically check VAD speech state and pause mic; returns (ok, paused)."""
@@ -729,15 +752,17 @@ class PresenceLoop(threading.Thread):
                 if not look:
                     look = "someone you have met before"
                 greeting_prompt = RETURN_VISIT_HINT.format(look=look, name_part=name_part)
-            response_en, spoken, gen_elapsed = self._generate_and_speak(
+            response_en, spoken, gen_timings = self._generate_and_speak(
                 frame, system_prompt, greeting_prompt, max_tokens=64, temperature=0.7
             )
             if response_en:
                 self._last_greeting = (response_en, spoken)
-                self._broadcast_presence(response_en, spoken, "greeting", person_id, person, gen_elapsed)
+                self._broadcast_presence(response_en, spoken, "greeting", person_id, person, gen_timings)
                 self._log(
                     f"[presence] greeting person=#{person_id} new={is_new} "
                     f"name={(person or {}).get('name')} met={(person or {}).get('encounter_count')} "
+                    f"vlm={gen_timings['vlm']:.2f}s trans={gen_timings['translate']:.2f}s "
+                    f"tts={gen_timings['tts']:.2f}s total={gen_timings['total']:.2f}s "
                     f"en={response_en[:120]!r}"
                 )
                 with self.runtime_state.lock:
@@ -802,7 +827,7 @@ class PresenceLoop(threading.Thread):
 
             previous = _short(last_greeting, max_words=10)
             prompt = FOLLOW_UP_TEMPLATE.format(prev=f"'{previous}'")
-            response_en, spoken, gen_elapsed = self._generate_and_speak(
+            response_en, spoken, gen_timings = self._generate_and_speak(
                 frame, system_prompt, prompt, max_tokens=64, temperature=0.7
             )
             fired = True
@@ -814,11 +839,14 @@ class PresenceLoop(threading.Thread):
                         person = self.memory.get_person(int(person_id))
                     except Exception:
                         person = None
-                self._broadcast_presence(response_en, spoken, "follow-up", person_id, person, gen_elapsed)
+                self._broadcast_presence(response_en, spoken, "follow-up", person_id, person, gen_timings)
                 with self.runtime_state.lock:
                     self.runtime_state.last_greeting_en = response_en
                 self._log(
-                    f"[presence] follow-up person=#{person_id} en={response_en[:120]!r}"
+                    f"[presence] follow-up person=#{person_id} "
+                    f"vlm={gen_timings['vlm']:.2f}s trans={gen_timings['translate']:.2f}s "
+                    f"tts={gen_timings['tts']:.2f}s total={gen_timings['total']:.2f}s "
+                    f"en={response_en[:120]!r}"
                 )
             else:
                 self._log("[presence] VLM returned an empty follow-up")

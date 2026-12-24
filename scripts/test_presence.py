@@ -60,8 +60,11 @@ class FakeVLM:
 class FakeTTS:
     def __init__(self):
         self.spoken = []
+        self.delay = 0.0
 
     def speak(self, text):
+        if self.delay:
+            time.sleep(self.delay)
         self.spoken.append(text)
         return True
 
@@ -695,18 +698,26 @@ def test_presence_broadcasts_greeting_and_followup(tmp):
     clock = FakeClock(13000.0)
     c = make_loop(tmp, "p23.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1)
     loop, frame, face = c["loop"], c["frame"], c["face"]
+    c["tts"].delay = 0.08
     try:
         trigger_greeting(c, clock)
         msgs = c["broadcaster"].messages
         assert any(m["type"] == "token" and m["text"] == "Hello! What is your name?" for m in msgs), msgs
         greet_done = [m for m in msgs if m["type"] == "done" and m.get("presence") == "greeting"]
         assert len(greet_done) == 1 and greet_done[0]["en"] == "Hello! What is your name?"
+        g = greet_done[0]
+        assert g["vlm_time"] < 0.05, g
+        assert g["tts_time"] >= 0.06, g
+        assert g["total_time"] >= g["tts_time"], g
+        assert "translate_time" in g
         clock.advance(12.1)
         loop._handle_face_present(face, frame, clock.t)
         msgs = c["broadcaster"].messages
         assert any(m["type"] == "token" and m["text"] == "What do you think of this room?" for m in msgs), msgs
         fu_done = [m for m in msgs if m["type"] == "done" and m.get("presence") == "follow-up"]
         assert len(fu_done) == 1 and fu_done[0]["en"] == "What do you think of this room?"
+        f = fu_done[0]
+        assert f["vlm_time"] < 0.05 and f["tts_time"] >= 0.06 and f["total_time"] >= f["tts_time"], f
     finally:
         c["mem"].close()
 
