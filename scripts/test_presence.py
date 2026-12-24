@@ -591,6 +591,9 @@ def test_face_cosine_0485_matches_existing(tmp):
         assert len(mem.list_persons()) == 1, mem.list_persons()
         assert c["state"].current_person_id == existing
         assert mem.get_person(existing)["encounter_count"] == 2
+        logged = "\n".join(c["logs"])
+        assert "low-confidence face match person=#" in logged, logged
+        assert "0.485" in logged, logged
         loop.join_description_workers(timeout=2.0)
     finally:
         mem.close()

@@ -652,6 +652,51 @@ class MemoryStore:
             self._db.commit()
             return int(cur.rowcount)
 
+    def backup(self, dest_path: str) -> str:
+        """Write a consistent SQLite backup (safe while WAL is active)."""
+        dest = os.path.abspath(os.path.expanduser(dest_path))
+        parent = os.path.dirname(dest)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with self._lock:
+            dst = sqlite3.connect(dest)
+            try:
+                self._db.backup(dst)
+            finally:
+                dst.close()
+        return dest
+
+    def merge_person(self, keep_id: int, drop_id: int) -> bool:
+        """Manually merge duplicate persons: fill only NULL fields on keep, move events, delete drop."""
+        keep_id, drop_id = int(keep_id), int(drop_id)
+        if keep_id == drop_id:
+            return False
+        with self._lock:
+            k = self._db.execute("SELECT * FROM persons WHERE id = ?", (keep_id,)).fetchone()
+            d = self._db.execute("SELECT * FROM persons WHERE id = ?", (drop_id,)).fetchone()
+            if k is None or d is None:
+                return False
+            name = k["name"] or d["name"]
+            look = k["look_description"] or d["look_description"]
+            face = k["face_embedding"] if k["face_embedding"] is not None else d["face_embedding"]
+            voice = k["voice_embedding"] if k["voice_embedding"] is not None else d["voice_embedding"]
+            first_seen = min(float(k["first_seen"]), float(d["first_seen"]))
+            last_values = [float(x) for x in (k["last_seen"], d["last_seen"]) if x is not None]
+            last_seen = max(last_values) if last_values else None
+            encounters = int(k["encounter_count"] or 0) + int(d["encounter_count"] or 0)
+            name_asked = max(int(k["name_asked"] or 0), int(d["name_asked"] or 0))
+            self._db.execute(
+                "UPDATE persons SET name=?, look_description=?, face_embedding=?, voice_embedding=?, "
+                "first_seen=?, last_seen=?, encounter_count=?, name_asked=? WHERE id=?",
+                (name, look, face, voice, first_seen, last_seen, encounters, name_asked, keep_id),
+            )
+            self._db.execute(
+                "UPDATE events SET speaker_id = ? WHERE speaker_id = ?", (str(keep_id), str(drop_id))
+            )
+            self._db.execute("DELETE FROM persons WHERE id = ?", (drop_id,))
+            self._db.commit()
+            return True
+
     # ── prompt context ────────────────────────────────────────
     def _speaker_parts(self, person_id: Optional[int], speaker: Optional[str]) -> list[str]:
         """Speaker context lines: unknown person / known unnamed / known named."""
@@ -880,6 +925,7 @@ def _cli() -> int:
     ap.add_argument("--facts", action="store_true", help="list stored context facts")
     ap.add_argument("--facts-add", metavar="TEXT", default=None, help="manually add a context fact (e.g. 'this is an art space')")
     ap.add_argument("--facts-purge", action="store_true", help="delete all context facts (requires --yes)")
+    ap.add_argument("--merge-person", nargs=2, type=int, metavar=("KEEP", "DROP"), help="merge duplicate person DROP into KEEP (fills only NULL fields, moves events, deletes DROP; requires --yes; writes a .pre-merge.bak backup)")
     ap.add_argument("--yes", action="store_true", help="confirm --purge / --facts-purge")
     ap.add_argument("--events", type=int, default=10, help="show N recent events (0 to skip)")
     args = ap.parse_args()
@@ -906,6 +952,16 @@ def _cli() -> int:
                 print(f"Fact saved/confirmed #{fid}: {stored[0] if stored else args.facts_add.strip()}")
             else:
                 print("Ignoring empty fact.")
+        if args.merge_person:
+            if not args.yes:
+                print("Pass --yes to merge/delete a person row (a pre-merge backup is written automatically).")
+                return 1
+            keep_id, drop_id = args.merge_person
+            backup_path = mem.backup(mem.db_path + ".pre-merge.bak")
+            if not mem.merge_person(keep_id, drop_id):
+                print(f"Could not merge person #{drop_id} into #{keep_id} (missing id or same id); backup: {backup_path}")
+                return 1
+            print(f"Merged person #{drop_id} into #{keep_id}; backup: {backup_path}")
         if args.facts_purge:
             if not args.yes:
                 print("Pass --yes to delete all facts.")

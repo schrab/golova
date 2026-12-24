@@ -167,6 +167,7 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables both |
 | `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` mic pause/resume, first chunk after resume, VAD start/end/reject, STT text/empty, filter) |
 | `FACE_MATCH_THRESHOLD` | `0.45` | cosine threshold for matching a face embedding (lowered from 0.5 after a real same-person match scored 0.485 at distance) |
+| `MIN_FACE_WIDTH_RATIO` | `0.15` | minimum face bbox width as a fraction of frame width for match/enrollment (was 0.08) |
 | `VOICE_MATCH_THRESHOLD` | `0.55` | cosine threshold for matching a voice embedding (real return utterances measured 0.575–0.668; different speakers ~−0.05) |
 | `VOICE_ENROLL_MIN_DURATION` | `1.5` | minimum utterance seconds for voice enrollment |
 | `GOLOVA_MODELS_DIR` | `<repo>/models` | root for A2 ONNX models |
@@ -194,7 +195,7 @@ python3 scripts/test_stt_config.py           # STT_DEVICE/STT_COMPUTE resolution
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
 python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (22 cases)
-python3 scripts/test_memory.py               # 17 offline memory/persons/facts/filter tests
+python3 scripts/test_memory.py               # 18 offline memory/persons/facts/filter/merge tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
 ```
@@ -254,7 +255,7 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
 
 `app/presence.py` runs a `PresenceLoop` thread (env-gated, default on):
 
-- Poll every 2.5 s, pick the largest/most-central face (min width 8% of frame, score ≥0.5).
+- Poll every 2.5 s, pick the largest/most-central face (min width **15%** of frame via `MIN_FACE_WIDTH_RATIO`, score ≥0.5). Faces below 15% are skipped by `pick_best` (no match/enrollment until closer) — avoids low-quality embeddings at distance.
 - Sustained face ≥3 s (and pipeline not busy) triggers exactly one greeting; a face that stays in view does
   not re-trigger. Face absent ≥5 s resets the loop and clears `RuntimeState.current_person_id`.
 - **Greeting variants:** each new person gets one of 3 user-prompt variants (look-focused / space-focused /
@@ -282,7 +283,7 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   (regex: `my name is / my name / I'm called / I'm X / I am X / This is X / X here / call me / me X / меня зовут …`;
   then tiny VLM fallback when a name attempt or capitalized word after I'm/I am/This is is detected).
   Name/id/description persist across restarts.
-- Duplicate-face guard: when a new face row is created, a nearest-existing match with cosine ≥0.35 is logged
+- Face-match confidence: matches with cosine <0.5 log `[presence] low-confidence face match person=#id cosine=… (threshold 0.45; review)`; when a new face row is created, a nearest-existing match with cosine ≥0.35 is logged
   as `[presence] possible duplicate face: new #id cosine=… with #old (below 0.45 threshold; review with --persons)`
   (review-only, no auto-merge).
 - Voice-only match: `find_person_by_voice` default threshold is now **0.55**. Real return utterances from the
@@ -300,7 +301,7 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   before adding another prompt line.
 - CLI: `python3 -m app.memory --persons [--unnamed]`, `--purge --unnamed --yes` deletes only NULL-name
   persons and events whose `speaker_id` references them (does not touch facts); `--facts`, `--facts-add "..."`,
-  `--facts-purge --yes`, `--purge --yes` (all memory incl. facts).
+  `--facts-purge --yes`, `--purge --yes` (all memory incl. facts), `--merge-person KEEP DROP --yes` (fills only NULL fields on KEEP, moves events to KEEP, deletes DROP, writes KEEP/PRE-MERGE backup `<db>.pre-merge.bak` first). Face-size gate: `pick_best` requires bbox width ≥ `MIN_FACE_WIDTH_RATIO` 0.15; low-confidence matches (<0.5) log for review; presence/follow-up skip while `MicRecorder.speech_active` is set (`[presence] skipped: vad_speaking …` under `AUDIO_DEBUG=1`).
 - Revert: `ENABLE_PRESENCE=0` (VAD-only; no ONNX models loaded) or `git revert`.
 - 30-min soak (Dec 24 2026): 57 samples, 3 scheduled restarts (all chat/cosmos HTTP 200), available 1084-1558 MiB, main RSS 308-361 MB, threads 41-48 (last 41), fds 26-29 (last 26), 0 log errors/OOM; live users produced 12 greetings, 2 new persons, 24 new events, and one real A2.5 follow-up (greeting -> 12 s silence -> follow-up -> user replied). Log: `~/soak_a2.log`.
 - Live validation (Dec 24 2026): face detected on real camera frames (score 1.0, cross-frame face cosine

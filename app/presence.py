@@ -43,6 +43,7 @@ import cv2
 import numpy as np
 
 from app.memory import facts_enabled
+from app.pipeline import audio_debug
 from app.recognition import FACE_MATCH_THRESHOLD
 from app.translate import tr_en2ru_safe
 
@@ -498,19 +499,21 @@ class PresenceLoop(threading.Thread):
         if self.face_present_since is None:
             self.face_present_since = now
         if not self.triggered:
-            if (
-                now - self.face_present_since >= self.sustained_secs
-                and not self.pipeline_busy.is_set()
-                and not self._user_speaking()
-            ):
-                self._trigger(face, frame, now)
-                self.triggered = True
+            if now - self.face_present_since >= self.sustained_secs and not self.pipeline_busy.is_set():
+                if self._user_speaking():
+                    audio_debug(
+                        f"presence skipped: vad_speaking trigger "
+                        f"(sustained={now - self.face_present_since:.1f}s)"
+                    )
+                else:
+                    self._trigger(face, frame, now)
+                    self.triggered = True
             return
 
         # A2.5: face still present and post-greeting silence reached the timeout.
         # Never pause the mic while VAD reports an in-progress phrase: a greeting or
         # follow-up would cut the speaker off mid-utterance.
-        if self.pipeline_busy.is_set() or self._user_speaking():
+        if self.pipeline_busy.is_set():
             return
         with self.runtime_state.lock:
             finished = self.runtime_state.greeting_finished_at
@@ -521,6 +524,12 @@ class PresenceLoop(threading.Thread):
             return
         reference = finished if last_utt is None else max(finished, last_utt)
         if now - reference >= self.silent_timeout_secs:
+            if self._user_speaking():
+                audio_debug(
+                    f"presence skipped: vad_speaking follow-up "
+                    f"(silent={now - reference:.1f}s)"
+                )
+                return
             self._send_follow_up(face, frame, now, last_greeting)
 
     def _handle_face_absent(self, now: float) -> None:
@@ -599,6 +608,11 @@ class PresenceLoop(threading.Thread):
                                 f"(below {self.face_threshold:.2f} threshold; review with --persons)"
                             )
                     else:
+                        if nearest_score < 0.5:
+                            self._log(
+                                f"[presence] low-confidence face match person=#{person_id} "
+                                f"cosine={nearest_score:.3f} (threshold {self.face_threshold:.2f}; review)"
+                            )
                         self.memory.increment_encounter(person_id, wall)
                     person = self.memory.get_person(person_id)
                 except Exception as exc:

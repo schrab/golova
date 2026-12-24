@@ -796,6 +796,54 @@ def test_is_meaningful_filter(_tmp=None):
     assert not chat.is_meaningful("oh uh", "en")
 
 
+def test_merge_person(tmp):
+    db = os.path.join(tmp, "merge.db")
+    mem = MemoryStore(db)
+    keep_emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    drop_emb = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    keep = mem.create_person(keep_emb, first_seen=100.0)
+    mem.update_person_name(keep, "Alexander")
+    mem.update_person_look_description(keep, "man with a red flag")
+    mem.update_person_voice_embedding(keep, np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    mem.increment_encounter(keep, 200.0)
+    mem.mark_name_asked(keep)
+    drop = mem.create_person(drop_emb, first_seen=50.0)
+    mem.update_person_look_description(drop, "shorter description")
+    mem.increment_encounter(drop, 300.0)
+    mem.log_event(text_en="kept event", speaker_id=str(keep), answer_en="a")
+    mem.log_event(text_en="moved event", speaker_id=str(drop), answer_en="b")
+    assert mem.merge_person(keep, drop)
+    assert mem.get_person(drop) is None
+    p = mem.get_person(keep)
+    assert p["name"] == "Alexander" and p["look_description"] == "man with a red flag"
+    assert p["encounter_count"] == 4 and abs(p["last_seen"] - 300.0) < 1e-6 and p["first_seen"] == 50.0
+    assert np.allclose(p["voice_embedding"], [1.0, 0.0, 0.0, 0.0])
+    evs = {e["text_en"]: e for e in mem.recent_events(10)}
+    assert evs["moved event"]["speaker_id"] == str(keep)
+    assert evs["kept event"]["speaker_id"] == str(keep)
+    keep2 = mem.create_person(np.array([0.0, 0.0, 1.0], dtype=np.float32), first_seen=400.0)
+    drop2 = mem.create_person(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), first_seen=410.0)
+    mem.update_person_voice_embedding(drop2, np.array([0.5, 0.5], dtype=np.float32))
+    assert mem.merge_person(keep2, drop2)
+    assert np.allclose(mem.get_person(keep2)["voice_embedding"], [0.5, 0.5])
+    assert not mem.merge_person(keep2, keep2)
+    assert not mem.merge_person(999, 1000)
+    # drop has a name, keep does not -> keep receives the name
+    k3 = mem.create_person(np.array([0.7, 0.7], dtype=np.float32), first_seen=500.0)
+    d3 = mem.create_person(np.array([0.2, 0.9], dtype=np.float32), first_seen=510.0)
+    mem.update_person_name(d3, "Maria")
+    assert mem.merge_person(k3, d3)
+    assert mem.get_person(k3)["name"] == "Maria"
+    # both have names -> keep's name is preserved (never overwritten)
+    k4 = mem.create_person(np.array([0.3, 0.8], dtype=np.float32), first_seen=600.0)
+    d4 = mem.create_person(np.array([0.4, 0.7], dtype=np.float32), first_seen=610.0)
+    mem.update_person_name(k4, "KeepName")
+    mem.update_person_name(d4, "DropName")
+    assert mem.merge_person(k4, d4)
+    assert mem.get_person(k4)["name"] == "KeepName"
+    mem.close()
+
+
 def main():
     tests = [
         ("event_log_persistence", test_event_log_persistence),
@@ -815,6 +863,7 @@ def main():
         ("process_utterance_facts_extraction", test_process_utterance_facts_extraction),
         ("facts_extraction_fallback_and_trigger_gate", test_facts_extraction_fallback_and_trigger_gate),
         ("is_meaningful_filter", test_is_meaningful_filter),
+        ("merge_person", test_merge_person),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_mem_test_") as tmp:
