@@ -762,6 +762,15 @@ class MicRecorder:
 
         self._hw = hw
         self.pa_source = pa_source or find_pa_source(mic_hint)
+        if (os.getenv("MIC_BACKEND", "") or "").strip().lower() == "alsa":
+            # Pure-ALSA capture (arecord -D plughw:<hw>): bypasses the PipeWire
+            # stream machinery whose capture streams intermittently degraded
+            # to trickle/burst delivery (live Dec 25 2026). The sink/TTS side
+            # stays on PipeWire; MIC_BACKEND=pipewire restores parecord.
+            self.pa_source = None
+            # The Tegra APE claims any rate but streams at the I2S clock
+            # (48 kHz): capture native 48k stereo and decimate in software.
+            self._capture_48k_stereo = True
         self.speaker_selector = SpeakerSelector(
             preferred_hint=speaker_hint,
             fallback_hint=mic_hint,
@@ -822,9 +831,11 @@ class MicRecorder:
                 f"--rate={SAMPLE_RATE}", f"--channels={CHANNELS}", "--raw",
             ]
         plughw = self._hw.replace("hw:", "plughw:")
+        # Native 48 kHz stereo (the APE ignores -r 16000 in practice); the
+        # reader downmixes (L+R)/2 and decimates 3:1 to 16 kHz mono.
         return [
-            "arecord", "-D", plughw, "-f", "S16_LE", "-r", str(SAMPLE_RATE),
-            "-c", str(CHANNELS), "-t", "raw",
+            "arecord", "-D", plughw, "-f", "S16_LE", "-r", "48000",
+            "-c", "2", "-t", "raw",
         ]
 
     def _capture_watchdog(self):
@@ -839,9 +850,69 @@ class MicRecorder:
         audio (real INMP441 ambient always has nonzero LSBs) triggers the
         same restart.
         """
+        wd_ticks = 0
+        wd_last_drops = -1
+        wd_last_orphans = -1
+        wd_last_chunks = 0
+        wd_trickle_ticks = 0
         while self.alive:
             time.sleep(1.0)
             try:
+                # drop-state self-heal (runs every second, logs unconditionally)
+                drops = int(getattr(self, "_dropped_chunks", 0))
+                orphans = int(getattr(self, "_orphan_drops", 0))
+                if wd_last_drops >= 0 and drops - wd_last_drops > 100:
+                    # chunks arrive healthy but are dropped: mic left paused
+                    self.console.print(
+                        f"  [yellow]mic paused unexpectedly ({drops} dropped); auto-resuming[/yellow]"
+                    )
+                    self.resume()
+                if wd_last_orphans >= 0 and orphans - wd_last_orphans > 100:
+                    self.console.print(
+                        f"  [yellow]mic reader orphaned ({orphans} orphan drops); restarting capture[/yellow]"
+                    )
+                    with self._route_lock:
+                        self._stop_capture()
+                        self._start_capture()
+                wd_last_drops = drops
+                wd_last_orphans = orphans
+                # trickle detection: a healthy 16 kHz 32 ms stream delivers
+                # ~31 chunks/s. An orphaned one trickles ~1/s -- enough to
+                # defeat the no-data/silent checks, nowhere near enough for
+                # VAD. Observed live Dec 25 2026 (chunk_age 0.4-1.4 s).
+                chunks_now = int(getattr(self, "_chunk_count", 0))
+                chunk_rate = chunks_now - wd_last_chunks
+                wd_last_chunks = chunks_now
+                started_r = getattr(self, "_capture_started_ts", None)
+                in_grace = started_r is not None and (time.monotonic() - started_r) < 8.0
+                if not in_grace and chunk_rate < 10:
+                    wd_trickle_ticks += 1
+                else:
+                    wd_trickle_ticks = 0
+                if wd_trickle_ticks >= 2:
+                    self.console.print(
+                        f"  [yellow]mic trickle ({chunk_rate}/s, expect ~31); restarting capture[/yellow]"
+                    )
+                    audio_debug(f"mic trickle rate={chunk_rate}/s; restarting capture")
+                    wd_trickle_ticks = 0
+                    with self._route_lock:
+                        self._stop_capture()
+                        self._start_capture()
+                wd_ticks += 1
+                if wd_ticks % 5 == 0:
+                    # health heartbeat (unconditional: cheap, post-mortem gold)
+                    print(
+                        "[audio] mic_health listening=%s qsize=%d drops=%d orphans=%d rate=%d/s chunk_age=%.2fs"
+                        % (
+                            self.listening.is_set(),
+                            self.audio_q.qsize(),
+                            drops,
+                            orphans,
+                            chunk_rate,
+                            time.monotonic() - (getattr(self, "_last_chunk_ts", None) or time.monotonic()),
+                        ),
+                        flush=True,
+                    )
                 last = getattr(self, "_last_chunk_ts", None)
                 if last is None:
                     continue
@@ -1007,15 +1078,26 @@ class MicRecorder:
         self._last_nonzero_ts = time.monotonic()
         self._rms_window_max = 0.0
         self._rms_window_ts = time.monotonic()
+        alsa_48k = getattr(self, "_capture_48k_stereo", False)
+        read_n = self.chunk_bytes * 6 if alsa_48k else self.chunk_bytes
         while self.alive and proc.poll() is None:
-            raw = proc.stdout.read(self.chunk_bytes)
+            raw = proc.stdout.read(read_n)
             if not raw:
                 if proc.poll() is not None and proc is self._proc:
                     err = proc.stderr.read().decode(errors="replace").strip()
                     if err:
                         self.console.print(f"\n  [red]audio capture died: {err}[/red]")
                 break
+            if alsa_48k and len(raw) == read_n:
+                # 6144 B of 48k stereo s16 -> (L+R)/2 -> 3-tap LP -> 3:1
+                # decimation -> 512 samples of 16k mono (1024 B), identical
+                # semantics to the parecord --channels=1 downmix path.
+                x = np.frombuffer(raw, dtype=np.int16).astype(np.float32).reshape(-1, 2)
+                mono = x.mean(axis=1)
+                lp = (mono[:-2] + mono[1:-1] + mono[2:]) / 3.0
+                raw = lp[::3].astype(np.int16).tobytes()
             self._last_chunk_ts = time.monotonic()
+            self._chunk_count = getattr(self, "_chunk_count", 0) + 1
             # An orphaned PipeWire stream keeps delivering silent buffers
             # (zeros or LSB dither): track the recent max chunk rms.
             chunk_rms_val = chunk_rms(raw)
@@ -1035,6 +1117,9 @@ class MicRecorder:
                 self.audio_q.put(apply_mic_gain(raw, self.gain))
             elif proc is self._proc:
                 self._dropped_chunks += 1
+            else:
+                # reader still alive but _proc was replaced/stopped: orphan
+                self._orphan_drops = getattr(self, "_orphan_drops", 0) + 1
 
     def flush(self):
         while not self.audio_q.empty():

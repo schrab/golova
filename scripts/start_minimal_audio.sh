@@ -30,6 +30,11 @@ export AEC_ENABLED="${AEC_ENABLED:-0}"
 # parecord --channels=1 downmixes (L+R)/2 (-6 dB) so the effective left-channel gain is ~10x.
 # tanh limiter protects loud sound. USB webcam fallback can override MIC_GAIN=3.0.
 export MIC_GAIN="${MIC_GAIN:-30.0}"
+# Capture backend: alsa (arecord -D plughw:APE) is the default -- PipeWire's
+# parecord stream intermittently degraded to trickle/burst delivery (~2 s of
+# audio per 5-10 s, live Dec 25 2026) leaving VAD deaf while all watchdog
+# checks passed. MIC_BACKEND=pipewire restores the parecord route.
+export MIC_BACKEND="${MIC_BACKEND:-alsa}"
 # Thinking filler: low-volume cached "Э-э-э..." mumble played while the VLM thinks.
 export ENABLE_THINKING_FILLER="${ENABLE_THINKING_FILLER:-1}"
 export THINKING_FILLER_VOLUME="${THINKING_FILLER_VOLUME:-0.4}"
@@ -131,6 +136,8 @@ if command -v pactl >/dev/null 2>&1; then
 fi
 
 if [ "${AEC_ENABLED}" = "1" ]; then
+  # AEC lives in the PipeWire graph: force the PW capture route while it is on.
+  export MIC_BACKEND="pipewire"
   if ! command -v pactl >/dev/null 2>&1; then
     echo "[aec] pactl unavailable; using native PipeWire fallback"
     write_pw_aec_fallback "$RAW_SOURCE" "$RAW_SINK"

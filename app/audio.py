@@ -22,7 +22,15 @@ from typing import Optional
 
 
 def kill_pulseaudio() -> bool:
-    """Kill PulseAudio and prevent respawning (ALSA fallback only)."""
+    """Kill PulseAudio and prevent respawning (ALSA fallback only).
+
+    PipeWire-only systems (no pulseaudio daemon binary) are left alone: the
+    legacy `pulseaudio --kill` raised FileNotFoundError and crashed the
+    service on the pure-ALSA capture path (live Dec 25 2026).
+    """
+    import shutil
+    if shutil.which("pulseaudio") is None:
+        return True  # PipeWire-only system: nothing to kill
     pa_conf = Path.home() / ".config" / "pulse" / "client.conf"
     pa_conf.parent.mkdir(parents=True, exist_ok=True)
     if not pa_conf.exists() or "autospawn = no" not in pa_conf.read_text():
