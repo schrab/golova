@@ -411,6 +411,11 @@ def test_persons_schema_and_crud(tmp):
     assert mem.find_person_by_voice(near, threshold=0.6) is None
     assert mem.find_person_by_voice(np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)) is None
     assert mem.get_meta("voice_embedding_dim") == "8"
+    # clearing a voice embedding allows re-enrollment on a different mic
+    assert mem.clear_person_voice_embedding(pid)
+    assert mem.get_person(pid)["voice_embedding"] is None
+    assert mem.find_person_by_voice(voice, threshold=0.6) is None
+    assert not mem.clear_person_voice_embedding(99999)
 
     # updates and encounter counters
     long_desc = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"

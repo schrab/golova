@@ -22,8 +22,9 @@ export STT_DEVICE="${STT_DEVICE:-cuda}"
 export STT_COMPUTE="${STT_COMPUTE:-auto}"
 # A2: raw C525 mic is default (software pause already mutes during TTS; AEC over-suppressed quiet/far speech). AEC_ENABLED=1 reverts.
 export AEC_ENABLED="${AEC_ENABLED:-0}"
-# Software mic gain (soft-limited); hardware Mic capture is already maxed at 100%/+30 dB.
-export MIC_GAIN="${MIC_GAIN:-3.0}"
+# Software mic gain (soft-limited). INMP441 I2S mic needs `10x (raw speech rms `0.0002-0.0003);
+# tanh limiter protects loud sound. USB webcam fallback can override MIC_GAIN=3.0.
+export MIC_GAIN="${MIC_GAIN:-10.0}"
 # Camera: CSI IMX219 via nvarguscamerasrc/GStreamer by default; CAMERA_SOURCE=usb reverts to the V4L2 webcam.
 # Current hardware uses the IMX219-C overlay (physical CAM1); Argus exposes that single sensor as sensor-id=0.
 # 1920x1080@30 (mode 2) -> VIC scales to 640x360 BGRx; Camera captures at 10 fps.

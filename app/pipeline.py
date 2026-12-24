@@ -63,14 +63,20 @@ def audio_debug(msg: str) -> None:
 
 
 def apply_mic_gain(raw: bytes, gain: float) -> bytes:
-    """Raise quiet mic audio with a tanh soft limiter (constant gain cancels in voice fbank CMN)."""
+    """Raise quiet mic audio with a tanh soft limiter (constant gain cancels in voice fbank CMN).
+
+    I2S path gain math: parecord requests --channels=1 from the stereo platform-sound
+    source, so PipeWire downmixes (L+R)/2 = -6 dB. The INMP441 is wired L/R->GND
+    (left channel, ch1 is zero), so MIC_GAIN=10 gives ~5x effective gain on ch0.
+    Raw INMP441 speech ~0.0002-0.0003 rms -> ~0.002-0.003 rms, peaks ~0.01 (no clipping).
+    """
     if not raw or gain <= 1.0001:
         return raw
     x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
     y = np.tanh(x * float(gain))
     return np.clip(y * 32768.0, -32768.0, 32767.0).astype(np.int16).tobytes()
 SILERO_CHUNK_SAMPLES = 512  # Silero VAD requires exactly 512 samples (32ms) at 16kHz
-CHANNELS = 1
+CHANNELS = 1  # parecord --channels=1 on stereo source -> PipeWire (L+R)/2 downmix (-6 dB)
 
 TTS_BREAKS = frozenset('.,;:!?\n')
 AEC_SOURCE_NAME = "reachy_aec_source"
@@ -619,6 +625,8 @@ class MicRecorder:
     def _record_command(self) -> list[str]:
         if self.pa_source:
             source = self.aec.source_name if self.aec and self.aec.active else self.pa_source
+            # --channels=1 asks PipeWire to downmix the stereo platform-sound source as (L+R)/2
+            # (-6 dB). INMP441 is left-only (L/R->GND, ch1=0), so effective gain is MIC_GAIN * 0.5.
             return [
                 "parecord", "-d", source, "--format=s16le",
                 f"--rate={SAMPLE_RATE}", f"--channels={CHANNELS}", "--raw",

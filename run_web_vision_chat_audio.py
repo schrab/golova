@@ -588,10 +588,13 @@ def main():
     enable_tts = os.getenv("ENABLE_TTS", "0").strip().lower() in ("1", "true", "yes", "on")
     enable_presence = os.getenv("ENABLE_PRESENCE", "1").strip().lower() in ("1", "true", "yes", "on")
     enable_aec = os.getenv("AEC_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+    # INMP441 I2S mic is quiet (~0.0002-0.0003 rms raw): default 10x with tanh soft limiter.
+    # parecord --channels=1 downmixes stereo platform-sound (L+R)/2 (-6 dB); left channel only,
+    # so effective left-channel gain is MIC_GAIN * 0.5 (~5x). USB webcam mic can set MIC_GAIN=3.0.
     try:
-        mic_gain = max(1.0, float(os.getenv("MIC_GAIN", "3.0")))
+        mic_gain = max(1.0, float(os.getenv("MIC_GAIN", "10.0")))
     except ValueError:
-        mic_gain = 3.0
+        mic_gain = 10.0
     piper_voice = os.getenv("PIPER_VOICE", "ru_RU-dmitri-medium")
     memory = open_memory_from_env()
 

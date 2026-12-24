@@ -11,6 +11,12 @@
             pinctrl-names = "default";
             pinctrl-0 = <&jetson_io_pinmux>;
             jetson_io_pinmux: exp-header-pinmux {
+                /* 40-pin I2S2 pinmux (MAX98357A DAC + INMP441 mic).
+                 * Output pins BCLK (12), LRCLK (35), DIN (40): tristate=0 enables the pad output driver.
+                 * Input pin INMP441 SD (38): tristate=1 puts the pad output driver in high-Z so the
+                 * mic can drive the line; enable-input=1 enables sampling. An input pin left at
+                 * tristate=0 actively drives the pad and silently blocks capture.
+                 */
                 hdr40-pin12 {
                     nvidia,pins = "soc_gpio41_ph7";
                     nvidia,function = "i2s2";
@@ -29,7 +35,7 @@
                     nvidia,pins = "soc_gpio43_pi1";
                     nvidia,function = "i2s2";
                     nvidia,pull = <1>;
-                    nvidia,tristate = <0>;
+                    nvidia,tristate = <1>;
                     nvidia,enable-input = <1>;
                 };
                 hdr40-pin40 {
