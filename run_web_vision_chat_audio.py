@@ -180,7 +180,7 @@ def _ui_speaker_label(sink_id: str, default_label: str) -> str:
     if _i2s2_overlay_active() and (
         "platform-sound" in sink_id or sink_id == "i2s_out"
     ):
-        return "I2S2 40-pin mono DAC (MAX98357A)"
+        return "I2S2 DAC"
     return default_label
 
 
