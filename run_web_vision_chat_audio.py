@@ -45,6 +45,7 @@ Environment variables:
 
 import argparse
 import os
+import queue
 import sys
 import threading
 import subprocess
@@ -61,7 +62,11 @@ from app.camera import Camera
 from app.config import VADConfig
 from app.llm import LLM
 from app.memory import MemoryStore, SummaryWorker
-from app.pipeline import SAMPLE_RATE, MicRecorder, audio_debug, find_pa_source, load_silero, vad_loop, warmup_stt
+from app.pipeline import (
+    PipelineState, PipelineStateMachine, TurnControl, SAMPLE_RATE, MicRecorder,
+    ThinkingFiller, audio_debug, ensure_thinking_filler, find_pa_source,
+    load_silero, vad_loop, warmup_stt,
+)
 from app.presence import (
     HOST_PERSONA,
     PresenceLoop,
@@ -296,6 +301,58 @@ def open_memory_from_env():
         return None
 
 
+def _iter_llm_stream_cancellable(llm, question, system_prompt, frame, cancel_event, on_thread=None):
+    """Yield llm.generate_stream() items while allowing barge-in to abandon a
+    blocked generator promptly. The generator runs in a daemon worker; on
+    cancel the consumer stops immediately (worker exits at its next yield)."""
+    items: queue.Queue = queue.Queue()
+
+    def _worker():
+        try:
+            for item in llm.generate_stream(
+                question,
+                system_prompt=system_prompt,
+                images_b64=[frame] if frame else None,
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                items.put(("item", item))
+        except Exception as exc:
+            items.put(("error", exc))
+        finally:
+            items.put(("end", None))
+
+    worker = threading.Thread(target=_worker, daemon=True, name="llm-stream")
+    worker.start()
+    if on_thread is not None:
+        try:
+            on_thread(worker)
+        except Exception:
+            pass
+    cancelled = False
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            try:
+                kind, payload = items.get(timeout=0.05)
+            except queue.Empty:
+                if not worker.is_alive():
+                    break
+                continue
+            if kind == "end":
+                break
+            if kind == "error":
+                raise payload
+            yield payload
+    finally:
+        if not cancelled and not (cancel_event is not None and cancel_event.is_set()):
+            worker.join(timeout=1.0)
+        else:
+            worker.join(timeout=0.05)
+
+
 def process_utterance(
     audio,
     *,
@@ -311,20 +368,54 @@ def process_utterance(
     voice_embedder=None,
     pipeline_busy=None,
     voice_enroll_min_duration=None,
+    state_machine=None,
+    turn_control=None,
+    filler=None,
+    barge_in_event=None,
 ):
     """Run one utterance through STT -> VLM -> (translation) -> UI -> TTS.
 
-    The caller keeps the mic paused around this call. Always returns a string
-    (the final answer text, or '' when skipped/failed) and never raises for
-    translation/TTS/VLM errors. A2 additions: enrolls the known visitor's voice
-    embedding on utterances >= VOICE_ENROLL_MIN_DURATION, uses person-aware
-    prompt context, tags events with speaker_id and learns a name if given.
+    State machine: STT -> THINKING (thinking filler) -> SPEAKING (first TTS).
+    The mic is never paused here; VAD keeps running so barge-in can cancel
+    filler/TTS/streaming via turn_control and transition to LISTENING_UTTERANCE.
+    Sends done with interrupted: true and partial en/ru when barge-in wins.
     """
     t0 = time.perf_counter()
-    if pipeline_busy is not None:
+    sm = state_machine
+    tc = turn_control
+    if barge_in_event is not None:
+        barge_in_event.clear()
+    if sm is not None:
+        if sm.state == PipelineState.IDLE:
+            sm.transition(PipelineState.LISTENING_UTTERANCE)
+        if sm.state in (PipelineState.LISTENING_UTTERANCE, PipelineState.IDLE):
+            sm.transition(PipelineState.STT)
+    elif pipeline_busy is not None:
         pipeline_busy.set()
+    if tc is not None and tts is not None:
+        tc.attach_tts(tts)
+
+    def _cancelled() -> bool:
+        if tc is not None and tc.cancelled:
+            return True
+        if barge_in_event is not None and barge_in_event.is_set():
+            return True
+        return False
+
     pipeline = None
     person_id = None
+    done_sent = False
+    full = ""
+    partial_ru = ""
+    en_answer = ""
+    answer = ""
+    ttft = None
+    vlm_time = 0.0
+    translate_time = 0.0
+    first_ru_time = None
+    stt_time = 0.0
+    question = ""
+    vlm_error = None
     if runtime_state is not None:
         with runtime_state.lock:
             person_id = runtime_state.current_person_id
@@ -392,6 +483,27 @@ def process_utterance(
             })
             question = text
 
+        if _cancelled():
+            partial_en = ""
+            done_msg = {
+                "type": "done",
+                "ttft": None,
+                "vlm_time": 0.0,
+                "tokens": 0,
+                "interrupted": True,
+                "en": partial_en,
+            }
+            if ru_mode:
+                done_msg.update({
+                    "ru": "",
+                    "stt_time": round(stt_time, 2),
+                    "translate_time": 0.0,
+                    "first_ru_time": None,
+                })
+            broadcaster.send(done_msg)
+            done_sent = True
+            return ""
+
         if os.getenv("AUDIO_DEBUG_DUMP_ALL", "0").strip().lower() in ("1", "true", "yes", "on"):
             _dump_debug_audio(audio, "utterance")
 
@@ -439,24 +551,50 @@ def process_utterance(
                 print(f"[mem] prompt build error: {e}")
                 system_prompt = llm.system_prompt
 
-        full = ""
-        ttft = None
+        # STT is complete: mark THINKING and start the low mumble filler.
+        if sm is not None:
+            sm.transition(PipelineState.THINKING, allowed_from={PipelineState.STT})
+        if filler is not None:
+            if tc is not None:
+                tc.attach_filler(filler)
+            if not _cancelled():
+                try:
+                    filler.start()
+                except Exception as e:
+                    print(f"[filler] start error: {e}")
+
+        pipeline = None
         vlm_error = None
         t_vlm = time.perf_counter()
         if ru_mode:
+            def _on_first_tts():
+                if filler is not None:
+                    try:
+                        filler.stop()
+                    except Exception:
+                        pass
+                if sm is not None and not _cancelled():
+                    sm.transition(PipelineState.SPEAKING, allowed_from={PipelineState.THINKING})
+
             pipeline = StreamingRuPipeline(
                 broadcaster=broadcaster,
                 translate_fn=tr_en2ru_safe,
                 tts=tts,
                 console=console,
                 vlm_started=t_vlm,
+                on_first_tts=_on_first_tts,
             )
+            if tc is not None:
+                tc.attach_pipeline(pipeline)
+        cancel_ev = tc.cancel_event if tc is not None else None
         try:
             try:
-                for content, meta in llm.generate_stream(
-                    question, system_prompt=system_prompt,
-                    images_b64=[frame] if frame else None
+                for content, meta in _iter_llm_stream_cancellable(
+                    llm, question, system_prompt, frame, cancel_ev,
+                    on_thread=(tc.track_thread if tc is not None else None),
                 ):
+                    if _cancelled():
+                        break
                     if content:
                         if ttft is None:
                             ttft = time.perf_counter() - t_vlm
@@ -470,6 +608,38 @@ def process_utterance(
             vlm_time = time.perf_counter() - t_vlm
             console.print()
 
+            if _cancelled():
+                if filler is not None:
+                    try:
+                        filler.stop()
+                    except Exception:
+                        pass
+                if pipeline is not None:
+                    pipeline.cancel()
+                    partial_ru = pipeline.partial_text()
+                partial_en = full.strip()
+                done_msg = {
+                    "type": "done",
+                    "ttft": round(ttft, 2) if ttft else None,
+                    "vlm_time": round(vlm_time, 2),
+                    "tokens": len(partial_en.split()),
+                    "interrupted": True,
+                    "en": partial_en,
+                    "ru": partial_ru if ru_mode else "",
+                    "stt_time": round(stt_time, 2),
+                }
+                if ru_mode:
+                    done_msg.update({
+                        "translate_time": round(pipeline._translate_time, 2) if pipeline is not None else 0.0,
+                        "first_ru_time": (
+                            round(pipeline._first_token_time, 2)
+                            if pipeline is not None and pipeline._first_token_time is not None else None
+                        ),
+                    })
+                broadcaster.send(done_msg)
+                done_sent = True
+                return partial_ru if ru_mode and partial_ru else partial_en
+
             en_answer = full.strip()
             if pipeline is not None:
                 answer, translate_time, first_ru_time = pipeline.finish_translation()
@@ -478,7 +648,39 @@ def process_utterance(
                 translate_time = 0.0
                 first_ru_time = None
 
+            if _cancelled():
+                if filler is not None:
+                    try:
+                        filler.stop()
+                    except Exception:
+                        pass
+                partial_en = en_answer
+                partial_ru = pipeline.partial_text() if pipeline is not None else ""
+                done_msg = {
+                    "type": "done",
+                    "ttft": round(ttft, 2) if ttft else None,
+                    "vlm_time": round(vlm_time, 2),
+                    "tokens": len(partial_en.split()),
+                    "interrupted": True,
+                    "en": partial_en,
+                    "ru": partial_ru if ru_mode else "",
+                    "stt_time": round(stt_time, 2),
+                }
+                if ru_mode:
+                    done_msg.update({
+                        "translate_time": round(translate_time, 2),
+                        "first_ru_time": round(first_ru_time, 2) if first_ru_time is not None else None,
+                    })
+                broadcaster.send(done_msg)
+                done_sent = True
+                return partial_ru if ru_mode and partial_ru else partial_en
+
             if not en_answer:
+                if filler is not None:
+                    try:
+                        filler.stop()
+                    except Exception:
+                        pass
                 broadcaster.send({
                     "type": "done",
                     "ttft": round(ttft, 2) if ttft else None,
@@ -486,6 +688,7 @@ def process_utterance(
                     "tokens": 0,
                     "error": vlm_error or "empty VLM response",
                 })
+                done_sent = True
                 return ""
 
             if pipeline is None:
@@ -500,6 +703,61 @@ def process_utterance(
                         f"[stream] first RU sentence at {first_ru_time:.2f}s, "
                         f"translation total {translate_time:.2f}s"
                     )
+
+            # Stop the filler before any real TTS playback starts and wait for
+            # playback; barge-in during SPEAKING is handled by turn_control.
+            if pipeline is not None:
+                if tts is None and filler is not None:
+                    try:
+                        filler.stop()
+                    except Exception:
+                        pass
+                pipeline.wait_tts()
+            elif tts is not None:
+                if filler is not None:
+                    try:
+                        filler.stop()
+                    except Exception:
+                        pass
+                if sm is not None and not _cancelled():
+                    sm.transition(PipelineState.SPEAKING, allowed_from={PipelineState.THINKING})
+                try:
+                    tts.speak(answer)
+                except Exception as e:
+                    print(f"TTS error: {e}")
+
+            if _cancelled():
+                if filler is not None:
+                    try:
+                        filler.stop()
+                    except Exception:
+                        pass
+                partial_en = en_answer
+                partial_ru = pipeline.partial_text() if pipeline is not None else ""
+                done_msg = {
+                    "type": "done",
+                    "ttft": round(ttft, 2) if ttft else None,
+                    "vlm_time": round(vlm_time, 2),
+                    "tokens": len(partial_en.split()),
+                    "interrupted": True,
+                    "en": partial_en,
+                    "ru": partial_ru if ru_mode else "",
+                    "stt_time": round(stt_time, 2),
+                }
+                if ru_mode:
+                    done_msg.update({
+                        "translate_time": round(translate_time, 2),
+                        "first_ru_time": round(first_ru_time, 2) if first_ru_time is not None else None,
+                    })
+                broadcaster.send(done_msg)
+                done_sent = True
+                return partial_ru if ru_mode and partial_ru else partial_en
+
+            if filler is not None:
+                try:
+                    filler.stop()
+                except Exception:
+                    pass
 
             done_msg = {
                 "type": "done",
@@ -518,6 +776,7 @@ def process_utterance(
                     ),
                 })
             broadcaster.send(done_msg)
+            done_sent = True
 
             if memory is not None:
                 event_id = None
@@ -551,19 +810,29 @@ def process_utterance(
                 except Exception as e:
                     print(f"[mem] fact learning error: {e}")
 
-            if pipeline is not None:
-                pipeline.wait_tts()
-            elif tts is not None:
-                try:
-                    tts.speak(answer)
-                except Exception as e:
-                    print(f"TTS error: {e}")
-            audio_debug("tts done (returning to main loop for mic.resume)")
+            audio_debug("tts done (returning to main loop; mic never paused)")
             return answer
         finally:
+            if filler is not None:
+                try:
+                    filler.stop()
+                except Exception:
+                    pass
             if pipeline is not None:
                 pipeline.shutdown()
     finally:
+        if filler is not None:
+            try:
+                filler.stop()
+            except Exception:
+                pass
+        if tc is not None:
+            tc.detach()
+        if sm is not None:
+            if sm.state in (PipelineState.STT, PipelineState.THINKING, PipelineState.SPEAKING):
+                sm.transition(PipelineState.IDLE)
+        elif pipeline_busy is not None:
+            pipeline_busy.clear()
         if runtime_state is not None:
             try:
                 with runtime_state.lock:
@@ -573,8 +842,6 @@ def process_utterance(
                     runtime_state.follow_up_count = 0
             except Exception:
                 pass
-        if pipeline_busy is not None:
-            pipeline_busy.clear()
 
 
 def main():
@@ -593,6 +860,12 @@ def main():
     enable_tts = os.getenv("ENABLE_TTS", "0").strip().lower() in ("1", "true", "yes", "on")
     enable_presence = os.getenv("ENABLE_PRESENCE", "1").strip().lower() in ("1", "true", "yes", "on")
     enable_aec = os.getenv("AEC_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
+    enable_thinking_filler = os.getenv("ENABLE_THINKING_FILLER", "1").strip().lower() in ("1", "true", "yes", "on")
+    barge_in_enabled = os.getenv("BARGE_IN_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
+    try:
+        filler_volume = max(0.35, min(0.45, float(os.getenv("THINKING_FILLER_VOLUME", "0.4"))))
+    except ValueError:
+        filler_volume = 0.4
     # INMP441 I2S mic is quiet (~0.0002-0.0003 rms raw): default 20x with tanh soft limiter.
     # parecord --channels=1 downmixes stereo platform-sound (L+R)/2 (-6 dB); left channel only,
     # so effective left-channel gain is MIC_GAIN * 0.5 (~10x at 20). USB webcam mic can set MIC_GAIN=3.0.
@@ -605,7 +878,9 @@ def main():
     tts_sink_env = (os.getenv("TTS_SINK", "") or "").strip()
     print(
         f"[audio] MIC_GAIN={mic_gain} AEC_ENABLED={int(enable_aec)} "
-        f"MIC_SOURCE={mic_source_env or '<auto>'} TTS_SINK={tts_sink_env or '<default>'}",
+        f"MIC_SOURCE={mic_source_env or '<auto>'} TTS_SINK={tts_sink_env or '<default>'} "
+        f"ENABLE_THINKING_FILLER={int(enable_thinking_filler)} "
+        f"THINKING_FILLER_VOLUME={filler_volume:.2f} BARGE_IN_ENABLED={int(barge_in_enabled)}",
         flush=True,
     )
     memory = open_memory_from_env()
@@ -670,6 +945,8 @@ def main():
         sys.exit(1)
 
     pipeline_busy = threading.Event()
+    state_machine = PipelineStateMachine(pipeline_busy=pipeline_busy)
+    barge_in_event = threading.Event()
     summary_worker = None
     if memory is not None:
         try:
@@ -694,6 +971,21 @@ def main():
         else:
             console.print("[yellow]TTS requested but Piper failed to load; continuing text-only[/yellow]")
             tts = None
+
+    # ── Thinking filler (cached ~2 s low mumble, env-gated) ────
+    filler = None
+    if enable_thinking_filler and tts is not None:
+        filler_path = ensure_thinking_filler(
+            tts, piper_voice, volume=filler_volume, log=lambda m: print(m, flush=True)
+        )
+        if filler_path:
+            filler = ThinkingFiller(
+                filler_path,
+                sink=tts.sink or tts_sink_env or None,
+                enabled=True,
+                log=lambda m: print(m, flush=True),
+            )
+            print(f"[filler] ready path={filler_path} sink={filler.sink or 'default'}", flush=True)
 
     broadcaster = Broadcaster()
     broadcaster.configure_speakers(
@@ -731,6 +1023,7 @@ def main():
                 presence_stop, mic=mic, ru_mode=ru_mode, console=console,
                 persona=system_prompt, face_threshold=face_threshold,
                 broadcaster=broadcaster,
+                state_machine=state_machine,
                 log=lambda msg: print(msg, flush=True),
             )
             presence.start()
@@ -789,6 +1082,11 @@ def main():
                 "presence_models": presence_models,
                 "aec_enabled": enable_aec,
                 "mic_gain": mic_gain,
+                "mic_source": mic_source_env or mic_hint,
+                "tts_sink": (tts.sink if tts else None) or tts_sink_env or None,
+                "thinking_filler": bool(filler),
+                "thinking_filler_volume": filler_volume,
+                "barge_in": barge_in_enabled,
             },
         }
 
@@ -805,14 +1103,70 @@ def main():
         name="frame-broadcast",
     ).start()
 
-    # ── Main loop: VAD -> STT -> VLM (-> translation -> TTS) ───
+    # ── Main loop: VAD thread + processing loop (mic never paused) ──
     vad_cfg = VADConfig(chunk_ms=32)  # match MicRecorder chunk_ms / Silero 512 samples
+    segment_q: queue.Queue = queue.Queue()
+    current_turn_lock = threading.Lock()
+    current_turn = {"turn": None}
+
+    def _on_speech_start():
+        # Clear stale barge-in flag at each new utterance onset.
+        barge_in_event.clear()
+        st = state_machine.state
+        if st == PipelineState.IDLE:
+            state_machine.transition(PipelineState.LISTENING_UTTERANCE)
+            return
+        if barge_in_enabled and st in (PipelineState.THINKING, PipelineState.SPEAKING):
+            barge_in_event.set()
+            with current_turn_lock:
+                turn = current_turn["turn"]
+            if turn is not None:
+                turn.cancel()
+            if state_machine.transition(
+                PipelineState.LISTENING_UTTERANCE,
+                allowed_from={PipelineState.THINKING, PipelineState.SPEAKING},
+            ):
+                print(
+                    f"[barge-in] speech_start during {st.value}; interrupting response",
+                    flush=True,
+                )
+
+    def _on_utterance_rejected(dur_s: float, cap_rms: float):
+        if state_machine.state == PipelineState.LISTENING_UTTERANCE:
+            state_machine.transition(PipelineState.IDLE)
+        audio_debug(f"utterance_rejected dur={dur_s:.2f}s rms={cap_rms:.4f}")
+
+    def _vad_worker():
+        try:
+            for segment in vad_loop(
+                mic,
+                console,
+                vad_cfg=vad_cfg,
+                silero=silero_model,
+                on_speech_start=_on_speech_start,
+                on_utterance_rejected=_on_utterance_rejected,
+            ):
+                segment_q.put(segment)
+        except Exception as exc:
+            print(f"VAD worker error: {exc}", flush=True)
+
+    vad_thread = threading.Thread(target=_vad_worker, daemon=True, name="vad-worker")
+    vad_thread.start()
     try:
-        for segment in vad_loop(mic, console, vad_cfg=vad_cfg, silero=silero_model):
-            if pipeline_busy.is_set():
-                print("[presence] busy with another turn; skipping utterance segment")
-                mic.resume()
+        while vad_thread.is_alive() or not segment_q.empty():
+            try:
+                segment = segment_q.get(timeout=0.2)
+            except queue.Empty:
                 continue
+            # Each new utterance clears any stale barge-in flag.
+            barge_in_event.clear()
+            if state_machine.state == PipelineState.IDLE:
+                state_machine.transition(PipelineState.LISTENING_UTTERANCE)
+            if state_machine.state == PipelineState.LISTENING_UTTERANCE:
+                state_machine.transition(PipelineState.STT)
+            turn = TurnControl(barge_in_event=barge_in_event)
+            with current_turn_lock:
+                current_turn["turn"] = turn
             try:
                 process_utterance(
                     segment.audio,
@@ -827,11 +1181,30 @@ def main():
                     runtime_state=runtime_state,
                     voice_embedder=voice_embedder,
                     pipeline_busy=pipeline_busy,
+                    state_machine=state_machine,
+                    turn_control=turn,
+                    filler=filler,
+                    barge_in_event=barge_in_event,
                 )
             except Exception as e:
                 print(f"Utterance processing error: {e}")
-            mic.resume()
+                if state_machine.state in (
+                    PipelineState.STT, PipelineState.THINKING, PipelineState.SPEAKING
+                ):
+                    state_machine.transition(PipelineState.IDLE)
+            finally:
+                with current_turn_lock:
+                    if current_turn["turn"] is turn:
+                        current_turn["turn"] = None
     finally:
+        if filler is not None:
+            try:
+                filler.stop()
+            except Exception:
+                pass
+        state_machine.transition(PipelineState.IDLE, force=True)
+        mic.stop()
+        vad_thread.join(timeout=2.0)
         if presence is not None:
             try:
                 presence.stop()
@@ -852,7 +1225,6 @@ def main():
             except Exception:
                 pass
         cam.close()
-        mic.stop()
 
 
 if __name__ == "__main__":

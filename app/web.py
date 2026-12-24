@@ -18,6 +18,18 @@
 Provides a Broadcaster class for thread-safe message delivery from the
 pipeline thread to all connected browser clients, and a FastAPI app
 that serves the single-page frontend and a WebSocket endpoint.
+
+WebSocket message types (unchanged, except the optional `interrupted` field):
+
+  transcript  {type, text, translated?, stt_time?, duration?}
+  token       {type, text}
+  done        {type, ttft, vlm_time, tokens, en?, ru?, stt_time?, translate_time?,
+               first_ru_time?, error?}
+              Barge-in adds `"interrupted": true` to `done` when speech during
+              THINKING/SPEAKING cancelled the turn. Partial `en`/`ru` reflect what
+              was generated so far; tokens already sent stay rendered in the UI
+              (no new tokens follow the barge-in). Normal completion omits the field.
+  vad_state, ptt_state, speaker_state, info, frame  (UI/status push payloads)
 """
 
 import asyncio

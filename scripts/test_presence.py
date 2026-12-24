@@ -173,7 +173,8 @@ def test_state_transitions_and_reset(tmp):
         loop.join_description_workers(timeout=2.0)
         assert len(c["vlm"].greeting_calls()) == 1
         assert len(c["tts"].spoken) == 1 and c["tts"].spoken[0] == "Hello! What is your name?"
-        assert c["mic"].pauses == 1 and c["mic"].resumes == 1
+        # Mic is never paused during presence TTS (AEC + barge-in).
+        assert c["mic"].pauses == 0 and c["mic"].resumes == 0
         assert not c["busy"].is_set()
         persons = mem.list_persons()
         assert len(persons) == 1
@@ -209,7 +210,7 @@ def test_state_transitions_and_reset(tmp):
         loop._handle_face_present(face, frame, 14.1)
         assert len(c["vlm"].greeting_calls()) == 2
         assert len(c["tts"].spoken) == 2
-        assert c["mic"].pauses == 2 and c["mic"].resumes == 2
+        assert c["mic"].pauses == 0 and c["mic"].resumes == 0
         assert len(mem.list_persons()) == 1
         p2 = mem.get_person(pid)
         assert p2["encounter_count"] == 2
@@ -247,6 +248,34 @@ def test_busy_skips_then_triggers(tmp):
         loop._handle_face_present(face, frame, 4.2)
         assert loop.triggered and len(c["vlm"].greeting_calls()) == 1
         assert not c["busy"].is_set()
+        loop.join_description_workers(timeout=2.0)
+    finally:
+        mem.close()
+
+
+def test_presence_blocked_in_all_non_idle_states(tmp):
+    from app.pipeline import PipelineState, PipelineStateMachine
+    c = make_loop(tmp, "p3b.db")
+    loop, mem, frame, face = c["loop"], c["mem"], c["frame"], c["face"]
+    sm = PipelineStateMachine(pipeline_busy=c["busy"])
+    loop.state_machine = sm
+    try:
+        loop._handle_face_present(face, frame, 1.0)
+        for st in (
+            PipelineState.LISTENING_UTTERANCE,
+            PipelineState.STT,
+            PipelineState.THINKING,
+            PipelineState.SPEAKING,
+        ):
+            sm.transition(st, force=True)
+            assert c["busy"].is_set(), st
+            loop._handle_face_present(face, frame, 4.2)
+            assert not loop.triggered, st
+            assert not c["vlm"].greeting_calls(), st
+        sm.transition(PipelineState.IDLE, force=True)
+        assert not c["busy"].is_set()
+        loop._handle_face_present(face, frame, 4.3)
+        assert loop.triggered and len(c["vlm"].greeting_calls()) == 1
         loop.join_description_workers(timeout=2.0)
     finally:
         mem.close()
@@ -373,7 +402,7 @@ def test_silent_timeout_fires_one_follow_up(tmp):
         assert len(c["vlm"].follow_up_calls()) == 1
         assert c["state"].follow_up_count == 1
         assert len(c["tts"].spoken) == 2
-        assert c["mic"].pauses == 2 and c["mic"].resumes == 2
+        assert c["mic"].pauses == 0 and c["mic"].resumes == 0
         assert not c["busy"].is_set()
         assert "follow-up" in "\n".join(c["logs"])
     finally:
@@ -520,7 +549,7 @@ def test_max_follow_ups_zero_never_follows(tmp):
         assert c["vlm"].follow_up_calls() == []
         assert c["state"].follow_up_count == 0
         assert len(c["tts"].spoken) == 1
-        assert c["mic"].pauses == 1 and c["mic"].resumes == 1
+        assert c["mic"].pauses == 0 and c["mic"].resumes == 0
     finally:
         c["mem"].close()
 
@@ -794,6 +823,7 @@ def main():
         test_state_transitions_and_reset,
         test_face_present_too_short_no_trigger,
         test_busy_skips_then_triggers,
+        test_presence_blocked_in_all_non_idle_states,
         test_silent_timeout_fires_one_follow_up,
         test_follow_up_fires_once_then_stops,
         test_utterance_before_timeout_delays_follow_up,

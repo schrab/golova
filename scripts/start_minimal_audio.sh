@@ -28,6 +28,11 @@ export AEC_ENABLED="${AEC_ENABLED:-1}"
 # parecord --channels=1 downmixes (L+R)/2 (-6 dB) so the effective left-channel gain is ~10x.
 # tanh limiter protects loud sound. USB webcam fallback can override MIC_GAIN=3.0.
 export MIC_GAIN="${MIC_GAIN:-20.0}"
+# Thinking filler: low-volume cached "Э-э-э..." mumble played while the VLM thinks.
+export ENABLE_THINKING_FILLER="${ENABLE_THINKING_FILLER:-1}"
+export THINKING_FILLER_VOLUME="${THINKING_FILLER_VOLUME:-0.4}"
+# Barge-in: speech during THINKING/SPEAKING interrupts filler/TTS and starts a new turn.
+export BARGE_IN_ENABLED="${BARGE_IN_ENABLED:-1}"
 # Camera: CSI IMX219 via nvarguscamerasrc/GStreamer by default; CAMERA_SOURCE=usb reverts to the V4L2 webcam.
 # Current hardware uses the IMX219-C overlay (physical CAM1); Argus exposes that single sensor as sensor-id=0.
 # 1920x1080@30 (mode 2) -> VIC scales to 640x360 BGRx; Camera captures at 10 fps.
@@ -190,6 +195,6 @@ fi
 if [ -n "${TTS_SINK:-}" ] && [ -n "${RAW_SINK:-}" ] && [ "${TTS_SINK}" != "${RAW_SINK}" ]; then
   echo "[aec] WARNING: TTS_SINK=${TTS_SINK} does not match I2S playback sink_master=${RAW_SINK}"
 fi
-echo "[audio-env] MIC_GAIN=${MIC_GAIN} AEC_ENABLED=${AEC_ENABLED} MIC_SOURCE=${MIC_SOURCE:-<auto>} TTS_SINK=${TTS_SINK:-<default>}"
+echo "[audio-env] MIC_GAIN=${MIC_GAIN} AEC_ENABLED=${AEC_ENABLED} MIC_SOURCE=${MIC_SOURCE:-<auto>} TTS_SINK=${TTS_SINK:-<default>} ENABLE_THINKING_FILLER=${ENABLE_THINKING_FILLER} THINKING_FILLER_VOLUME=${THINKING_FILLER_VOLUME} BARGE_IN_ENABLED=${BARGE_IN_ENABLED}"
 
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"

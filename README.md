@@ -29,16 +29,19 @@ No Reachy robot control/motors, no wake word.
 | A2 presence/auto-enrollment (ONNX CPU) | `app/presence.py`, `app/recognition.py` | — |
 
 ```
-Mic (USB Audio) -> Silero VAD -> faster-whisper (language=ru, task=translate; CUDA fp16 worker, CPU fallback) -> EN transcript (UI/log)
+I2S2 mic (INMP441, left ch) -> PipeWire --channels=1 -> gain (MIC_GAIN=20, tanh) -> module-echo-cancel i2s_aec_source -> Silero VAD (always on, never paused)
+Silero VAD -> faster-whisper (language=ru, task=translate; CUDA fp16 worker, CPU fallback) -> EN transcript (UI/log)
+VAD speech_start during THINKING/SPEAKING -> barge-in: stop filler/paplay, cancel streaming/TTS, done{interrupted:true}, next utterance
 Camera (IMX219 CSI via nvarguscamerasrc/GStreamer) + EN transcript -> Cosmos-Reason2-2B (:8090) -> EN answer (streamed)
+  THINKING (after STT, before first TTS sentence) -> cached ~2 s low mumble "Э-э-э..." via paplay on TTS_SINK (looped, volume 0.4)
 complete EN sentence -> CT2 opus-mt-en-ru int8 (app/translate.py via app/streaming.py) -> RU sentence -> WS token + Piper TTS queue
-Piper TTS worker (ru_RU-dmitri-medium) -> paplay (starts while VLM still generating) -> mic.resume() after playback
+Piper TTS worker (ru_RU-dmitri-medium) -> paplay --device=TTS_SINK (physical I2S sink = AEC sink_master; starts while VLM still generating)
 
 Presence path (A2, ENABLE_PRESENCE=1):
 Camera frame -> UltraFace RFB-320 -> pick_best -> sustained face 3s -> face embedding (w600k_mbf):
   new face -> persons row + async look description (VLM <=15 words)
   known face -> encounter_count++ + look_description/name in prompt
--> curious host greeting (rotating variant; VLM + CT2 en->ru + Piper TTS; mic paused during greeting)
+-> curious host greeting (rotating variant; VLM + CT2 en->ru + Piper TTS; mic never paused, presence blocked while turn state != IDLE)
 -> utterance >=1.5s -> WeSpeaker ResNet34 voice embedding stored (lazy model load)
 -> post-response name extraction (regex + VLM fallback) -> persons.name
 -> face absent >5s -> ready for the next person (leave/reset only, no repeat while present)
@@ -144,14 +147,14 @@ appsink drop=true max-buffers=1
 
 ## I2S mic / DAC (40-pin header, prepared Dec 24 2026)
 
-Hardware (connected and verified): MAX98357A **mono** I2S DAC + INMP441 mono mic, both I2S2 slaves sharing BCLK pin 12 / LRCLK pin 35; DAC DIN pin 40; mic SD pin 38. INMP441 wiring: VDD pin 1 → 3.3 V, GND pin 6 → GND, SCK pin 12, WS pin 35, SD pin 38, **L/R tied to GND selects the left channel** (L/R→3.3 V would select right; ours is left: `ch0` has signal, `ch1` is zero). **Root cause of the silent-mic issue was our custom overlay's pin 38 `nvidia,tristate = <0>` (output driver enabled) — fixed to `tristate = <1>` + `enable-input = <1>` (matching the stock Respeaker 4-mic overlay); output pins 12/35/40 keep `tristate=0`.** INMP441 output is quiet (~0.0002-0.0003 rms raw speech); default `MIC_GAIN=10.0` (was 3.0) makes STT reliable. **Clipping check at 10×:** post-gain debug WAVs rms ~0.002-0.003, peaks ~0.006-0.011, zero clipped samples (~40 dB peak headroom at peaks ~0.01 of full scale; tanh soft limiter; `MIC_GAIN` can be raised to 15–20 if quiet/distant speech is ever missed). **Channel/gain path:** `MicRecorder` runs `parecord --channels=1` on the stereo `platform-sound` source; PipeWire downmixes `(L+R)/2` = -6 dB (measured mono/ch0 scale 0.499, corr 0.996), and with `ch1=0` the effective left-channel gain is `MIC_GAIN * 0.5` (~5× at 10.0). **AEC is no longer in the path:** `AEC_ENABLED=0` (default) uses the raw I2S mic; the service pauses/mutes the mic for the whole TTS and `speech_active` guards presence interruptions; I2S2 internal loopback is off. I2S transport uses 2-channel slots (BCLK/LRCLK) while the MAX98357A outputs mono; Piper TTS mono WAV is upmixed by paplay/PipeWire, and the UI speaker selector labels the APE sink as "I2S2 DAC" when the I2S2 overlay is active.
+Hardware (connected and verified): MAX98357A **mono** I2S DAC + INMP441 mono mic, both I2S2 slaves sharing BCLK pin 12 / LRCLK pin 35; DAC DIN pin 40; mic SD pin 38. INMP441 wiring: VDD pin 1 → 3.3 V, GND pin 6 → GND, SCK pin 12, WS pin 35, SD pin 38, **L/R tied to GND selects the left channel** (L/R→3.3 V would select right; ours is left: `ch0` has signal, `ch1` is zero). **Root cause of the silent-mic issue was our custom overlay's pin 38 `nvidia,tristate = <0>` (output driver enabled) — fixed to `tristate = <1>` + `enable-input = <1>` (matching the stock Respeaker 4-mic overlay); output pins 12/35/40 keep `tristate=0`.** INMP441 output is quiet (~0.0002-0.0003 rms raw speech); default `MIC_GAIN=20.0` (was 10.0) gives normal-distance speech rms ~0.004-0.006 after gain. **Clipping-check procedure (MIC_GAIN=20):** with `AUDIO_DEBUG=1 AUDIO_DEBUG_DUMP_ALL=1`, speak loudly ~3 s at ~20 cm from the mic, then inspect the dumped post-gain WAV with `python3 -c "import wave,numpy as np; ..."` → `np.abs(wave).max()`: require max < 0.95 (target < 0.9) and zero clipped samples; if it clips, fall back to `MIC_GAIN=15` and re-measure. Do not exceed 25 without re-measuring. In the earlier 10× debug capture rms was ~0.002-0.003 and peaks ~0.006-0.011 (zero clipped). **Channel/gain path:** `MicRecorder` runs `parecord --channels=1` on the stereo `platform-sound` source; PipeWire downmixes `(L+R)/2` = -6 dB (measured mono/ch0 scale 0.499, corr 0.996), and with `ch1=0` the effective left-channel gain is `MIC_GAIN * 0.5` (~10× at 20.0). **AEC (default `AEC_ENABLED=1`):** the launcher detects the I2S PipeWire source/sink via `pactl`, loads `module-echo-cancel source_name=i2s_aec_source source_master=<i2s source> sink_master=<i2s sink> aec_method=webrtc aec_args="analog_gain_control=0 digital_gain_control=0 noise_suppression=0" rate=48000 channels=1` idempotently, and exports `MIC_SOURCE=i2s_aec_source`; `TTS_SINK` is forced to the same physical sink as AEC `sink_master` (`alsa_output.platform-sound.analog-stereo`; launcher warns if they differ). `AEC_ENABLED=0` unloads the i2s AEC module and exports the raw I2S source (`alsa_input.platform-sound.analog-stereo`). If `pactl`/module load fails, the launcher writes the native PipeWire fallback `~/.config/pipewire/pipewire.conf.d/99-golova-aec.conf`, logs its path, and captures from the raw I2S source in the current session (nothing is persisted system-wide). `resolve_mic_input()` honors `MIC_SOURCE` first, then `i2s_mic`, USB Audio, and platform-sound. I2S2 internal loopback is off. I2S transport uses 2-channel slots (BCLK/LRCLK) while the MAX98357A outputs mono; Piper TTS mono WAV is upmixed by paplay/PipeWire, and the UI speaker selector labels the APE sink as "I2S2 DAC" when the I2S2 overlay is active.
 - `extlinux.conf` uses the custom 4-pin I2S2 pinmux overlay `tegra234-hdr40-i2s2-4pin.dtbo` alongside `tegra234-p3767-camera-p3768-imx219-C.dtbo` (backup `/root/extlinux.conf.pre-i2s.bak`). The stock Adafruit UDA1334A overlay only sets pins 12/35/40; the custom overlay adds pin 38 (`SOC_GPIO43_PI1`) with `enable-input=1` and **`tristate=1` (high-Z input)**; `tristate=0` put the SDIN pad in output mode and silently blocked capture. Verified pins 50/51/52/53 = function `i2s2`; pin 38 pinconf `tristate=1, enable-input=1`; camera still bound.
 - On Orin Nano APE/I2S2, the actual mixer controls are `I2S2 Mux=ADMAIF1`, `ADMAIF1 Mux=I2S2`, `I2S2 Sample Rate=48000`, `I2S2 Sample Bits=32`, `I2S2 Sample Channels=2`, `I2S2 codec frame mode=i2s`, `I2S2 codec master mode=cbs-cfs` (the driver sets Sample Bits/Channels when a stream opens; the "Audio Bit Format"/"Client Bit Format" names from older guides do not exist on this kernel).
 - Hardware is connected and working: pinmux active; `speaker-test -D hw:APE,0 -c 2 -r 48000 -F S32_LE` and `paplay` tone to the default sink are audible; direct `arecord` captured left-channel signal (`ch0 rms 0.0135 peak 0.154`, ch1 zero as expected with L/R→GND); PipeWire `platform-sound` `parecord` captured rms 322 / peak 2092 (pre-gain int16). Launcher runs setup automatically by default (`I2S_AUDIO=1`).
 - Run `bash scripts/setup_i2s_audio.sh` after wiring (now automatic). It applies the amixer route and prefers the existing PipeWire APE nodes `alsa_input.platform-sound.analog-stereo` / `alsa_output.platform-sound.analog-stereo` (which are already bound to `hw:APE,0` and routed to I2S2); only if `platform-sound` is absent does it load `i2s_mic` (`module-alsa-source device=hw:APE,0`) / `i2s_out` (`module-alsa-sink device=hw:APE,0`). Set `I2S_AUDIO=1` to run it automatically on each launcher start (default `1`; set `0` to disable).
-- `resolve_mic_input()` prefers `i2s_mic` when that PipeWire source exists, then `USB Audio`, then APE/`platform-sound`.
-- **Live voice turns verified:** with pin 38 `tristate=1` and `MIC_GAIN=10.0`, STT recognized "Hello, how are you?" → VLM/RU answer → TTS through `I2S2 DAC`, then "This room is in the 7th floor." → answer; earlier "Hello, what's up?" was a Whisper hallucination on noise. INMP441 capture is on left channel (`ch0`), right channel zero.
-- **AEC / feedback check:** `AEC_ENABLED=0` means no WebRTC AEC (`AEC: off using raw mic source`). `stream_and_speak`/`StreamingRuPipeline.wait_tts()` keeps the mic paused until playback ends and `flush()`es queued audio on resume; `speech_active` prevents presence greetings/follow-ups from cutting a phrase. During speaker playback at MIC_GAIN=10 the acoustic mic level is ~0.0003-0.001 rms (about -55 dB vs the played signal) and the I2S2 internal loopback is off, so echo is acoustic, not an APE crossbar leak; live turns show no VAD self-trigger or self-transcription after TTS resume. If echo ever causes a loop: `AEC_ENABLED=1` or `module-echo-cancel` around `platform-sound`.
+- `resolve_mic_input()` precedence: `MIC_SOURCE` env (AEC route from launcher; empty/unset falls through) → `i2s_mic` PipeWire source → `USB Audio` → APE/`platform-sound` → default source.
+- **Live voice turns verified:** with pin 38 `tristate=1` and `MIC_GAIN=10.0` (now default 20.0), STT recognized "Hello, how are you?" → VLM/RU answer → TTS through `I2S2 DAC`, then "This room is in the 7th floor." → answer; earlier "Hello, what's up?" was a Whisper hallucination on noise. INMP441 capture is on left channel (`ch0`), right channel zero.
+- **AEC / feedback check:** `AEC_ENABLED=1` (default) routes capture through launcher-loaded `i2s_aec_source`; the mic is **never paused** during TTS so AEC and barge-in work. With AEC enabled, TTS-only playback on the AEC source is near the noise floor and does not trigger VAD, while speech over TTS survives and triggers VAD. `AEC_ENABLED=0` reverts to the raw I2S source. I2S2 internal loopback is off, so echo is acoustic, not an APE crossbar leak. Startup log line: `[audio] MIC_GAIN=20.0 AEC_ENABLED=1 MIC_SOURCE=i2s_aec_source TTS_SINK=alsa_output.platform-sound.analog-stereo ENABLE_THINKING_FILLER=1 THINKING_FILLER_VOLUME=0.40 BARGE_IN_ENABLED=1`.
 - **VAD/presence with the I2S mic:** `MicRecorder` chunk is 32 ms (512 samples = Silero chunk); 480 ms silence splitting, 0.001 RMS floor, and the 12 s follow-up timer are unchanged. `AUDIO_DEBUG=1` showed `vad speech_start`/`speech_end` around real speech and `MicRecorder.speech_active` gating; `test_presence` covers greeting, follow-up, `vad_speaking` skip, and conversation hold.
 - **Voice enrollment redo:** voice embeddings for persons #1–#4 were enrolled with the USB webcam mic and are stale for the INMP441. DB backed up to `~/golova-memory.db.pre-voice-clear.bak` and all non-null voice embeddings cleared with `python3 -m app.memory --clear-voice 1 2 3 4` (SQL equivalent `UPDATE persons SET voice_embedding=NULL WHERE id=...`). A face-identified person with `voice_embedding IS NULL` re-enrolls automatically on the next ≥1.5 s utterance (`VOICE_ENROLL_MIN_DURATION`). Re-check `VOICE_MATCH_THRESHOLD` (0.55, tuned on USB-mic embeddings) on I2S re-enrolled embeddings before relying on voice ID. Live I2S re-enrollment verified: `[mem] voice enrolled for person #15` after a ≥1.5 s live utterance (1024-byte embedding; #15 was the fresh IMX219-era row for Alexander and was later merged into #1 — see below; no auto-merge).
 - **Face embedding redo after camera swap:** face embeddings are camera-dependent just like voice embeddings are mic-dependent — the C525→IMX219 swap changed sensor, FOV/aspect (4:3 640×480 → 16:9 640×360), face pixel size, color processing and noise. Existing rows #1–#10 were C525-era; live same-person cosine #1 (stored C525 embedding) vs #15 (fresh IMX219 row) measured **0.3468**, below `FACE_MATCH_THRESHOLD=0.42` (current default lowered from 0.5 after C525-era same-person matches scored 0.485/0.448), so the same face created a new row #15 instead of matching #1 — not a threshold bug. Backed up DB (`~/golova-memory.db.pre-clear-face.bak`), added `--clear-face` to `python3 -m app.memory` (auto-backup `<db>.pre-clear-face.bak`), cleared face embeddings on pre-swap rows #1, #2, #3, #4, #7, #8, #9, #10 (#11–#15 were already IMX219-era), then merged fresh #15 into #1 (`--merge-person 1 15 --yes`; pre-merge backup `~/golova-memory.db.pre-face-merge.bak`, CLI also writes `<db>.pre-merge.bak`): #1 keeps name "Alexander", receives #15's fresh IMX219 face embedding and I2S voice embedding in its NULL fields, gets #15's events repointed, and #15 is deleted. A person with `face_embedding IS NULL` cannot be matched by face, so a fresh duplicate row must be created and merged manually (no auto-merge); rows #2–#4/#7–#10 are now face-less and regain identity only by merging with a fresh row. Re-check `FACE_MATCH_THRESHOLD=0.42` on fresh IMX219 embeddings before relying on cross-camera scores.
@@ -218,7 +221,7 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `CT2_INTRA_THREADS` | `2` | translator CPU threads |
 | `ENABLE_TTS` | `1` (ru) / `0` (en) | enable Piper TTS playback |
 | `PIPER_VOICE` | `ru_RU-dmitri-medium` | voice name in `voices/` without `.onnx` |
-| `TTS_SINK` | unset | optional `paplay --device=<sink>` override |
+| `TTS_SINK` | AEC `sink_master` (launcher: `alsa_output.platform-sound.analog-stereo`) | `paplay --device=<sink>` target; **must equal the AEC `sink_master`** on the I2S path (launcher forces/warns); `TTS_SINK` pinned at startup overrides the UI speaker selector |
 | `MEMORY_DB` | `~/golova-memory.db` | SQLite memory path; `0`/`off` disables memory |
 | `MEMORY_SUMMARY_INTERVAL_SECS` | `3600` | rolling day-summary interval (seconds) |
 | `ENABLE_PRESENCE` | `1` | start A2 presence trigger + auto-enrollment; `0` reverts to VAD-only |
@@ -229,9 +232,13 @@ pkill -f "[r]un_web_vision_chat_audio.py --port 8092"
 | `MAX_FOLLOW_UPS` | `1` | follow-up attempts per presence (0 disables; 1 = one retry, then silent until they speak or leave) |
 | `PRESENCE_CONVERSATION_HOLD_SECS` | `20.0` | no new unsolicited presence greeting within this many seconds after any host/user turn (prevents re-greeting right after a response) |
 | `FACTS_ENABLED` | `1` | extract/store context facts from triggered statements and inject up to 3 into prompts; `0` disables both |
-| `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` mic pause/resume, first chunk after resume, VAD start/end/reject, STT text/empty, filter) |
-| `AEC_ENABLED` | `0` | `0` = raw I2S mic (INMP441 via platform-sound; default; software pause and speech_active gate during TTS; no AEC in path); `1` = WebRTC AEC route (fallback if speaker echo self-triggers) |
-| `MIC_GAIN` | `10.0` | software mic pre-gain with tanh soft limiter; INMP441 raw speech is ~0.0002-0.0003 rms and needs ~10×; PipeWire `--channels=1` downmix halves the left-channel level so effective left gain is ~5×; post-gain peaks ~0.01 (no clipping, ~40 dB peak headroom; can raise to 15–20 if needed); use 3.0 for USB webcam mic; tune 8-16 for distance |
+| `AUDIO_DEBUG` | unset (off) | `1` logs boundary diagnostics (`[audio]` VAD start/end/reject, STT text/empty, filter, barge-in); mic pause/resume no longer occurs per turn |
+| `AEC_ENABLED` | `1` | `1` = launcher loads WebRTC `module-echo-cancel` (`i2s_aec_source`, exact args; idempotent; native PipeWire config fallback) and exports `MIC_SOURCE=i2s_aec_source`; `0` = unload i2s AEC module and export raw I2S source |
+| `MIC_SOURCE` | derived by launcher (`i2s_aec_source` with AEC on; raw I2S source with AEC off) | highest-precedence capture source for `resolve_mic_input()`; leave unset to fall through to `i2s_mic` → USB Audio → `platform-sound` |
+| `MIC_GAIN` | `20.0` | software mic pre-gain with tanh soft limiter; INMP441 raw speech ~0.0002-0.0003 rms needs ~20×; PipeWire `--channels=1` downmix halves left-channel level so effective left gain is ~10×; normal-distance RMS target ~0.004-0.006; clipping check at 20: loud ~3 s speech at ~20 cm must give `np.abs(wave).max() < 0.95` (target < 0.9), else back off to 15; never exceed 25 without re-measuring; use 3.0 for USB webcam mic |
+| `ENABLE_THINKING_FILLER` | `1` | pre-synthesize/cache ~2 s low mumble "Э-э-э..." at `cache/thinking_filler.wav` (regenerated if missing or voice changed) and loop it on `TTS_SINK` during THINKING; `0` disables |
+| `THINKING_FILLER_VOLUME` | `0.4` | filler amplitude scale, clamped to 0.35–0.45 |
+| `BARGE_IN_ENABLED` | `1` | speech during THINKING/SPEAKING cancels filler/TTS/streaming, sends `done{interrupted:true}` with partial text, starts listening for the new utterance; `0` disables VAD barge-in (mic still never paused) |
 | `I2S_AUDIO` | `1` | runs `scripts/setup_i2s_audio.sh` at launcher start (APE I2S2 route + active PipeWire source/sink); `0` disables automatic setup |
 | `MIC_HINT` | unset (auto: i2s_mic → USB Audio → platform-sound) | optional ALSA/PipeWire capture name hint for `resolve_mic_input()` (e.g. `USB Audio`, `platform-sound`, or a future `i2s_mic` source) |
 | `MIC_PA_HINT` | unset | optional PipeWire source hint paired with `MIC_HINT` when the ALSA name differs from the PipeWire source name |
@@ -282,7 +289,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
 - `frame` — camera JPEG base64 stream (10 fps)
 - `transcript` — `{"text": "...", "translated": true, "stt_time": ..., "duration": ...}` (English in ru mode)
 - `token` — in Russian mode, one message per complete translated sentence, streamed in order (chunks after the first start with a space; the UI concatenates them)
-- `done` — `{"ttft": ..., "vlm_time": ..., "tokens": ..., "stt_time": ..., "translate_time": ..., "first_ru_time": ..., "en": "...", "ru": "..."}` (in ru mode)
+- `done` — `{"ttft": ..., "vlm_time": ..., "tokens": ..., "stt_time": ..., "translate_time": ..., "first_ru_time": ..., "en": "...", "ru": "..."}` (in ru mode); on barge-in adds `"interrupted": true` with partial `en`/`ru`. Tokens already rendered stay in the UI; no new tokens are sent after barge-in
 - presence greeting/follow-up turns are also broadcast as `token` + `done` (done carries `"presence": "greeting"|"follow-up", "person_id", "speaker", "en", "ru", "vlm_time", "translate_time", "tts_time", "total_time"`; `vlm_time` is the VLM call only, `tts_time` is blocking Piper/paplay playback) so they appear in the chat log even with no speakers attached
 - `info` — models/config at startup/on connect: `models.{stt,vlm,tts,vad}`, `system.{stt,vlm,tts,vad,status,platform}`, `platform` (short), and `config` (includes `aec_enabled`, `mic_gain`, `stt_device`/`stt_compute_type`, `memory`, `presence`, `presence_models`); `ptt_state`, `speaker_state` — existing UI messages (`speaker_state` carries human-readable sink labels and always at least one entry)
 
@@ -333,7 +340,7 @@ the worker; the main environment keeps CPU `ctranslate2==4.9.4` for the en→ru 
 In Russian mode `app/streaming.py` detects complete English sentences on the VLM stream and translates
 them on a worker thread immediately; a second worker sends each translated sentence to Piper/paplay
 while the VLM is still generating. `done` and memory logging happen after VLM+translation, then the
-pipeline waits for playback before `mic.resume()`.
+pipeline waits for playback. The mic is never paused: VAD runs on its own thread so barge-in can interrupt filler/TTS.
 
 - Real benchmark (Cosmos :8090, real camera frame, CPU CT2, real Piper + `paplay` to a null sink; 3 prompts
   with 2-4 sentence answers): median savings vs the serialized pipeline were **1.88 s** for first UI text,
@@ -344,6 +351,49 @@ pipeline waits for playback before `mic.resume()`.
   (`textContent += msg.text`); rendered `static/index.html` with three sentence tokens and it showed the full
   concatenated answer in one bubble (no frontend change needed). Numbers and derivation are in
   `docs/Web-Vision-Chat-Documentation.md` §4.
+
+## Audio pipeline: AEC, thinking filler, barge-in (Dec 24 2026)
+
+```
+INMP441 (I2S2, left ch) -> parecord --channels=1 -> gain MIC_GAIN=20 (tanh)
+  -> module-echo-cancel i2s_aec_source (webrtc; source_master=alsa_input.platform-sound.analog-stereo,
+     sink_master/TTS_SINK=alsa_output.platform-sound.analog-stereo, rate=48000, channels=1)
+  -> Silero VAD thread (always listening; never paused during TTS)
+       speech_start during THINKING/SPEAKING -> barge_in_event -> TurnControl.cancel()
+         -> filler.stop() + PiperTTS.stop_playback() (kills paplay) + StreamingRuPipeline.cancel()
+         -> discard queued sentences, no new tokens -> done{interrupted:true, partial en/ru}
+         -> state LISTENING_UTTERANCE (VAD utterance buffer preserved for the new speech)
+       speech_start -> LISTENING_UTTERANCE -> speech_end segment -> processing loop
+  -> STT -> THINKING (ThinkingFiller loops cache/thinking_filler.wav on TTS_SINK, vol 0.4)
+  -> VLM stream -> sentence -> CT2 en->ru -> WS token -> TTS worker (first sentence stops filler -> SPEAKING)
+  -> Piper TTS -> paplay --device=TTS_SINK -> done -> IDLE
+```
+
+- **State machine** (`PipelineState` in `app/pipeline.py`, locked): `IDLE`, `LISTENING_UTTERANCE`, `STT`,
+  `THINKING`, `SPEAKING`. `pipeline_busy` is set in every non-IDLE state (including `LISTENING_UTTERANCE`),
+  so presence (greeting/follow-up) is blocked throughout a turn and during barge-in listening. VAD runs on a
+  dedicated thread and processing on the main loop thread; `barge_in_event` is cleared at every new
+  `speech_start`/utterance and is not sticky. `BARGE_IN_ENABLED=1` default; `0` keeps the turn
+  uninterrupted (mic still never paused).
+- **Thinking filler** (`app/thinking_filler.py`): synthesized once at startup with the current
+  `PIPER_VOICE` into `~/golova/cache/thinking_filler.wav` (+ `.json` metadata; regenerated when the voice,
+  volume, or text changes or the WAV is missing), ~2 s of low mumble, scaled by `THINKING_FILLER_VOLUME`
+  (0.4, clamped 0.35–0.45), looped via `paplay --device=TTS_SINK`. Started after STT before the VLM call,
+  stopped before the first TTS sentence and on barge-in/VLM error/shutdown.
+- **Barge-in semantics:** VAD `speech_start` during THINKING/SPEAKING sets `barge_in_event`, stops filler,
+  kills the active `paplay` via `PiperTTS.stop_playback()`, discards queued TTS sentences and aborts the
+  streaming translator; a single `done` with `"interrupted": true` and partial `ru`/`en` is sent. Tokens
+  already printed stay in the UI; no tokens are sent after barge-in. The interrupting speech itself is
+  captured as the next utterance and answered normally. `ENABLE_THINKING_FILLER`/`BARGE_IN_ENABLED` revert
+  the features independently.
+- **Mic is never paused during TTS** (`MicRecorder.pause()/resume()` are retained only for startup/shutdown
+  and legacy callers; `vad_loop` no longer pauses at speech_end and presence no longer pauses around
+  greetings/follow-ups). Obsolete troubleshooting row "TTS feedback loop / mic active during playback" is
+  replaced by: if TTS echo triggers barge-in, verify AEC is active and `TTS_SINK == AEC sink_master`
+  (`[audio]` startup line + `pactl list short modules | grep echo`), then re-check `MIC_GAIN` headroom.
+- **Tests:** `python3 scripts/test_audio_features.py` (state machine, filler cache/volume/loop, streaming
+  cancel, barge-in during THINKING/SPEAKING, non-sticky flag, presence blocked in all non-IDLE states in
+  `scripts/test_presence.py`), plus existing `test_streaming.py`/`test_presence.py`.
 
 ## Presence trigger + auto-enrollment (A2 — curious host)
 
@@ -365,7 +415,8 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   asks **one** short follow-up (`MAX_FOLLOW_UPS=1`, 0 disables). `FOLLOW_UP_TEMPLATE` embeds the previous
   question shortened to ~10 words (`_short`) so the VLM doesn't repeat it. A completed utterance resets
   `follow_up_count` and updates `last_utterance_at`; face-absent reset clears all follow-up state. No new
-  models or threads; reuses the greeting VLM/translate/TTS/mic-pause path.
+  models or threads; reuses the greeting VLM/translate/TTS path (mic never paused; presence blocked while
+  the turn state machine is not IDLE).
 - **Facts memory:** a statement whose English transcript matches the context trigger (`this is / you're in /
   welcome to / it's a / this place / we're in / here's ...`) fires one gated text-only VLM extraction after
   the response (same post-response hook as name learning; no call otherwise). If the VLM says none, a narrow
@@ -375,8 +426,8 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   (<=25 tokens). Set `FACTS_ENABLED=0` to disable extraction and injection.
 - `_trigger`: match face by cosine (threshold 0.42) or create a `persons` row; increment encounter count;
   build the person-aware system prompt; greet with the VLM (real frame, manageable tokens), translate to RU
-  and speak via Piper while the mic is paused; optionally start async `DescriptionWorker` for a ≤15-word
-  look description (non-blocking); mark `name_asked`.
+  and speak via Piper while the mic stays open (no pause; AEC removes echo); optionally start async
+  `DescriptionWorker` for a ≤15-word look description (non-blocking); mark `name_asked`.
 - Utterances (`process_utterance`): if a face person is active and STT duration ≥1.5 s, enroll the 256-d
   voice embedding once; log events with `speaker_id = str(person_id)`; after the answer try name extraction
   (regex: `my name is / my name / I'm called / I'm X / I am X / This is X / X here / call me / me X / меня зовут …`;

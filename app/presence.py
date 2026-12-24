@@ -44,7 +44,7 @@ import cv2
 import numpy as np
 
 from app.memory import facts_enabled
-from app.pipeline import audio_debug
+from app.pipeline import PipelineState, audio_debug
 from app.recognition import FACE_MATCH_THRESHOLD, MATCH_MIN_FACE_WIDTH_RATIO
 from app.translate import tr_en2ru_safe
 
@@ -433,6 +433,7 @@ class PresenceLoop(threading.Thread):
         match_min_width_ratio: Optional[float] = None,
         clock=None,
         broadcaster=None,
+        state_machine=None,
         log=print,
     ):
         super().__init__(daemon=True, name="presence")
@@ -463,6 +464,7 @@ class PresenceLoop(threading.Thread):
         )
         self._clock = clock or time.monotonic
         self.broadcaster = broadcaster
+        self.state_machine = state_machine
         self._log = log
 
         self.last_face_seen: Optional[float] = None
@@ -641,6 +643,15 @@ class PresenceLoop(threading.Thread):
         }
         return response_en, spoken, timings
 
+    def _release_busy(self):
+        """Clear busy only when the turn state machine (if any) is IDLE."""
+        sm = self.state_machine
+        if sm is not None:
+            if sm.state == PipelineState.IDLE:
+                self.pipeline_busy.clear()
+            return
+        self.pipeline_busy.clear()
+
     def _pause_mic_if_quiet(self) -> tuple[bool, bool]:
         """Atomically check VAD speech state and pause mic; returns (ok, paused)."""
         if self._user_speaking():
@@ -668,10 +679,10 @@ class PresenceLoop(threading.Thread):
             audio_debug("presence skipped: vad_speaking trigger (pre-check)")
             return False
         self.pipeline_busy.set()
-        ok, paused_mic = self._pause_mic_if_quiet()
-        if not ok:
+        # Never pause the mic during TTS: AEC removes echo and VAD stays alive.
+        if self._user_speaking():
             audio_debug("presence skipped: vad_speaking trigger (re-check)")
-            self.pipeline_busy.clear()
+            self._release_busy()
             return False
         try:
             wall = time.time()
@@ -787,17 +798,12 @@ class PresenceLoop(threading.Thread):
                         self._log(f"[presence] name_asked update error: {exc}")
             return True
         finally:
-            if paused_mic and self.mic is not None:
-                try:
-                    self.mic.resume()
-                except Exception:
-                    pass
             finished = self._clock()
             with self.runtime_state.lock:
                 self.runtime_state.conversation_active = False
                 self.runtime_state.greeting_finished_at = finished
                 self.runtime_state.last_interaction_at = finished
-            self.pipeline_busy.clear()
+            self._release_busy()
 
     def _send_follow_up(self, face, frame, now: float, last_greeting: Optional[str]) -> bool:
         """A2.5: one short curious follow-up after post-greeting silence."""
@@ -807,10 +813,9 @@ class PresenceLoop(threading.Thread):
             audio_debug("presence skipped: vad_speaking follow-up (pre-check)")
             return False
         self.pipeline_busy.set()
-        ok, paused_mic = self._pause_mic_if_quiet()
-        if not ok:
+        if self._user_speaking():
             audio_debug("presence skipped: vad_speaking follow-up (re-check)")
-            self.pipeline_busy.clear()
+            self._release_busy()
             return False
         fired = False
         try:
@@ -852,11 +857,6 @@ class PresenceLoop(threading.Thread):
                 self._log("[presence] VLM returned an empty follow-up")
             return True
         finally:
-            if paused_mic and self.mic is not None:
-                try:
-                    self.mic.resume()
-                except Exception:
-                    pass
             finished = self._clock()
             with self.runtime_state.lock:
                 self.runtime_state.conversation_active = False
@@ -864,7 +864,7 @@ class PresenceLoop(threading.Thread):
                     self.runtime_state.follow_up_count = int(self.runtime_state.follow_up_count or 0) + 1
                     self.runtime_state.greeting_finished_at = finished
                     self.runtime_state.last_interaction_at = finished
-            self.pipeline_busy.clear()
+            self._release_busy()
 
     def join_description_workers(self, timeout: Optional[float] = None) -> None:
         for worker in list(self._desc_threads):

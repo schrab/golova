@@ -7,6 +7,10 @@ VLM answer to Russian and only then started TTS. Here complete English
 sentences are translated as soon as the VLM stream emits a sentence boundary,
 broadcast to the UI immediately, and queued to a sequential TTS worker while
 the VLM keeps generating.
+
+Barge-in support: cancel() sets a stop flag atomically, discards queued
+sentences/TTS work, stops active paplay playback and prevents any further
+token broadcasts from the translator worker.
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-_BOUNDARY_RE = re.compile(r'[.!?…]+["\')\]]*(?=\s)|\n+')
+_BOUNDARY_RE = re.compile(r'[.!?…]+["\')\]\]]*(?=\s)|\n+')
 
 
 def extract_sentences(text: str) -> tuple[list[str], str]:
@@ -67,10 +71,11 @@ class StreamingRuPipeline:
 
     feed() is called from the VLM stream loop; complete sentences are handed to
     a translator worker, which broadcasts each translated sentence as a
-    `token` WS message in order and (when TTS is enabled) queues it for a
+    token WS message in order and (when TTS is enabled) queues it for a
     separate sequential TTS worker. finish_translation() flushes the tail and
-    returns the joined Russian answer; wait_tts()/shutdown() drains playback so
-    the mic stays paused while audio is still speaking.
+    returns the joined Russian answer; wait_tts()/shutdown() drains playback.
+    cancel() aborts the streaming/TTS workers on barge-in: no token is
+    broadcast after cancel() returns and queued sentences are discarded.
     """
 
     def __init__(
@@ -81,6 +86,7 @@ class StreamingRuPipeline:
         console=None,
         vlm_started: Optional[float] = None,
         broadcast_tokens: bool = True,
+        on_first_tts: Optional[Callable[[], None]] = None,
     ):
         self._broadcaster = broadcaster
         self._translate_fn = translate_fn
@@ -88,6 +94,7 @@ class StreamingRuPipeline:
         self._console = console
         self._vlm_started = vlm_started
         self._broadcast_tokens = broadcast_tokens
+        self._on_first_tts = on_first_tts
 
         self._sentence_q: queue.Queue[Optional[str]] = queue.Queue()
         self._tts_q: Optional[queue.Queue[Optional[str]]] = (
@@ -96,7 +103,8 @@ class StreamingRuPipeline:
         self._parts: list[str] = []
         self._translate_time = 0.0
         self._first_token_time: Optional[float] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._cancel_event = threading.Event()
         self._stream = SentenceStream()
         self._translation_closed = False
         self._shutdown_done = False
@@ -112,15 +120,34 @@ class StreamingRuPipeline:
         )
         self._translator_thread.start()
 
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
     def feed(self, text: str) -> None:
+        if self.cancelled:
+            return
         for sentence in self._stream.feed(text):
+            if self.cancelled:
+                return
             self._sentence_q.put(sentence)
+
+    def _drain_queue(self, q) -> None:
+        if q is None:
+            return
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                return
 
     def _translate_loop(self) -> None:
         try:
             while True:
                 sentence = self._sentence_q.get()
                 if sentence is None:
+                    break
+                if self._cancel_event.is_set():
                     break
                 t0 = time.perf_counter()
                 try:
@@ -133,19 +160,21 @@ class StreamingRuPipeline:
                 if not ru:
                     continue
                 with self._lock:
+                    if self._cancel_event.is_set():
+                        break
                     self._translate_time += elapsed
                     chunk = ru if not self._parts else " " + ru
                     self._parts.append(ru)
                     if self._first_token_time is None and self._vlm_started is not None:
                         self._first_token_time = time.perf_counter() - self._vlm_started
-                if self._broadcast_tokens:
-                    try:
-                        self._broadcaster.send({"type": "token", "text": chunk})
-                    except Exception as exc:
-                        if self._console is not None:
-                            self._console.print(f"[trans] token broadcast failed: {exc}")
-                if self._tts_q is not None:
-                    self._tts_q.put(ru)
+                    if self._broadcast_tokens:
+                        try:
+                            self._broadcaster.send({"type": "token", "text": chunk})
+                        except Exception as exc:
+                            if self._console is not None:
+                                self._console.print(f"[trans] token broadcast failed: {exc}")
+                    if self._tts_q is not None:
+                        self._tts_q.put(ru)
         finally:
             if self._tts_q is not None:
                 self._tts_q.put(None)
@@ -154,20 +183,63 @@ class StreamingRuPipeline:
         q = self._tts_q
         if q is None:
             return
+        first = True
         while True:
             sentence = q.get()
             if sentence is None:
                 return
+            if self._cancel_event.is_set():
+                self._drain_queue(q)
+                return
+            if first:
+                first = False
+                if self._on_first_tts is not None:
+                    try:
+                        self._on_first_tts()
+                    except Exception as exc:
+                        print(f"[tts] first_tts callback failed: {exc}")
+                if self._cancel_event.is_set():
+                    self._drain_queue(q)
+                    return
             try:
                 self._tts.speak(sentence)
             except Exception as exc:
                 print(f"TTS error: {exc}")
+            if self._cancel_event.is_set():
+                self._drain_queue(q)
+                return
+
+    def cancel(self) -> None:
+        """Barge-in: stop playback, discard queued sentences, abort workers."""
+        with self._lock:
+            if self._cancel_event.is_set():
+                return
+            self._cancel_event.set()
+        # Discard translated sentences awaiting TTS and untranslated sentences.
+        self._drain_queue(self._tts_q)
+        self._drain_queue(self._sentence_q)
+        self._sentence_q.put(None)
+        if self._tts_q is not None:
+            self._tts_q.put(None)
+        stop = getattr(self._tts, "stop_playback", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+
+    abort = cancel
+
+    def partial_text(self) -> str:
+        with self._lock:
+            return " ".join(self._parts)
 
     def finish_translation(self) -> tuple[str, float, Optional[float]]:
         if not self._translation_closed:
             self._translation_closed = True
-            for sentence in self._stream.flush():
-                self._sentence_q.put(sentence)
+            if not self._cancel_event.is_set():
+                for sentence in self._stream.flush():
+                    self._sentence_q.put(sentence)
             self._sentence_q.put(None)
             self._translator_thread.join()
         with self._lock:

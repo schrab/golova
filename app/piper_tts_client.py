@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -65,6 +66,9 @@ class PiperTTS:
         self._worker = Path(__file__).parent / "piper_worker.py"
         self.sample_rate = 22050
         self.provider = "unknown"
+        self._play_lock = threading.RLock()
+        self._active_proc: Optional[subprocess.Popen] = None
+        self._play_generation = 0
 
     def load(self) -> bool:
         model_path = VOICES_DIR / f"{self.voice}.onnx"
@@ -142,26 +146,79 @@ class PiperTTS:
             wf.writeframes(r["audio"].tobytes())
         return True
 
-    def play_file(self, path: str) -> bool:
+    def _playback_generation(self) -> int:
+        with self._play_lock:
+            return self._play_generation
+
+    def _is_current_generation(self, generation: Optional[int]) -> bool:
+        if generation is None:
+            return True
+        with self._play_lock:
+            return generation == self._play_generation
+
+    def stop_playback(self) -> bool:
+        """Kill active paplay and prevent queued sentences in speak() from starting."""
+        with self._play_lock:
+            self._play_generation += 1
+            proc = self._active_proc
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return True
+
+    def play_file(self, path: str, generation: Optional[int] = None) -> bool:
         cmd = ["paplay"]
         if self.sink:
             cmd.append(f"--device={self.sink}")
         cmd.append(path)
+        with self._play_lock:
+            if generation is not None and generation != self._play_generation:
+                return False
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except Exception as e:
+                print(f"paplay error: {e}")
+                return False
+            self._active_proc = proc
         try:
-            res = subprocess.run(cmd, capture_output=True, timeout=180)
-            if res.returncode != 0:
-                err = res.stderr.decode(errors="replace").strip()[:200]
-                print(f"paplay failed ({res.returncode}): {err}")
+            try:
+                _out, err_bytes = proc.communicate(timeout=180)
+            except subprocess.TimeoutExpired:
+                self.stop_playback()
+                return False
+            if generation is not None and not self._is_current_generation(generation):
+                return False
+            if proc.returncode != 0:
+                err = (err_bytes or b"").decode(errors="replace").strip()[:200]
+                print(f"paplay failed ({proc.returncode}): {err}")
                 return False
             return True
-        except Exception as e:
-            print(f"paplay error: {e}")
-            return False
+        finally:
+            with self._play_lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
 
     def speak(self, text: str) -> bool:
         """Synthesize and play text sentence by sentence (blocks until finished)."""
         spoken = False
+        generation = self._playback_generation()
         for sentence in split_sentences(text):
+            if not self._is_current_generation(generation):
+                break
             result = self.synthesize(sentence)
             if result.get("audio") is None:
                 print(f"Piper TTS synth failed: {result.get('error')}")
@@ -169,6 +226,8 @@ class PiperTTS:
                     if not self.load():
                         return spoken
                 continue
+            if not self._is_current_generation(generation):
+                break
             tmp_path = None
             try:
                 fd, tmp_path = tempfile.mkstemp(prefix="tts_", suffix=".wav")
@@ -178,7 +237,10 @@ class PiperTTS:
                     wf.setsampwidth(2)
                     wf.setframerate(result["sample_rate"])
                     wf.writeframes(result["audio"].tobytes())
-                spoken = self.play_file(tmp_path) or spoken
+                written = bool(self.play_file(tmp_path, generation=generation))
+                spoken = written or spoken
+                if not written and not self._is_current_generation(generation):
+                    break
             except Exception as e:
                 print(f"Piper TTS playback error: {e}")
             finally:
@@ -194,6 +256,7 @@ class PiperTTS:
         return resp is not None and resp.get("healthy", False)
 
     def unload(self):
+        self.stop_playback()
         if self._proc and self._proc.poll() is None:
             try:
                 self._proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")

@@ -83,6 +83,177 @@ TTS_BREAKS = frozenset('.,;:!?\n')
 AEC_SOURCE_NAME = "i2s_aec_source"
 AEC_SINK_NAME = "i2s_aec_sink"
 
+# Re-export the filler helper/class for callers importing from app.pipeline.
+from app.thinking_filler import ThinkingFiller, ensure_thinking_filler, DEFAULT_FILLER_TEXT  # noqa: E402,F401
+
+# ── Pipeline turn state machine + barge-in control ──────────────
+
+class PipelineState(str, Enum):
+    """Explicit states of one spoken turn (barge-in gates presence)."""
+    IDLE = "IDLE"
+    LISTENING_UTTERANCE = "LISTENING_UTTERANCE"
+    STT = "STT"
+    THINKING = "THINKING"
+    SPEAKING = "SPEAKING"
+
+
+class PipelineStateMachine:
+    """Locked turn state machine mirrored into pipeline_busy.
+
+    pipeline_busy is set in every non-IDLE state (including
+    LISTENING_UTTERANCE) so presence triggers are blocked from the first
+    speech_start through playback/barge-in.
+    """
+
+    TRANSITIONS = {
+        PipelineState.IDLE: {PipelineState.LISTENING_UTTERANCE},
+        PipelineState.LISTENING_UTTERANCE: {PipelineState.STT, PipelineState.IDLE},
+        PipelineState.STT: {PipelineState.THINKING, PipelineState.IDLE},
+        PipelineState.THINKING: {
+            PipelineState.SPEAKING,
+            PipelineState.LISTENING_UTTERANCE,
+            PipelineState.IDLE,
+        },
+        PipelineState.SPEAKING: {
+            PipelineState.LISTENING_UTTERANCE,
+            PipelineState.IDLE,
+        },
+    }
+
+    def __init__(self, pipeline_busy: Optional[threading.Event] = None,
+                 on_change: Optional[Callable[[PipelineState, PipelineState], None]] = None):
+        self._lock = threading.RLock()
+        self._state = PipelineState.IDLE
+        self.pipeline_busy = pipeline_busy if pipeline_busy is not None else threading.Event()
+        self._on_change = on_change
+
+    @property
+    def state(self) -> PipelineState:
+        with self._lock:
+            return self._state
+
+    def is_busy(self) -> bool:
+        return self.state != PipelineState.IDLE
+
+    def transition(
+        self,
+        new_state: PipelineState,
+        *,
+        allowed_from: Optional[set[PipelineState]] = None,
+        force: bool = False,
+    ) -> bool:
+        """Atomically transition. Returns False when the transition is illegal."""
+        new_state = PipelineState(new_state)
+        with self._lock:
+            old_state = self._state
+            if old_state == new_state:
+                return True
+            if allowed_from is not None:
+                if old_state not in allowed_from:
+                    return False
+            elif not force and new_state not in self.TRANSITIONS[old_state]:
+                return False
+            self._state = new_state
+            if new_state == PipelineState.IDLE:
+                self.pipeline_busy.clear()
+            else:
+                self.pipeline_busy.set()
+            if self._on_change is not None:
+                try:
+                    self._on_change(old_state, new_state)
+                except Exception:
+                    pass
+            return True
+
+
+class TurnControl:
+    """Cancellation token + handles for one active utterance (barge-in target)."""
+
+    def __init__(self, barge_in_event: Optional[threading.Event] = None):
+        self.cancel_event = threading.Event()
+        self.barge_in_event = barge_in_event
+        self._lock = threading.RLock()
+        self._filler = None
+        self._pipeline = None
+        self._tts = None
+        self._threads: list[threading.Thread] = []
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def attach_filler(self, filler):
+        with self._lock:
+            self._filler = filler
+            cancelled = self.cancel_event.is_set()
+        if cancelled and filler is not None:
+            try:
+                filler.stop()
+            except Exception:
+                pass
+
+    def attach_pipeline(self, pipeline):
+        with self._lock:
+            self._pipeline = pipeline
+            cancelled = self.cancel_event.is_set()
+        if cancelled and pipeline is not None:
+            try:
+                pipeline.cancel()
+            except Exception:
+                pass
+
+    def attach_tts(self, tts):
+        with self._lock:
+            self._tts = tts
+            cancelled = self.cancel_event.is_set()
+        if cancelled and tts is not None:
+            stop = getattr(tts, "stop_playback", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    pass
+
+    def track_thread(self, thread: threading.Thread):
+        with self._lock:
+            self._threads.append(thread)
+
+    def detach(self):
+        with self._lock:
+            self._filler = None
+            self._pipeline = None
+            self._tts = None
+            self._threads = []
+
+    def cancel(self):
+        """Stop filler, cancel streaming/TTS, kill active paplay immediately."""
+        self.cancel_event.set()
+        with self._lock:
+            filler = self._filler
+            pipeline = self._pipeline
+            tts = self._tts
+        if filler is not None:
+            try:
+                filler.stop()
+            except Exception:
+                pass
+        if pipeline is not None:
+            try:
+                pipeline.cancel()
+            except Exception:
+                pass
+        elif tts is not None:
+            stop = getattr(tts, "stop_playback", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    pass
+
+    def clear_barge_event(self):
+        if self.barge_in_event is not None:
+            self.barge_in_event.clear()
+
 
 # ── Audio helpers ─────────────────────────────────────────────────
 
@@ -620,7 +791,6 @@ class MicRecorder:
                 if echo_cancellation:
                     self.console.print("  [yellow]AEC disabled (raw mic)[/yellow]")
                 else:
-                    PulseAudioAEC(self.pa_source).cleanup_stale()
                     self.console.print("  AEC: [yellow]off[/yellow] using raw mic source")
             src_label = self.pa_source.split(".")[-2] if self.pa_source.count(".") >= 2 else self.pa_source
             self.console.print(f"  PA source: {src_label}")
@@ -857,14 +1027,15 @@ def vad_loop(
     console: Console,
     vad_cfg: Optional[VADConfig] = None,
     silero: Optional[SileroVAD] = None,
+    on_speech_start: Optional[Callable[[], None]] = None,
+    on_utterance_rejected: Optional[Callable[[float, float], None]] = None,
 ) -> Iterator[SpeechSegment]:
     """Yields SpeechSegment each time a complete utterance is detected.
 
     Uses Silero VAD for speech detection with RMS as a cheap pre-filter
-    to skip dead silence without invoking the model.
-
-    The caller is responsible for calling mic.resume() after processing
-    each segment (so audio stays paused during STT/LLM/TTS).
+    to skip dead silence without invoking the model. The mic is never
+    paused between turns: VAD keeps running on its own thread while a turn
+    is processed so speech during THINKING/SPEAKING can trigger barge-in.
     """
     if silero is None:
         raise RuntimeError("Silero VAD is required (installed with faster-whisper)")
@@ -905,6 +1076,11 @@ def vad_loop(
                 speech_raw = list(lookback)
                 mic.mark_speech(True)
                 audio_debug(f"vad speech_start lookback_chunks={len(lookback)} rms={rms:.4f}")
+                if on_speech_start is not None:
+                    try:
+                        on_speech_start()
+                    except Exception as exc:
+                        audio_debug(f"on_speech_start error: {exc}")
                 sys.stdout.write("  🎤 Listening...\r")
                 sys.stdout.flush()
             speech_raw.append(raw)
@@ -939,12 +1115,15 @@ def vad_loop(
 
         sys.stdout.write("                              \r")
         sys.stdout.flush()
-        mic.pause()
 
         if dur_s < cfg.min_utterance_secs or cap_rms < cfg.min_utterance_rms:
             audio_debug(f"vad reject dur={dur_s:.2f}s rms={cap_rms:.4f} floors=({cfg.min_utterance_secs}, {cfg.min_utterance_rms})")
             console.print(f"[dim]  (noise: {dur_s:.1f}s, rms={cap_rms:.4f})[/dim]")
-            mic.resume()
+            if on_utterance_rejected is not None:
+                try:
+                    on_utterance_rejected(dur_s, cap_rms)
+                except Exception as exc:
+                    audio_debug(f"on_utterance_rejected error: {exc}")
             continue
 
         raw_audio = b"".join(captured)
