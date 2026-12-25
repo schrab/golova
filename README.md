@@ -2,9 +2,11 @@
 
 Minimal, self-contained web vision chat for an NVIDIA Jetson Orin Nano with an IMX219 CSI camera (USB webcam fallback):
 live camera feed in the browser, Silero VAD, faster-whisper STT (CUDA fp16 worker, CPU fallback),
-Cosmos-Reason2-2B VLM served by `llama-server`, and a Russian "translation sandwich"
-(Whisper translate ru→en → VLM → CTranslate2 opus-mt-en-ru) with Piper Russian TTS. In Russian mode
-complete VLM sentences are translated and sent to the UI/Piper as they stream, overlapping TTS with VLM generation.
+Qwen3-VL-2B-Instruct VLM served by `llama-server` (default; answers Russian directly — `VLM_DIRECT_RU=1`),
+with Piper Russian TTS. In Russian mode complete VLM sentences are sent to the UI/Piper as they stream,
+overlapping TTS with VLM generation. The previous stack — Cosmos-Reason2-2B + the Russian "translation sandwich"
+(Whisper translate ru→en → VLM → CTranslate2 opus-mt-en-ru) — remains available as a one-command revert
+(`scripts/switch_vlm.sh cosmos`, `VLM_DIRECT_RU=0`).
 
 A2 adds a presence loop: ONNX face detection/embedding and speaker embedding enroll people automatically,
 greet a sustained face in a curious host voice, learn their name, remember a short look description and
@@ -23,25 +25,27 @@ No Reachy robot control/motors, no wake word.
 
 | Component | File | Port |
 |---|---|---|
-| VLM server (Cosmos-Reason2-2B Q4_K_M + mmproj, llama.cpp) | `deploy/cosmos-llama.service` | 8090 |
+| VLM server (default: Qwen3-VL-2B Q4_K_M + mmproj Q8_0, llama.cpp, direct Russian) | `deploy/qwen3vl-2b.service` | 8090 |
+| VLM server (revert: Cosmos-Reason2-2B + CT2 sandwich) | `deploy/cosmos-llama.service` | 8090 |
 | Minimal vision-only web chat | `run_web_vision_chat_minimal.py` | 8091 |
 | Audio web chat (Russian sandwich + Piper TTS + A2 presence) | `run_web_vision_chat_audio.py` | 8092 |
 | A2 presence/auto-enrollment (ONNX CPU) | `app/presence.py`, `app/recognition.py` | — |
 
 ```
 I2S2 mic (INMP441, left ch) -> arecord hw (native S32_LE 2ch 48k) -> (L+R)/2 + 65-tap band-pass FIR (300-3700 Hz) + 3:1 decimation -> 16k mono -> gain (MIC_GAIN=30, tanh) -> Silero VAD (adaptive noise floor, never paused; optional webrtc AEC route via AEC_ENABLED=1)
-Silero VAD -> faster-whisper (language=ru, task=translate; CUDA fp16 worker, CPU fallback) -> EN transcript (UI/log)
+Silero VAD -> faster-whisper (language=ru, task=transcribe in direct_ru mode / task=translate in sandwich mode; CUDA fp16 worker, CPU fallback) -> RU transcript (UI/log)
 VAD speech_start during THINKING/SPEAKING -> barge-in: stop filler/paplay, cancel streaming/TTS, done{interrupted:true}, next utterance
-Camera (IMX219 CSI via nvarguscamerasrc/GStreamer) + EN transcript -> Cosmos-Reason2-2B (:8090) -> EN answer (streamed)
-  THINKING (after STT, before first TTS sentence) -> cached ~2 s low mumble "Э-э-э..." via paplay on TTS_SINK (looped, volume 0.4)
-complete EN sentence -> CT2 opus-mt-en-ru int8 (app/translate.py via app/streaming.py) -> RU sentence -> WS token + Piper TTS queue
+Camera (IMX219 CSI via nvarguscamerasrc/GStreamer) + RU transcript -> Qwen3-VL-2B (:8090) -> RU answer (streamed, direct_ru; VLM_DIRECT_RU=1)
+  THINKING (after STT, before first TTS sentence) -> cached vowel-cycle filler "Ааа… Ооо… Ууу… Ыыы" via paplay on TTS_SINK (looped, volume 0.4)
+complete RU sentence -> WS token + Piper TTS queue (direct_ru: no translation stage)
+  (sandwich revert: task=translate -> Cosmos -> EN answer -> CT2 opus-mt-en-ru -> RU sentence)
 Piper TTS worker (ru_RU-dmitri-medium) -> paplay --device=TTS_SINK (physical I2S sink = AEC sink_master; starts while VLM still generating)
 
 Presence path (A2, ENABLE_PRESENCE=1):
 Camera frame -> UltraFace RFB-320 -> pick_best -> sustained face 3s -> face embedding (w600k_mbf):
   new face -> persons row + async look description (VLM <=15 words)
   known face -> encounter_count++ + look_description/name in prompt
--> curious host greeting (rotating variant; VLM + CT2 en->ru + Piper TTS; mic never paused, presence blocked while turn state != IDLE)
+-> curious host greeting (rotating variant; VLM + Piper TTS — Russian prompts in direct_ru mode, CT2 en->ru in sandwich mode; mic never paused, presence blocked while turn state != IDLE)
 -> utterance >=1.5s -> WeSpeaker ResNet34 voice embedding stored (lazy model load)
 -> post-response name extraction (regex + VLM fallback) -> persons.name
 -> face absent >5s -> ready for the next person (leave/reset only, no repeat while present)
@@ -84,7 +88,8 @@ golova/
 │   ├── test_camera.py              # offline Camera CSI/GStreamer + aspect tests (5 cases)
 │   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (25 cases)
 │   └── test_memory.py              # offline memory tests (19 cases, temp DBs)
-├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090
+├── deploy/qwen3vl-2b.service       # systemd unit for llama-server :8090 (default VLM, Qwen3-VL-2B)
+├── deploy/cosmos-llama.service     # systemd unit for llama-server :8090 (revert: Cosmos-Reason2-2B)
 ├── models/face/, models/voice/     # A2 ONNX models (gitignored, fetched by download_models.py)
 ├── docs/                           # project documentation (start with Web-Vision-Chat-Documentation.md)
 ├── voices/*.onnx.json              # Piper voice configs (large .onnx ignored, fetched by download_models.py)
@@ -93,7 +98,8 @@ golova/
 ```
 
 Models and large binaries are **not** committed (see `.gitignore`):
-- VLM GGUF/mmproj: `~/models/Cosmos-Reason2-2B-GGUF/` (1.28 GB + 0.82 GB)
+- VLM GGUF/mmproj: `~/models/Qwen3-VL-2B-GGUF/` (Qwen3VL-2B-Instruct-Q4_K_M.gguf 1.11 GB + mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf 0.45 GB; default)
+- VLM GGUF/mmproj (revert): `~/models/Cosmos-Reason2-2B-GGUF/` (1.28 GB + 0.82 GB)
 - CT2 en->ru: `~/models/ct2/opus-mt-en-ru/` (82 MB, fetched by `scripts/download_models.py`)
 - Piper voice: `voices/ru_RU-dmitri-medium.onnx` (63 MB, fetched by `scripts/download_models.py`)
 - Whisper `small`: auto-downloaded by faster-whisper to `~/.cache/huggingface/` on first use
@@ -184,9 +190,12 @@ python3 scripts/download_models.py     # CT2 opus-mt-en-ru + Piper voice + A2 fa
 ## Quick start
 
 ```bash
-# VLM server (systemd, port 8090) — unit template in deploy/cosmos-llama.service
-sudo cp deploy/cosmos-llama.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now cosmos-llama
+# VLM server (systemd, port 8090) — default Qwen3-VL-2B (direct Russian); Cosmos is the revert option
+sudo cp deploy/qwen3vl-2b.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now qwen3vl-2b
+# switch between VLM stacks (also flips VLM_DIRECT_RU and restarts golova-audio):
+#   bash scripts/switch_vlm.sh cosmos   # Cosmos-Reason2-2B + CT2 en->ru sandwich
+#   bash scripts/switch_vlm.sh qwen     # Qwen3-VL-2B + direct Russian
 
 ### Autostart at boot (systemd, installed Dec 25 2026)
 
@@ -227,7 +236,8 @@ sudo systemctl stop golova-audio    # stays down until start/next boot
 
 | Variable | Default (launcher) | Meaning |
 |---|---|---|
-| `ASSISTANT_LANG` | `ru` | `ru` enables translation sandwich + ru STT + TTS defaults; `en` reverts |
+| `ASSISTANT_LANG` | `ru` | `ru` enables Russian mode + ru STT + TTS defaults; `en` reverts |
+| `VLM_DIRECT_RU` | `1` | Russian mode language path: `1` = direct Russian (STT `task=transcribe`, VLM asked/answered in Russian, no CT2; needs a Russian-capable VLM, default Qwen3-VL-2B); `0` = Cosmos + CT2 en->ru sandwich (pair with `scripts/switch_vlm.sh cosmos`) |
 | `STT_MODEL` | `small` (ru) / `base.en` (en) | faster-whisper model id |
 | `STT_LANG` | `ru` (ru) / `en` (en) | Whisper source language |
 | `STT_DEVICE` | `cuda` (launcher; validated) | `cuda` = isolated CUDA Whisper worker, `cpu` = old CPU path |
@@ -345,7 +355,7 @@ the worker; the main environment keeps CPU `ctranslate2==4.9.4` for the en→ru 
 - Measured (warmed, 3.4 s Russian utterance): median **0.56 s** vs ~3.5 s CPU; worker RSS ~1.56 GB.
 - Stability run was stopped early at user request after 11 samples (~5.5 min) + 17 real live utterances:
   1.39-1.61 GiB available, 0 OOM, chat/VLM HTTP 200, Russian answers verified. A full 30-min soak was not run.
-- Cosmos VLM is managed by `cosmos-llama.service` with `-c 4096` (reduced from 8192) to keep ≥1.5 GiB available.
+- Default VLM is Qwen3-VL-2B (`qwen3vl-2b.service`, `-c 4096`, ~1.5-2.0 GiB available with the full stack); Cosmos (`cosmos-llama.service`, `-c 4096`) remains as the one-command revert (`scripts/switch_vlm.sh cosmos`).
 - VLM `-ngl` sweep (real image, 3 prompts × 2 runs): full offload `-ngl 999` (all 28 layers) is fastest
   (TTFT 2.51 s, 36.6 tok/s decode) vs 24/20/16/12/0 layers (3.18-5.63 s, 25.8-15.4 tok/s). The current
   llama.cpp build (`b2-60fb491`, sm_87) already includes the Orin MMVQ `small_k` kernel.
@@ -418,6 +428,25 @@ INMP441 (I2S2, left ch) -> arecord hw:1,0 (native S32_LE 2ch 48k)
 - **Tests:** `python3 scripts/test_audio_features.py` (state machine, filler cache/volume/loop, streaming
   cancel, barge-in during THINKING/SPEAKING, non-sticky flag, presence blocked in all non-IDLE states in
   `scripts/test_presence.py`), plus existing `test_streaming.py`/`test_presence.py`.
+
+## VLM choice: Qwen3-VL-2B (default, direct Russian) vs Cosmos (revert)
+
+Measured Dec 25 2026 on the Jetson with the full golova stack running (same daylight frame, same prompts):
+
+| | Cosmos-Reason2-2B Q4_K_M (+CT2 sandwich) | Qwen3-VL-2B-Instruct Q4_K_M + mmproj-Q8_0 (direct RU) |
+|---|---:|---:|
+| Free RAM (full stack) | 811-1257 MB | **1542-2052 MB** |
+| Prompt tokens | 548-584 | 241-320 |
+| Prompt eval / decode | 585 tok/s / 34 tok/s | 481 tok/s / 36 tok/s |
+| Streaming TTFT / total (ru) | ~2.3 s / 3.3 s | **0.81-1.51 s / 1.8-3.8 s** |
+| Russian | via CT2 (natural; translation errors possible) | direct, natural; occasional awkward phrasing |
+| Think tags | n/a | none (`chat template, thinking = 0`) |
+
+- **Qwen3-VL-4B was evaluated and rejected**: Q4_K_M (2.5 GB) is rejected by this llama.cpp build ("tensor not within file bounds", file sha256 verified) and would leave ~370 MB free; Q3_K_M + mmproj-Q8_0 fits at 788 MB idle / 652 MB after inference (at the 800 MiB gate, no headroom) and ran ~13.5 tok/s decode — half of Cosmos. Qwen3-VL-2B is lighter than Cosmos and faster.
+- **Model files:** `~/models/Qwen3-VL-2B-GGUF/Qwen3VL-2B-Instruct-Q4_K_M.gguf` (1.11 GB) + `mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf` (0.45 GB), from `Qwen/Qwen3-VL-2B-Instruct-GGUF`. Unit: `deploy/qwen3vl-2b.service` (llama-server `-c 4096 -ngl 999 -np 1 --jinja --cache-ram 0 --no-cache-prompt --no-cache-idle-slots`; no `--image-min-tokens`: default image tokens gave the fastest TTFT; add `--image-min-tokens 1024` for grounding-heavy use at +~2 s TTFT).
+- **Direct Russian mode (`VLM_DIRECT_RU=1`):** STT `task=transcribe` (language ru) → Russian transcript → VLM with Russian persona (`HOST_PERSONA_RU`) and Russian greeting/follow-up prompts → Russian answer split into sentences by `StreamingRuPipeline` with an identity translate_fn → WS tokens + Piper TTS; `done` has `ru` and `en: ""`. Russian context-fact triggers (`мы в …`, `это галерея …`) added. Name regex already supported «меня зовут».
+- **Switch/revert:** `bash scripts/switch_vlm.sh cosmos` stops/disables `qwen3vl-2b`, enables/starts `cosmos-llama`, writes `/etc/systemd/system/golova-audio.service.d/vlm.conf` with `VLM_DIRECT_RU=0` and restarts `golova-audio`; `bash scripts/switch_vlm.sh qwen` does the reverse (`VLM_DIRECT_RU=1`). Both directions verified live (log lines `[vlm] mode=direct_ru model=Qwen3VL-2B-Instruct-Q4_K_M.gguf` / `[vlm] mode=sandwich_ru model=Cosmos-Reason2-2B-Q4_K_M.gguf`). Cosmos unit is left unchanged for the revert.
+- **Tests:** `scripts/test_streaming.py` (adds `test_process_utterance_direct_ru`), `scripts/test_presence.py` (adds `test_direct_ru_presence`, `test_direct_ru_follow_up_uses_russian_template`, RU prompt guards).
 
 ## Presence trigger + auto-enrollment (A2 — curious host)
 
