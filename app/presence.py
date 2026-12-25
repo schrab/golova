@@ -525,9 +525,31 @@ class PresenceLoop(threading.Thread):
         self._desc_threads: list[DescriptionWorker] = []
         self._last_greeting = None
         self._last_follow_up = None
+        self._cancel_lock = threading.Lock()
+        self._active_speech_cancel: Optional[threading.Event] = None
 
     def stop(self) -> None:
         self.stop_event.set()
+
+    def interrupt(self) -> bool:
+        """Stop an in-flight greeting/follow-up spoken reply (user speech_start).
+
+        Main chat TTS and presence TTS share one PiperTTS; without this a
+        user speaking over a greeting/follow-up caused the two TTS replies to
+        overlap (heard as distorted/double voice).
+        """
+        with self._cancel_lock:
+            ev = self._active_speech_cancel
+            if ev is None or ev.is_set():
+                return False
+            ev.set()
+        stop = getattr(self.tts, "stop_playback", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+        return True
 
     def _get_frame(self):
         if hasattr(self.camera, "get_frame"):
@@ -652,48 +674,74 @@ class PresenceLoop(threading.Thread):
         """Shared VLM -> optional ru translation -> Piper TTS path for greeting/follow-up.
 
         Returns (response_en, spoken, timings) where timings separates VLM generation
-        from translation and blocking TTS playback.
+        from translation and blocking TTS playback. Returns response_en=None when
+        interrupted by user speech so callers skip broadcasting a cancelled reply.
         """
+        cancel_ev = threading.Event()
+        with self._cancel_lock:
+            self._active_speech_cancel = cancel_ev
         t_gen = time.perf_counter()
-        response_en = _query_vlm(
-            self.vlm,
-            prompt,
-            system_prompt=system_prompt,
-            frame=frame,
-            max_tokens=max_tokens,
-            temperature=temperature,
-        )
-        vlm_elapsed = time.perf_counter() - t_gen
+        vlm_elapsed = 0.0
         translate_elapsed = 0.0
         tts_elapsed = 0.0
-        spoken = ""
-        if response_en:
-            if self.ru_mode and not self.direct_ru:
-                t_tr = time.perf_counter()
-                try:
-                    spoken = self.translator(response_en) or response_en
-                except Exception as exc:
-                    self._log(f"[trans] presence en2ru failed: {exc}; using English")
+
+        def _timings():
+            return {
+                "vlm": vlm_elapsed,
+                "translate": translate_elapsed,
+                "tts": tts_elapsed,
+                "total": time.perf_counter() - t_gen,
+            }
+
+        try:
+            response_en = _query_vlm(
+                self.vlm,
+                prompt,
+                system_prompt=system_prompt,
+                frame=frame,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+            vlm_elapsed = time.perf_counter() - t_gen
+            if cancel_ev.is_set():
+                return None, "", _timings()
+            spoken = ""
+            if response_en:
+                if self.ru_mode and not self.direct_ru:
+                    t_tr = time.perf_counter()
+                    try:
+                        spoken = self.translator(response_en) or response_en
+                    except Exception as exc:
+                        self._log(f"[trans] presence en2ru failed: {exc}; using English")
+                        spoken = response_en
+                    translate_elapsed = time.perf_counter() - t_tr
+                else:
                     spoken = response_en
-                translate_elapsed = time.perf_counter() - t_tr
-            else:
-                spoken = response_en
-            if self.tts is not None:
-                t_tts = time.perf_counter()
-                try:
-                    self.tts.speak(spoken)
-                except Exception as exc:
-                    self._log(f"[presence] TTS error: {exc}")
-                tts_elapsed = time.perf_counter() - t_tts
-            else:
-                self._log(f"[presence] (no TTS) {spoken[:160]!r}")
-        timings = {
-            "vlm": vlm_elapsed,
-            "translate": translate_elapsed,
-            "tts": tts_elapsed,
-            "total": time.perf_counter() - t_gen,
-        }
-        return response_en, spoken, timings
+                if cancel_ev.is_set():
+                    return None, "", _timings()
+                if self.tts is not None:
+                    t_tts = time.perf_counter()
+                    try:
+                        try:
+                            self.tts.speak(spoken, cancel_event=cancel_ev)
+                        except TypeError as exc:
+                            # Test doubles / older TTS clients with speak(text) only.
+                            if "cancel_event" in str(exc):
+                                self.tts.speak(spoken)
+                            else:
+                                raise
+                    except Exception as exc:
+                        self._log(f"[presence] TTS error: {exc}")
+                    tts_elapsed = time.perf_counter() - t_tts
+                else:
+                    self._log(f"[presence] (no TTS) {spoken[:160]!r}")
+            if cancel_ev.is_set():
+                return None, "", _timings()
+            return response_en, spoken, _timings()
+        finally:
+            with self._cancel_lock:
+                if self._active_speech_cancel is cancel_ev:
+                    self._active_speech_cancel = None
 
     def _release_busy(self):
         """Clear busy only when the turn state machine (if any) is IDLE."""
@@ -837,7 +885,7 @@ class PresenceLoop(threading.Thread):
                 )
                 with self.runtime_state.lock:
                     self.runtime_state.last_greeting_en = response_en
-            else:
+            elif response_en is not None:
                 self._log("[presence] VLM returned an empty greeting")
 
             if self.memory is not None and person_id is not None:
@@ -913,7 +961,7 @@ class PresenceLoop(threading.Thread):
                     f"tts={gen_timings['tts']:.2f}s total={gen_timings['total']:.2f}s "
                     f"en={response_en[:120]!r}"
                 )
-            else:
+            elif response_en is not None:
                 self._log("[presence] VLM returned an empty follow-up")
             return True
         finally:

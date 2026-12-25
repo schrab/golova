@@ -154,37 +154,35 @@ if [ "${AEC_ENABLED}" = "1" ]; then
   else
     # TTS/filler must play INTO the module's virtual sink (echo-cancel-sink):
     # the module uses that as its echo reference, cancels ~40 dB and forwards
-    # the audio to the physical sink_master. (Playing straight to the physical
-    # sink while the module is loaded distorted the I2S2 output.)
-    # Idempotent: reuse a matching loaded module, otherwise unload stale i2s AEC modules and load one.
-    existing_args="$(pactl list short modules 2>/dev/null | awk -F'\t' '$2 == "module-echo-cancel" && $0 ~ /source_name=i2s_aec_source/ {print $3}' | head -n1)"
-    load_mod=1
-    if [ -n "$existing_args" ] && pa_sources | grep -qx "$AEC_SOURCE" \
-       && echo "$existing_args" | grep -q "source_master=${RAW_SOURCE}" \
-       && echo "$existing_args" | grep -q "sink_master=${RAW_SINK}"; then
-      load_mod=0
-      AEC_ACTIVE=1
-      echo "[aec] reusing module-echo-cancel ($AEC_SOURCE -> $RAW_SINK)"
-    else
-      for mid in $(pactl list short modules 2>/dev/null | awk -F'\t' '$2 == "module-echo-cancel" && $0 ~ /source_name=i2s_aec_source/ {print $1}'); do
+    # the audio to the physical sink_master. Playing straight to the physical
+    # sink while the module is loaded bypasses the AEC reference (self-echo).
+    # Always unload + reload a FRESH module on service start. Reusing a matching
+    # module across service restarts (old capture/TTS streams detached, new ones
+    # reconnecting) was followed by distorted playback until the module was
+    # unloaded and reloaded. The short pause lets the sink go idle before the
+    # fresh module takes it. (The old "module itself distorts/or high volume"
+    # hoarseness was separately traced to 90% sink volume driving the MAX98357A/
+    # speaker nonlinear: 2nd harmonic -16 dB at 90% vs -26 dB at 50% -> default 50%.)
+    ec_ids="$(pactl list short modules 2>/dev/null | awk -F'\t' '$2 == "module-echo-cancel" && $0 ~ /source_name=i2s_aec_source/ {print $1}')"
+    if [ -n "$ec_ids" ]; then
+      for mid in $ec_ids; do
         pactl unload-module "$mid" >/dev/null 2>&1 || true
       done
+      sleep 0.8
     fi
-    if [ "$load_mod" = "1" ]; then
-      mod_id="$(pactl load-module module-echo-cancel \
-        source_name="${AEC_SOURCE}" \
-        source_master="${RAW_SOURCE}" \
-        sink_master="${RAW_SINK}" \
-        aec_method=webrtc \
-        aec_args="analog_gain_control=0 digital_gain_control=0 noise_suppression=0" \
-        rate=48000 channels=1 2>/dev/null || true)"
-      if [ -n "$mod_id" ] && pa_sources | grep -qx "$AEC_SOURCE"; then
-        AEC_ACTIVE=1
-        echo "[aec] loaded module-echo-cancel id=$mod_id source=$AEC_SOURCE source_master=$RAW_SOURCE sink_master=$RAW_SINK"
-      else
-        echo "[aec] pactl module-echo-cancel load failed; using native PipeWire fallback"
-        write_pw_aec_fallback "$RAW_SOURCE" "$RAW_SINK"
-      fi
+    mod_id="$(pactl load-module module-echo-cancel \
+      source_name="${AEC_SOURCE}" \
+      source_master="${RAW_SOURCE}" \
+      sink_master="${RAW_SINK}" \
+      aec_method=webrtc \
+      aec_args="analog_gain_control=0 digital_gain_control=0 noise_suppression=0" \
+      rate=48000 channels=1 2>/dev/null || true)"
+    if [ -n "$mod_id" ] && pa_sources | grep -qx "$AEC_SOURCE"; then
+      AEC_ACTIVE=1
+      echo "[aec] loaded fresh module-echo-cancel id=$mod_id source=$AEC_SOURCE source_master=$RAW_SOURCE sink_master=$RAW_SINK"
+    else
+      echo "[aec] pactl module-echo-cancel load failed; using native PipeWire fallback"
+      write_pw_aec_fallback "$RAW_SOURCE" "$RAW_SINK"
     fi
   fi
 fi
@@ -194,6 +192,18 @@ if [ "${AEC_ENABLED}" = "1" ] && [ "$AEC_ACTIVE" = "1" ]; then
   AEC_SINK="$(pa_sinks | grep -m1 '^echo-cancel-sink$' || true)"
   export TTS_SINK="${AEC_SINK:-$RAW_SINK}"
   echo "[aec] route: MIC_SOURCE=$MIC_SOURCE (capture) + TTS_SINK=$TTS_SINK (playback via module, ~40 dB echo cancel)"
+  # The AEC module + ALSA I2S graph showed constant hw resync/suppressed xruns
+  # at PipeWire's default quantum (0/480) during playback. A fixed 512-sample
+  # quantum measured 0 resyncs while playing through echo-cancel-sink and is
+  # kept for the session (env AEC_QUANTUM=0 disables the override).
+  AEC_QUANTUM="${AEC_QUANTUM:-512}"
+  if [ -n "$AEC_QUANTUM" ] && [ "$AEC_QUANTUM" != "0" ] && command -v pw-metadata >/dev/null 2>&1; then
+    if pw-metadata -n settings 0 clock.force-quantum "$AEC_QUANTUM" >/dev/null 2>&1; then
+      echo "[aec] PipeWire clock.force-quantum=$AEC_QUANTUM (stable I2S playback with AEC module)"
+    else
+      echo "[aec] warning: could not set PipeWire clock.force-quantum=$AEC_QUANTUM"
+    fi
+  fi
 elif [ "${AEC_ENABLED}" = "1" ]; then
   # AEC fallback config is on disk for the next PipeWire start; capture stays on raw I2S now.
   export MIC_SOURCE="${RAW_SOURCE:-${MIC_SOURCE:-}}"
@@ -221,9 +231,8 @@ fi
 # start/stop suspends/resumes the shared I2S2 graph, and the long-lived capture
 # stream was intermittently orphaned (node RUNNING but no buffers -> "VAD idle"
 # until the next graph event or restart). AEC-on sessions never stalled because
-# the module held the sink open. A permanent digital-silence stream keeps the
-# sink RUNNING (speaker stays silent; normal graph quantum, unlike the AEC
-# module's 10 ms one that distorted playback).
+# the module holds the sink open. When AEC is off, a permanent digital-silence
+# stream keeps the sink RUNNING (speaker stays silent).
 if [ "${AEC_ACTIVE:-0}" != "1" ] && [ "${I2S_KEEPALIVE:-1}" = "1" ] && [ -n "${RAW_SINK:-}" ]; then
   if paplay --help 2>&1 | grep -q -- --raw; then
     pkill -f "paplay --raw" 2>/dev/null || true

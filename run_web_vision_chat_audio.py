@@ -1168,6 +1168,14 @@ def main():
     def _on_speech_start():
         # Clear stale barge-in flag at each new utterance onset.
         barge_in_event.clear()
+        # User speech interrupts any auto presence greeting/follow-up TTS
+        # immediately: presence TTS runs outside the state machine and would
+        # otherwise overlap with filler/answer TTS (heard as two overlaid voices).
+        if presence is not None:
+            try:
+                presence.interrupt()
+            except Exception:
+                pass
         st = state_machine.state
         if st == PipelineState.IDLE:
             state_machine.transition(PipelineState.LISTENING_UTTERANCE)
