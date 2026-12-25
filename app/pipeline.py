@@ -934,13 +934,10 @@ class MicRecorder:
                 # loop + VAD deafness, live Dec 25 2026). The PipeWire backend
                 # keeps the dither check via the reader's last-signal timestamp
                 # (never the 5 s rms log window, which resets).
-                alsa_backend = getattr(self, "_capture_48k_stereo", False)
-                if alsa_backend:
-                    silent = (now - getattr(self, "_last_nonzero_ts", now)) >= 10.0
-                    silent_max = 0.0
-                else:
-                    silent = (now - getattr(self, "_last_signal_ts", now)) >= 10.0
-                    silent_max = getattr(self, "_rms_window_max", 0.0)
+                # A dead stream delivers exact zeros (both backends; quiet-room
+                # ambient always has nonzero LSBs).
+                silent = (now - getattr(self, "_last_nonzero_ts", now)) >= 10.0
+                silent_max = getattr(self, "_rms_window_max", 0.0)
                 healthy_signal = not silent
                 if stall < 5.0 and healthy_signal:
                     continue

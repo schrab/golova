@@ -25,12 +25,13 @@ export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
 # CUDA Whisper worker is the default; STT_DEVICE=cpu reverts to the CPU path.
 export STT_DEVICE="${STT_DEVICE:-cuda}"
 export STT_COMPUTE="${STT_COMPUTE:-auto}"
-# Echo cancellation is OFF by default: the pipewire-pulse webrtc module-echo-cancel was
-# heard to distort I2S2 playback on this hardware (3x distorted vs 3x clean A/B; the digital
-# sink stream is bit-identical, so the artifact is at the APE/I2S2 controller level).
-# The raw I2S mic + VAD floor already reject TTS echo, so barge-in works without AEC.
-# AEC_ENABLED=1 loads module-echo-cancel (i2s_aec_source); MIC_SOURCE/TTS_SINK follow.
-export AEC_ENABLED="${AEC_ENABLED:-0}"
+# Echo cancellation (module-echo-cancel, webrtc) ON by default: MIC_SOURCE=i2s_aec_source and
+# TTS_SINK=echo-cancel-sink (TTS/filler are played INTO the module's virtual sink so the module
+# has the echo reference and cancels ~40 dB of speaker echo -> barge-in works while the bot speaks).
+# The old distortion came from playing straight to the physical sink while the module was also
+# feeding it; the module's own sink path (= this routing) is clean.
+# AEC_ENABLED=0 reverts to the raw I2S source + physical sink (no echo cancellation).
+export AEC_ENABLED="${AEC_ENABLED:-1}"
 # Software mic gain (soft-limited). INMP441 I2S mic needs 30x (raw speech rms ~0.0002-0.0003; normal-distance onsets were marginal at 20x);
 # parecord --channels=1 downmixes (L+R)/2 (-6 dB) so the effective left-channel gain is ~10x.
 # tanh limiter protects loud sound. USB webcam fallback can override MIC_GAIN=3.0.
@@ -150,11 +151,10 @@ if [ "${AEC_ENABLED}" = "1" ]; then
     echo "[aec] no I2S/PipeWire source or sink detected; using native PipeWire fallback"
     write_pw_aec_fallback "$RAW_SOURCE" "$RAW_SINK"
   else
-    # TTS_SINK must be the same physical sink passed as AEC sink_master.
-    if [ -n "${TTS_SINK:-}" ] && [ "${TTS_SINK}" != "$RAW_SINK" ]; then
-      echo "[aec] WARNING: TTS_SINK=${TTS_SINK} != AEC sink_master=${RAW_SINK}; forcing TTS_SINK to the AEC sink_master"
-    fi
-    export TTS_SINK="$RAW_SINK"
+    # TTS/filler must play INTO the module's virtual sink (echo-cancel-sink):
+    # the module uses that as its echo reference, cancels ~40 dB and forwards
+    # the audio to the physical sink_master. (Playing straight to the physical
+    # sink while the module is loaded distorted the I2S2 output.)
     # Idempotent: reuse a matching loaded module, otherwise unload stale i2s AEC modules and load one.
     existing_args="$(pactl list short modules 2>/dev/null | awk -F'\t' '$2 == "module-echo-cancel" && $0 ~ /source_name=i2s_aec_source/ {print $3}' | head -n1)"
     load_mod=1
@@ -190,7 +190,9 @@ fi
 
 if [ "${AEC_ENABLED}" = "1" ] && [ "$AEC_ACTIVE" = "1" ]; then
   export MIC_SOURCE="${AEC_SOURCE}"
-  export TTS_SINK="${RAW_SINK}"
+  AEC_SINK="$(pa_sinks | grep -m1 '^echo-cancel-sink$' || true)"
+  export TTS_SINK="${AEC_SINK:-$RAW_SINK}"
+  echo "[aec] route: MIC_SOURCE=$MIC_SOURCE (capture) + TTS_SINK=$TTS_SINK (playback via module, ~40 dB echo cancel)"
 elif [ "${AEC_ENABLED}" = "1" ]; then
   # AEC fallback config is on disk for the next PipeWire start; capture stays on raw I2S now.
   export MIC_SOURCE="${RAW_SOURCE:-${MIC_SOURCE:-}}"
@@ -214,7 +216,7 @@ fi
 # the module held the sink open. A permanent digital-silence stream keeps the
 # sink RUNNING (speaker stays silent; normal graph quantum, unlike the AEC
 # module's 10 ms one that distorted playback).
-if [ "${AEC_ENABLED}" != "1" ] && [ "${I2S_KEEPALIVE:-1}" = "1" ] && [ -n "${RAW_SINK:-}" ]; then
+if [ "${AEC_ACTIVE:-0}" != "1" ] && [ "${I2S_KEEPALIVE:-1}" = "1" ] && [ -n "${RAW_SINK:-}" ]; then
   if paplay --help 2>&1 | grep -q -- --raw; then
     pkill -f "paplay --raw" 2>/dev/null || true
     setsid nohup paplay --raw --format=s16le --rate=48000 --channels=2 \
@@ -225,8 +227,9 @@ if [ "${AEC_ENABLED}" != "1" ] && [ "${I2S_KEEPALIVE:-1}" = "1" ] && [ -n "${RAW
   fi
 fi
 
-if [ -n "${TTS_SINK:-}" ] && [ -n "${RAW_SINK:-}" ] && [ "${TTS_SINK}" != "${RAW_SINK}" ]; then
-  echo "[aec] WARNING: TTS_SINK=${TTS_SINK} does not match I2S playback sink_master=${RAW_SINK}"
+if [ -n "${TTS_SINK:-}" ] && [ -n "${RAW_SINK:-}" ] && [ "${TTS_SINK}" != "${RAW_SINK}" ] \
+   && [ "${TTS_SINK}" != "echo-cancel-sink" ]; then
+  echo "[aec] WARNING: TTS_SINK=${TTS_SINK} is neither echo-cancel-sink nor the I2S sink_master=${RAW_SINK}"
 fi
 echo "[audio-env] MIC_GAIN=${MIC_GAIN} AEC_ENABLED=${AEC_ENABLED} MIC_SOURCE=${MIC_SOURCE:-<auto>} TTS_SINK=${TTS_SINK:-<default>} ENABLE_THINKING_FILLER=${ENABLE_THINKING_FILLER} THINKING_FILLER_VOLUME=${THINKING_FILLER_VOLUME} BARGE_IN_ENABLED=${BARGE_IN_ENABLED}"
 
