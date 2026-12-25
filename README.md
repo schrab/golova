@@ -65,7 +65,7 @@ golova/
 │   ├── audio.py, camera.py, config.py, llm.py, pipeline.py, web.py
 │   ├── stt.py                      # faster-whisper wrapper (STT_DEVICE/STT_COMPUTE, CUDA worker client, CPU fallback)
 │   ├── stt_cuda_worker.py          # resident CUDA Whisper subprocess (isolated CUDA CTranslate2 wheel)
-│   ├── translate.py                # CT2 en->ru MarianMT translator (lazy-loaded, CPU int8)
+│   ├── translate.py                # CT2 en->ru MarianMT translator (lazy-loaded; dormant sandwich path only)
 │   ├── streaming.py                # incremental sentence splitter + streaming translation/TTS pipeline
 │   ├── recognition.py              # ONNX UltraFace + InsightFace w600k_mbf + WeSpeaker ResNet34 + NumPy fbank
 │   ├── presence.py                 # presence loop, RuntimeState, DescriptionWorker, name extraction
@@ -524,8 +524,8 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
 ## Memory (Phase A1/A2)
 
 `app/memory.py` keeps a SQLite WAL database at `~/golova-memory.db` with `events` (one row per answered
-utterance, optional `speaker_id`), `summaries` (rolling daily summary in EN + RU, regenerated hourly by
-the VLM with `max_tokens=120`, `temperature=0.2`), and `persons` (A2: name, look_description,
+utterance, optional `speaker_id`), `summaries` (rolling daily summary in Russian, regenerated hourly by
+the VLM with `max_tokens=120`, `temperature=0.2`; written directly in Russian with no CT2 translation), and `persons` (A2: name, look_description,
 face_embedding, voice_embedding, first_seen, last_seen, encounter_count, name_asked; legacy unused
 persons table is dropped/recreated on init), plus `facts` (id, text, source_event_id, first_seen,
 last_confirmed). Each question gets a bounded system prompt (≤380 tokens): persona + today's/yesterday's

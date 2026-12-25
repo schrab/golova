@@ -28,7 +28,7 @@ from app.memory import (
 
 
 class FakeLLM:
-    def __init__(self, reply="Ivan asked about the weather and the robot described a red flag on the wall.", fail=False):
+    def __init__(self, reply="Иван спрашивал о погоде, а робот описал красный флаг на стене.", fail=False):
         self.reply = reply
         self.fail = fail
         self.calls = []
@@ -77,10 +77,15 @@ def test_summarize_flow(tmp):
     mem = MemoryStore(db)
     import app.translate as tr
     orig = tr.tr_en2ru_safe
-    tr.tr_en2ru_safe = lambda s: "[RU] " + s
+
+    def _forbid_translation(*args, **kwargs):
+        raise AssertionError("summarizer must not call CT2 translation")
+
+    tr.tr_en2ru_safe = _forbid_translation
     try:
         now = time.time()
         mem.log_event(
+            text_ru="Что ты видишь?",
             text_en="What do you see?",
             answer_en="I see a flag.",
             answer_ru="Я вижу флаг.",
@@ -90,13 +95,15 @@ def test_summarize_flow(tmp):
         row = mem.summarize(llm, now=now)
         assert row is not None
         assert row["text"] == llm.reply
-        assert row["text_ru"] == "[RU] " + llm.reply
+        assert row["text_ru"] == ""
         assert len(llm.calls) == 1
         call = llm.calls[0]
         assert call["max_tokens"] == 120 and call["temperature"] == 0.2
         assert call["images_b64"] is None
-        assert "What do you see?" in call["prompt"]
-        assert "I see a flag." in call["prompt"]
+        assert "русск" in (call["system_prompt"] or "").lower()
+        assert "Что ты видишь?" in call["prompt"]
+        assert "Я вижу флаг." in call["prompt"]
+        assert "What do you see?" not in call["prompt"]
 
         # no new events -> no LLM call
         assert mem.summarize(llm, now=now + 10) is None
@@ -108,7 +115,7 @@ def test_summarize_flow(tmp):
             answer_en="A person is sitting indoors.",
             ts=now + 20,
         )
-        llm2 = FakeLLM(reply="Ivan asked about the scene; the robot saw a flag and a person indoors.")
+        llm2 = FakeLLM(reply="Иван спрашивал о сцене; робот увидел флаг и человека в помещении.")
         row3 = mem.summarize(llm2, now=now + 30)
         assert row3 is not None
         assert len(llm2.calls) == 1
