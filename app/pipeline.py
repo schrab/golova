@@ -904,7 +904,7 @@ class MicRecorder:
                 if wd_ticks % 5 == 0:
                     # health heartbeat (unconditional: cheap, post-mortem gold)
                     print(
-                        "[audio] mic_health listening=%s qsize=%d drops=%d orphans=%d rate=%d/s chunk_age=%.2fs"
+                        "[audio] mic_health listening=%s qsize=%d drops=%d orphans=%d rate=%d/s chunk_age=%.2fs vad_floor=%.5f"
                         % (
                             self.listening.is_set(),
                             self.audio_q.qsize(),
@@ -912,6 +912,7 @@ class MicRecorder:
                             orphans,
                             chunk_rate,
                             time.monotonic() - (getattr(self, "_last_chunk_ts", None) or time.monotonic()),
+                            getattr(self, "_vad_noise_floor", 0.0),
                         ),
                         flush=True,
                     )
@@ -926,15 +927,26 @@ class MicRecorder:
                 if started is not None and (now - started) < 8.0:
                     continue
                 stall = now - last
-                # silent-stream check: the reader keeps a rolling max chunk
-                # rms; an orphaned stream never exceeds LSB dither (~3e-5)
-                # while real INMP441 ambient is >=9e-5 with speech >> 1e-3.
-                silent_max = getattr(self, "_rms_window_max", 0.0)
-                healthy_signal = silent_max >= 4e-5
+                # Silent-stream check. ALSA (default): only a stream of exact
+                # zeros is dead (real ambient always has nonzero LSBs; a quiet
+                # room sits at ~4e-5 pre-gain, which is NOT dead -- a fixed rms
+                # threshold here false-fired every ~10 s and caused a restart
+                # loop + VAD deafness, live Dec 25 2026). The PipeWire backend
+                # keeps the dither check via the reader's last-signal timestamp
+                # (never the 5 s rms log window, which resets).
+                alsa_backend = getattr(self, "_capture_48k_stereo", False)
+                if alsa_backend:
+                    silent = (now - getattr(self, "_last_nonzero_ts", now)) >= 10.0
+                    silent_max = 0.0
+                else:
+                    silent = (now - getattr(self, "_last_signal_ts", now)) >= 10.0
+                    silent_max = getattr(self, "_rms_window_max", 0.0)
+                healthy_signal = not silent
                 if stall < 5.0 and healthy_signal:
                     continue
                 self._last_chunk_ts = now  # avoid restart storms
-                self._rms_window_max = 4e-5
+                self._last_nonzero_ts = now
+                self._last_signal_ts = now
                 kind = "no-data" if stall >= 5.0 else "silent-stream"
                 audio_debug(f"mic stall ({kind}) stall={stall:.1f}s rms10s_max={silent_max:.6f}; restarting capture")
                 self.console.print(f"  [yellow]mic stalled {stall:.0f}s; restarting capture[/yellow]")
@@ -1078,6 +1090,7 @@ class MicRecorder:
     def _reader(self, proc: subprocess.Popen):
         self._last_chunk_ts = time.monotonic()
         self._last_nonzero_ts = time.monotonic()
+        self._last_signal_ts = time.monotonic()
         self._rms_window_max = 0.0
         self._rms_window_ts = time.monotonic()
         alsa_48k = getattr(self, "_capture_48k_stereo", False)
@@ -1152,6 +1165,10 @@ class MicRecorder:
                 if chunk_rms_val > getattr(self, "_rms_window_max", 0.0):
                     self._rms_window_max = chunk_rms_val
                 now_r = time.monotonic()
+                if any(raw):
+                    self._last_nonzero_ts = now_r
+                if chunk_rms_val >= 4e-5:
+                    self._last_signal_ts = now_r
                 if now_r - getattr(self, "_rms_window_ts", now_r) >= 5.0:
                     audio_debug(
                         f"mic stream rms5s_max={getattr(self, '_rms_window_max', 0.0):.6f}"
@@ -1278,12 +1295,18 @@ def vad_loop(
         # never treated as silence. With a single 1.5x gate, quiet onsets
         # were blocked ("must speak loud") and sentences split mid-phrase
         # (live Dec 25 2026).
-        # hard cap: even if the tracked floor ratchets up, the gate may
-        # never exceed this (normal-distance speech onsets live at
-        # 0.004-0.006 post-gain; the band-pass keeps rumble out so the
-        # floor should stay far below it anyway)
-        start_gate = min(max(rms_silence_floor, 1.25 * noise_floor), 0.0045)
+        # hard cap: loud transient chunks (e.g. an arecord restart pop) used
+        # to ratchet the tracked floor up to the old 0.0045 cap, which then
+        # blocked normal-distance speech. Clamp the floor to 0.002 so the
+        # start gate never exceeds 0.0025 (normal-distance speech onsets are
+        # ~0.004-0.012 post-gain).
+        noise_floor = min(noise_floor, 0.002)
+        start_gate = min(max(rms_silence_floor, 1.25 * noise_floor), 0.0025)
         effective_floor = rms_silence_floor if is_speaking else start_gate
+        try:
+            mic._vad_noise_floor = noise_floor
+        except Exception:
+            pass
 
         if rms < effective_floor:
             is_speech = False
