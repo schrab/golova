@@ -188,12 +188,59 @@ def test_process_utterance_streaming_ru():
     ], tts.spoken
 
 
+def test_process_utterance_direct_ru():
+    import numpy as np
+    import run_web_vision_chat_audio as chat
+
+    class FakeSTT:
+        def __init__(self):
+            self.calls = []
+
+        def transcribe(self, audio, sample_rate=16000, task=None, language=None):
+            self.calls.append({"task": task, "language": language})
+            return {"text": "Привет, что ты видишь?", "duration": 1.2}
+
+    class FakeCam:
+        def read_live(self):
+            return None
+
+    class FakeLLM:
+        system_prompt = "Ты — любопытная говорящая голова."
+
+        def generate_stream(self, question, system_prompt=None, images_b64=None):
+            yield ("На камере виден стол. ", {})
+            time.sleep(0.01)
+            yield ("На нём стоит чашка.", {})
+
+    stt = FakeSTT()
+    broadcaster = FakeBroadcaster()
+    tts = FakeTTS()
+    answer = chat.process_utterance(
+        np.zeros(1600, dtype=np.float32),
+        stt=stt, llm=FakeLLM(), cam=FakeCam(), broadcaster=broadcaster,
+        ru_mode=True, direct_ru=True, tts=tts, memory=None,
+    )
+    assert stt.calls == [{"task": "transcribe", "language": "ru"}], stt.calls
+    transcript = [m for m in broadcaster.messages if m.get("type") == "transcript"]
+    assert len(transcript) == 1
+    assert transcript[0]["text"] == "Привет, что ты видишь?"
+    assert "translated" not in transcript[0], transcript[0]
+    assert answer == "На камере виден стол. На нём стоит чашка.", answer
+    assert broadcaster.tokens() == ["На камере виден стол.", " На нём стоит чашка."], broadcaster.tokens()
+    done = [m for m in broadcaster.messages if m.get("type") == "done"][-1]
+    assert done["ru"] == answer, done
+    assert done["en"] == "", done
+    assert done["first_ru_time"] is not None, done
+    assert tts.spoken == ["На камере виден стол.", "На нём стоит чашка."], tts.spoken
+
+
 def main():
     tests = [
         test_sentence_stream,
         test_pipeline_overlap_and_order,
         test_translate_fallback_and_shutdown,
         test_process_utterance_streaming_ru,
+        test_process_utterance_direct_ru,
     ]
     for fn in tests:
         t0 = time.perf_counter()

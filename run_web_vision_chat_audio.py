@@ -69,6 +69,7 @@ from app.pipeline import (
 )
 from app.presence import (
     HOST_PERSONA,
+    HOST_PERSONA_RU,
     PresenceLoop,
     RuntimeState,
     learn_context_fact,
@@ -379,6 +380,7 @@ def process_utterance(
     broadcaster,
     console=console,
     ru_mode=False,
+    direct_ru=False,
     tts=None,
     memory=None,
     runtime_state=None,
@@ -398,6 +400,7 @@ def process_utterance(
     Sends done with interrupted: true and partial en/ru when barge-in wins.
     """
     t0 = time.perf_counter()
+    direct = bool(ru_mode and direct_ru)
     sm = state_machine
     tc = turn_control
     if barge_in_event is not None:
@@ -439,15 +442,24 @@ def process_utterance(
     try:
         duration = None
         if ru_mode:
-            # Single STT pass: Whisper's translate task turns Russian speech into
+            # Sandwich mode: Whisper's translate task turns Russian speech into
             # English (shown in the UI/log and sent to the English-only VLM).
-            res = stt.transcribe(_norm_for_stt(audio), sample_rate=SAMPLE_RATE, task="translate")
+            # direct_ru mode (VLM_DIRECT_RU=1): transcribe Russian speech to
+            # Russian text and ask the multilingual VLM in Russian directly
+            # (no CT2 en->ru stage).
+            if direct:
+                res = stt.transcribe(
+                    _norm_for_stt(audio), sample_rate=SAMPLE_RATE,
+                    task="transcribe", language="ru",
+                )
+            else:
+                res = stt.transcribe(_norm_for_stt(audio), sample_rate=SAMPLE_RATE, task="translate")
             en_text = (res.get("text") or "").strip()
             stt_time = time.perf_counter() - t0
             duration = res.get("duration")
-            audio_debug(f"stt(ru) dur={duration} stt_time={stt_time:.2f}s text={en_text!r} error={res.get('error')!r}")
+            audio_debug(f"stt(ru{' direct' if direct else ''}) dur={duration} stt_time={stt_time:.2f}s text={en_text!r} error={res.get('error')!r}")
             if res.get("error"):
-                print(f"STT translate error: {res['error']}")
+                print(f"STT {'transcribe' if direct else 'translate'} error: {res['error']}")
             if not en_text:
                 seg_dur, seg_rms, seg_peak = _segment_stats(audio)
                 print(
@@ -466,18 +478,23 @@ def process_utterance(
                         "stt_time": round(stt_time, 2),
                     })
                 return ""
-            console.print(f'You (ru->en): "{en_text}"')
+            if direct:
+                console.print(f'You (ru): "{en_text}"')
+            else:
+                console.print(f'You (ru->en): "{en_text}"')
             if not is_meaningful(en_text, "ru"):
                 print(f"[filter] dropped short/filler lang=ru text={en_text!r}")
                 return ""
             audio_debug(f"filter keep lang=ru text={en_text!r}")
-            broadcaster.send({
+            transcript_msg = {
                 "type": "transcript",
                 "text": en_text,
-                "translated": True,
                 "stt_time": round(stt_time, 2),
                 "duration": res.get("duration"),
-            })
+            }
+            if not direct:
+                transcript_msg["translated"] = True
+            broadcaster.send(transcript_msg)
             question = en_text
         else:
             res = stt.transcribe(_norm_for_stt(audio), sample_rate=SAMPLE_RATE)
@@ -604,7 +621,7 @@ def process_utterance(
 
             pipeline = StreamingRuPipeline(
                 broadcaster=broadcaster,
-                translate_fn=tr_en2ru_safe,
+                translate_fn=(lambda text: text) if direct else tr_en2ru_safe,
                 tts=tts,
                 console=console,
                 vlm_started=t_vlm,
@@ -650,7 +667,7 @@ def process_utterance(
                     "vlm_time": round(vlm_time, 2),
                     "tokens": len(partial_en.split()),
                     "interrupted": True,
-                    "en": partial_en,
+                    "en": "" if direct else partial_en,
                     "ru": partial_ru if ru_mode else "",
                     "stt_time": round(stt_time, 2),
                 }
@@ -688,7 +705,7 @@ def process_utterance(
                     "vlm_time": round(vlm_time, 2),
                     "tokens": len(partial_en.split()),
                     "interrupted": True,
-                    "en": partial_en,
+                    "en": "" if direct else partial_en,
                     "ru": partial_ru if ru_mode else "",
                     "stt_time": round(stt_time, 2),
                 }
@@ -719,6 +736,9 @@ def process_utterance(
 
             if pipeline is None:
                 broadcaster.send({"type": "token", "text": answer})
+            elif direct:
+                if first_ru_time is not None:
+                    print(f"[stream] first RU sentence at {first_ru_time:.2f}s (direct ru, no translation)")
             else:
                 if answer != en_answer:
                     console.print(f"[dim]RU: {answer}[/dim]")
@@ -766,7 +786,7 @@ def process_utterance(
                     "vlm_time": round(vlm_time, 2),
                     "tokens": len(partial_en.split()),
                     "interrupted": True,
-                    "en": partial_en,
+                    "en": "" if direct else partial_en,
                     "ru": partial_ru if ru_mode else "",
                     "stt_time": round(stt_time, 2),
                 }
@@ -793,7 +813,7 @@ def process_utterance(
             }
             if ru_mode:
                 done_msg.update({
-                    "en": en_answer,
+                    "en": "" if direct else en_answer,
                     "ru": answer,
                     "stt_time": round(stt_time, 2),
                     "translate_time": round(translate_time, 2),
@@ -810,7 +830,7 @@ def process_utterance(
                     event_id = memory.log_event(
                         kind="utterance",
                         speaker_id=str(person_id) if person_id is not None else None,
-                        text_ru="",
+                        text_ru=question if direct else "",
                         text_en=question,
                         answer_ru=answer if ru_mode else "",
                         answer_en=en_answer,
@@ -880,6 +900,9 @@ def main():
 
     assistant_lang = (os.getenv("ASSISTANT_LANG", "en").strip().lower() or "en")
     ru_mode = assistant_lang.startswith("ru")
+    # Direct Russian VLM mode (VLM_DIRECT_RU=1): multilingual VLM (Qwen3-VL-2B)
+    # asked/answered in Russian; 0 = Cosmos + CT2 en->ru sandwich.
+    direct_ru = ru_mode and os.getenv("VLM_DIRECT_RU", "0").strip().lower() in ("1", "true", "yes", "on")
     stt_model = args.model or os.getenv("STT_MODEL") or ("small" if ru_mode else "base.en")
     stt_lang = os.getenv("STT_LANG") or ("ru" if ru_mode else "en")
     stt_device, stt_compute = resolve_stt_config()
@@ -941,11 +964,12 @@ def main():
     warmup_stt(stt)
     if ru_mode:
         t_w = time.perf_counter()
+        warmup_task = "transcribe" if direct_ru else "translate"
         stt.transcribe(
             np.zeros(SAMPLE_RATE // 2, dtype=np.float32),
-            sample_rate=SAMPLE_RATE, task="translate",
+            sample_rate=SAMPLE_RATE, task=warmup_task,
         )
-        console.print(f"[dim]STT translate warmup: {time.perf_counter() - t_w:.1f}s[/dim]")
+        console.print(f"[dim]STT {warmup_task} warmup: {time.perf_counter() - t_w:.1f}s[/dim]")
     silero_model = load_silero(console)
 
     # ── Camera setup ───────────────────────────────────────────
@@ -957,7 +981,7 @@ def main():
     # ── LLM (Cosmos Reason2 VLM) setup ─────────────────────────
     # Curious talking-head persona (<=80 estimated tokens / 320 chars so
     # memory.build_prompt's persona clamp keeps it intact).
-    system_prompt = HOST_PERSONA
+    system_prompt = HOST_PERSONA_RU if direct_ru else HOST_PERSONA
     llm = LLM(
         model="",
         base_url="http://127.0.0.1:8090",
@@ -970,6 +994,10 @@ def main():
     if not llm.load():
         print("LLM connection failed")
         sys.exit(1)
+    print(
+        f"[vlm] mode={'direct_ru' if direct_ru else ('sandwich_ru' if ru_mode else 'en')} model={llm.model}",
+        flush=True,
+    )
 
     pipeline_busy = threading.Event()
     state_machine = PipelineStateMachine(pipeline_busy=pipeline_busy)
@@ -1047,7 +1075,7 @@ def main():
             presence_stop = threading.Event()
             presence = PresenceLoop(
                 cam, face_recognizer, llm, tts, memory, pipeline_busy, runtime_state,
-                presence_stop, mic=mic, ru_mode=ru_mode, console=console,
+                presence_stop, mic=mic, ru_mode=ru_mode, direct_ru=direct_ru, console=console,
                 persona=system_prompt, face_threshold=face_threshold,
                 broadcaster=broadcaster,
                 state_machine=state_machine,
@@ -1097,6 +1125,7 @@ def main():
             "config": {
                 "assistant_lang": assistant_lang,
                 "ru_mode": ru_mode,
+                "direct_ru": direct_ru,
                 "stt_model": stt_model,
                 "stt_lang": stt_lang,
                 "stt_device": stt.device,
@@ -1209,6 +1238,7 @@ def main():
                     broadcaster=broadcaster,
                     console=console,
                     ru_mode=ru_mode,
+                    direct_ru=direct_ru,
                     tts=tts,
                     memory=memory,
                     runtime_state=runtime_state,

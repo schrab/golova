@@ -104,9 +104,50 @@ RETURN_VISIT_HINT = (
     "If you still don't know where you are, you may ask."
 )
 
+
+# ── Direct-Russian mode (VLM_DIRECT_RU=1, e.g. Qwen3-VL-2B) ──────────────
+# Same roles/prompts in Russian: the VLM answers Russian directly and the CT2
+# en->ru stage is skipped. Sandwich mode (VLM_DIRECT_RU=0) stays unchanged.
+HOST_PERSONA_RU = (
+    "Ты — любопытная говорящая голова. Комментируй дружелюбно и уместно — не обсуждай "
+    "тела и внешность. Замечай конкретные детали и легко комментируй их, задавай короткие "
+    "вопросы. Если не уверен, где ты или почему, спроси. Отвечай по-русски, 1–2 короткими "
+    "предложениями, без markdown."
+)
+
+GREETING_VARIANTS_RU = [
+    # look-focused
+    "Посмотри на человека в кадре. Заметь одну конкретную деталь — одежду, аксессуар, "
+    "заметную черту — и легко упомяни её. Затем задай один короткий вопрос о нём.",
+    # space-focused
+    "Посмотри на кадр. Прокомментируй один конкретный предмет рядом с человеком — вещь, "
+    "знак, цвет, что-то на стене — и задай один лёгкий вопрос.",
+    # self-curious
+    "Коротко поздоровайся. Если не знаешь, где ты или зачем ты здесь, спроси об этом "
+    "непринуждённо — один короткий вопрос.",
+]
+
+FOLLOW_UP_TEMPLATE_RU = (
+    "Человек не ответил на твой предыдущий вопрос ({prev}). Задай другой лёгкий вопрос — "
+    "о нём или о чём-то конкретном, что видишь в кадре. Не повторяй предыдущий вопрос."
+)
+
+RETURN_VISIT_HINT_RU = (
+    "Ты помнишь этого человека: {look}{name_part}. Продолжи естественно. "
+    "Если всё ещё не знаешь, где ты, можешь спросить."
+)
+
 _CONTEXT_TRIGGER = re.compile(
     r"\b(this is|you'?re in|you are in|welcome to|it'?s a|it'?s the|"
     r"this place|we'?re in|we are in|here is|here'?s)\b",
+    re.IGNORECASE,
+)
+# Russian equivalents for direct_ru mode ("мы в галерее", "это мастерская", ...).
+_CONTEXT_TRIGGER_RU = re.compile(
+    r"\b(?:мы\s+(?:сейчас\s+)?(?:в|находимся\s+в)|я\s+(?:сейчас\s+)?(?:в|нахожусь\s+в)|"
+    r"это\s+(?:художественная\s+)?(?:галерея|музей|мастерская|студия|выставка|кафе|"
+    r"магазин|офис|квартира|дом|комната|место|зал|клуб|школа|университет|театр|парк|"
+    r"улица|этаж|здание|центр))\b",
     re.IGNORECASE,
 )
 _FACT_FALLBACK_RE = re.compile(
@@ -133,6 +174,15 @@ def _fallback_fact(question: str) -> Optional[str]:
     phrase = " ".join(m.group(1).strip(" ,;:").split())
     if len(phrase) < 4 or not _FACT_PLACE_WORD_RE.search(phrase):
         return None
+    return phrase[0].upper() + phrase[1:] if phrase else None
+
+
+def _fallback_fact_ru(question: str) -> Optional[str]:
+    """Russian fallback for a clear place statement in direct_ru mode."""
+    m = _CONTEXT_TRIGGER_RU.search(question or "")
+    if not m:
+        return None
+    phrase = " ".join(m.group(0).strip(" ,;:").split())
     return phrase[0].upper() + phrase[1:] if phrase else None
 
 
@@ -166,7 +216,7 @@ def extract_context_fact(question: str, answer_en: str, llm) -> Optional[str]:
     first = first.lstrip("-• ").strip().strip('"').strip("'").strip()
     norm = first.strip(".!").strip().lower()
     if not first or norm in ("none", "no", "n/a", "unknown", "no fact", "nothing", "no facts"):
-        return _fallback_fact(question)
+        return _fallback_fact(question) or _fallback_fact_ru(question)
     if len(first) > 200:
         first = first[:199].rstrip() + "…"
     return first
@@ -183,7 +233,7 @@ def learn_context_fact(
     """Post-response facts hook, gated by a context-trigger regex on the transcript."""
     if memory is None or not facts_enabled():
         return None
-    if not _CONTEXT_TRIGGER.search(question or ""):
+    if not (_CONTEXT_TRIGGER.search(question or "") or _CONTEXT_TRIGGER_RU.search(question or "")):
         return None
     try:
         fact = extract_context_fact(question, answer_en, llm)
@@ -420,6 +470,7 @@ class PresenceLoop(threading.Thread):
         *,
         mic=None,
         ru_mode: bool = False,
+        direct_ru: bool = False,
         translator=None,
         console=None,
         persona: Optional[str] = None,
@@ -447,6 +498,7 @@ class PresenceLoop(threading.Thread):
         self.stop_event = stop_event
         self.mic = mic
         self.ru_mode = bool(ru_mode)
+        self.direct_ru = bool(direct_ru)
         self.translator = translator or tr_en2ru_safe
         self.console = console
         self.persona = persona if persona is not None else (getattr(vlm, "system_prompt", "") or "")
@@ -616,7 +668,7 @@ class PresenceLoop(threading.Thread):
         tts_elapsed = 0.0
         spoken = ""
         if response_en:
-            if self.ru_mode:
+            if self.ru_mode and not self.direct_ru:
                 t_tr = time.perf_counter()
                 try:
                     spoken = self.translator(response_en) or response_en
@@ -752,17 +804,24 @@ class PresenceLoop(threading.Thread):
                 except Exception as exc:
                     self._log(f"[presence] prompt build error: {exc}")
 
+            variants = GREETING_VARIANTS_RU if self.direct_ru else GREETING_VARIANTS
+            return_hint = RETURN_VISIT_HINT_RU if self.direct_ru else RETURN_VISIT_HINT
             if person_id is None or is_new:
-                greeting_prompt = random.choice(GREETING_VARIANTS)
+                greeting_prompt = random.choice(variants)
             else:
                 look = ((person or {}).get("look_description") or "").strip().rstrip(".")
                 if look:
                     look = look[:1].lower() + look[1:]
                 name = ((person or {}).get("name") or "").strip()
-                name_part = f", named {name}" if name else ""
-                if not look:
-                    look = "someone you have met before"
-                greeting_prompt = RETURN_VISIT_HINT.format(look=look, name_part=name_part)
+                if self.direct_ru:
+                    name_part = f" (имя: {name})" if name else ""
+                    if not look:
+                        look = "кто-то, кого ты уже встречал"
+                else:
+                    name_part = f", named {name}" if name else ""
+                    if not look:
+                        look = "someone you have met before"
+                greeting_prompt = return_hint.format(look=look, name_part=name_part)
             response_en, spoken, gen_timings = self._generate_and_speak(
                 frame, system_prompt, greeting_prompt, max_tokens=64, temperature=0.7
             )
@@ -831,7 +890,8 @@ class PresenceLoop(threading.Thread):
                     self._log(f"[presence] follow-up prompt build error: {exc}")
 
             previous = _short(last_greeting, max_words=10)
-            prompt = FOLLOW_UP_TEMPLATE.format(prev=f"'{previous}'")
+            template = FOLLOW_UP_TEMPLATE_RU if self.direct_ru else FOLLOW_UP_TEMPLATE
+            prompt = template.format(prev=f"'{previous}'")
             response_en, spoken, gen_timings = self._generate_and_speak(
                 frame, system_prompt, prompt, max_tokens=64, temperature=0.7
             )

@@ -14,6 +14,11 @@ else
   export STT_LANG="${STT_LANG:-en}"
   export ENABLE_TTS="${ENABLE_TTS:-0}"
 fi
+# VLM language mode (ru): direct_ru=1 (default) — the multilingual VLM (Qwen3-VL-2B) is
+# asked in Russian and answers Russian directly (STT transcribe, no CT2 en->ru stage).
+# VLM_DIRECT_RU=0 = classic Cosmos + CT2 en->ru sandwich (pair with
+# scripts/switch_vlm.sh cosmos).
+export VLM_DIRECT_RU="${VLM_DIRECT_RU:-1}"
 export CT2_EN_RU_DIR="${CT2_EN_RU_DIR:-$HOME/models/ct2/opus-mt-en-ru}"
 export MEMORY_DB="${MEMORY_DB:-$HOME/golova-memory.db}"
 export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"

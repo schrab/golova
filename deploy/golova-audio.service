@@ -1,7 +1,7 @@
 [Unit]
 Description=Golova audio vision chat (Russian sandwich + Piper TTS, web UI :8092)
 Documentation=https://github.com/schrab/golova
-After=network-online.target cosmos-llama.service
+After=network-online.target cosmos-llama.service qwen3vl-2b.service
 Wants=network-online.target
 
 [Service]

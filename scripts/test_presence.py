@@ -16,9 +16,13 @@ sys.path.insert(0, str(REPO))
 from app.memory import MemoryStore, estimate_tokens as memory_mod_tokens  # noqa: E402
 from app.presence import (  # noqa: E402
     FOLLOW_UP_TEMPLATE,
+    FOLLOW_UP_TEMPLATE_RU,
     GREETING_VARIANTS,
+    GREETING_VARIANTS_RU,
     HOST_PERSONA,
+    HOST_PERSONA_RU,
     RETURN_VISIT_HINT,
+    RETURN_VISIT_HINT_RU,
     PresenceLoop,
     RuntimeState,
     extract_context_fact,
@@ -594,6 +598,53 @@ def test_return_visit_uses_return_hint(tmp):
         c["mem"].close()
 
 
+def test_direct_ru_presence(tmp):
+    c = make_loop(tmp, "p_direct.db", ru_mode=True)
+    loop, mem, frame, face = c["loop"], c["mem"], c["frame"], c["face"]
+    try:
+        loop.direct_ru = True
+        loop.persona = HOST_PERSONA_RU
+
+        def _boom(text):
+            raise AssertionError("translator must not be called in direct_ru mode")
+
+        loop.translator = _boom
+        loop._handle_face_present(face, frame, 0.0)
+        loop._handle_face_present(face, frame, 3.1)
+        assert loop.triggered
+        loop.join_description_workers(timeout=2.0)
+        calls = c["vlm"].greeting_calls()
+        assert len(calls) == 1
+        assert calls[0]["prompt"] in GREETING_VARIANTS_RU, calls[0]["prompt"]
+        assert "Отвечай по-русски" in calls[0]["system_prompt"], calls[0]["system_prompt"]
+        assert c["tts"].spoken and c["tts"].spoken[0] == c["vlm"].greeting
+        done = [m for m in c["broadcaster"].messages if m.get("type") == "done"][-1]
+        assert done["presence"] == "greeting", done
+        assert done["ru"] == c["tts"].spoken[0], done
+    finally:
+        mem.close()
+
+
+def test_direct_ru_follow_up_uses_russian_template(tmp):
+    clock = FakeClock(9100.0)
+    c = make_loop(tmp, "p_direct_fu.db", ru_mode=True, clock=clock,
+                  silent_timeout_secs=12.0, max_follow_ups=1)
+    loop, mem, frame, face = c["loop"], c["mem"], c["frame"], c["face"]
+    try:
+        loop.direct_ru = True
+        loop.persona = HOST_PERSONA_RU
+        loop.translator = lambda text: (_ for _ in ()).throw(AssertionError("translator called"))
+        trigger_greeting(c, clock)
+        clock.advance(13.0)
+        loop._handle_face_present(face, frame, clock())
+        follow = [m for m in c["vlm"].calls if "не ответил" in m["prompt"]]
+        assert len(follow) == 1, [m["prompt"] for m in c["vlm"].calls]
+        assert FOLLOW_UP_TEMPLATE_RU.split("{prev}")[0].strip()[:20] in follow[0]["prompt"]
+        loop.join_description_workers(timeout=2.0)
+    finally:
+        mem.close()
+
+
 def test_prompt_strings_no_banned_location_words(tmp):
     banned = ("exhibition", "gallery", "museum", "visitor")
     low_persona = HOST_PERSONA.lower()
@@ -606,6 +657,15 @@ def test_prompt_strings_no_banned_location_words(tmp):
         low = s.lower()
         for word in banned:
             assert word not in low, f"banned word {word!r} in prompt string: {s!r}"
+    # Direct-Russian prompt strings: same guards (length clamp + no location words).
+    assert len(HOST_PERSONA_RU) <= 320 and memory_mod_tokens(HOST_PERSONA_RU) <= 80, (
+        len(HOST_PERSONA_RU), memory_mod_tokens(HOST_PERSONA_RU))
+    ru_banned = ("выставк", "галере", "музе", "посетител")
+    ru_strings = [HOST_PERSONA_RU, FOLLOW_UP_TEMPLATE_RU, RETURN_VISIT_HINT_RU, *GREETING_VARIANTS_RU]
+    for s in ru_strings:
+        low = s.lower()
+        for word in ru_banned:
+            assert word not in low, f"banned ru word {word!r} in prompt string: {s!r}"
     class CaptureLLM:
         def __init__(self):
             self.prompts = []
@@ -835,6 +895,8 @@ def main():
         test_greeting_variant_rotation_new_person,
         test_return_visit_uses_return_hint,
         test_prompt_strings_no_banned_location_words,
+        test_direct_ru_presence,
+        test_direct_ru_follow_up_uses_russian_template,
         test_face_cosine_0485_matches_existing,
         test_speech_active_blocks_trigger_and_followup,
         test_small_face_greets_without_match_or_enroll,

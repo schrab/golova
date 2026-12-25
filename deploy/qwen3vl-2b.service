@@ -1,0 +1,17 @@
+[Unit]
+Description=Qwen3-VL-2B-Instruct GGUF (llama-cpp-turboquant) - multimodal, 4096 ctx
+After=network.target
+
+[Service]
+Type=simple
+User=enochroot
+WorkingDirectory=/home/enochroot/models/Qwen3-VL-2B-GGUF
+Environment=LD_LIBRARY_PATH=/opt/jetson-gemma4-assistant/bin-turboquant:/usr/local/cuda-13.2/targets/sbsa-linux/lib
+# Default image tokens (no --image-min-tokens): fastest TTFT (~0.8s); add
+# --image-min-tokens 1024 for grounding-heavy use (+~2s TTFT).
+ExecStart=/opt/jetson-gemma4-assistant/bin-turboquant/llama-server -m /home/enochroot/models/Qwen3-VL-2B-GGUF/Qwen3VL-2B-Instruct-Q4_K_M.gguf --mmproj /home/enochroot/models/Qwen3-VL-2B-GGUF/mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf --host 0.0.0.0 --port 8090 -ngl 999 -c 4096 -np 1 --jinja --cache-ram 0 --no-cache-prompt --no-cache-idle-slots
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
