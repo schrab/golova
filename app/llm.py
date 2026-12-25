@@ -17,6 +17,7 @@
 
 import httpx
 import json
+import os
 from typing import Optional, Iterator, Dict, Any
 
 
@@ -128,10 +129,20 @@ class LLM:
     def _stream_openai(self, messages, max_tokens, temperature) -> Iterator[tuple]:
         try:
             with httpx.Client(timeout=self.timeout) as client:
-                with client.stream("POST", f"{self.base_url}/v1/chat/completions", json={
+                body = {
                     "model": self.model, "messages": messages, "stream": True,
                     "max_tokens": max_tokens, "temperature": temperature,
-                }) as r:
+                }
+                # Qwen3-VL-2B can fall into repetition loops ("...снимок экрана.
+                # Это не кадр видеозаписи, а снимок экрана." xN): a llama.cpp
+                # repeat_penalty keeps it from re-emitting the same sentence.
+                try:
+                    rp = float(os.getenv("VLM_REPEAT_PENALTY", "1.15"))
+                except ValueError:
+                    rp = 1.15
+                if rp > 1.0:
+                    body["repeat_penalty"] = rp
+                with client.stream("POST", f"{self.base_url}/v1/chat/completions", json=body) as r:
                     if r.status_code != 200:
                         err = r.read().decode(errors="replace")[:300]
                         print(f"\n  [LLM error {r.status_code}] {err}")

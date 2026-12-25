@@ -83,7 +83,7 @@ def main():
             kwargs = {
                 "language": req.get("language") or "ru",
                 "beam_size": int(req.get("beam_size") or 1),
-                "no_speech_threshold": 0.1,
+                "no_speech_threshold": 0.6,
                 "log_prob_threshold": -1.0,
             }
             if req.get("task"):

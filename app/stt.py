@@ -274,7 +274,7 @@ class STT:
             kwargs = dict(
                 language=language or self.language,
                 beam_size=self.beam_size,
-                no_speech_threshold=0.1, log_prob_threshold=-1.0,
+                no_speech_threshold=float(os.getenv('STT_NO_SPEECH_THRESHOLD', '0.6')), log_prob_threshold=-1.0,
             )
             if task:
                 kwargs["task"] = task
