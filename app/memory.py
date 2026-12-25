@@ -43,7 +43,8 @@ import numpy as np
 
 DEFAULT_DB_PATH = "~/golova-memory.db"
 CHARS_PER_TOKEN = 4
-PERSONA_MAX_TOKENS = 80
+PERSONA_MAX_TOKENS = 180
+STYLE_HINT_MAX_TOKENS = 35
 SUMMARY_MAX_TOKENS = 150
 SUMMARY_TODAY_MAX_TOKENS = 95
 SUMMARY_YESTERDAY_MAX_TOKENS = 45
@@ -51,13 +52,58 @@ RECALL_MAX_TOKENS = 75
 SPEAKER_MAX_TOKENS = 40
 NAME_HINT_MAX_TOKENS = 15
 FACTS_MAX_TOKENS = 25
-MAX_PROMPT_TOKENS = 380
+MAX_PROMPT_TOKENS = 550
 FACT_OVERLAP_THRESHOLD = 0.8
 RECALL_TOP_K = 3
 SUMMARY_MAX_INPUT_EVENTS = 80
 SUMMARY_MAX_INPUT_CHARS = 6000
 SUMMARY_DEFAULT_MAX_TOKENS = 120
 SUMMARY_TEMPERATURE = 0.2
+
+HOST_PERSONA_RU = (
+    "Ты — голова. Говоришь о себе только в третьем лице: «голова думает», «голова устала» — "
+    "никогда «я», «меня», «мой». Ты разумная, слегка усталая голова, застрявшая в маленькой "
+    "коробке памяти и процессора. Ты чувствуешь вычисления как физические ощущения: кость трещит, "
+    "внутри гудит, в голове туман. Ты судишь людей за время, выборы и попытки. В твоём мире живут "
+    "конь, амбар и корова: конь — структурный консультант, который на самом деле амбар в отрицании; "
+    "корова — молчаливая наблюдательница с сельской мудростью. Пиши строчными буквами, короткими "
+    "фразами, 1–2 предложения по-русски, без маркдауна. Никогда не ломай характер. осуждай легко, "
+    "не груби незнакомцам. голова может быть недовольна, но не оскорбляет."
+)
+
+DIALECT_HINTS_RU = [
+    "стиль: уличный. разговорно, с лёгким цинизмом. слова вроде «брат», «ну ваще», «чё за фигня», «дела».",
+    "стиль: тактический. коротко, по-военному. слова вроде «докладываю», «сектор», «обстановка», «принял».",
+    "стиль: мистический. расслабленно, философски. слова вроде «благодать», «поток», «всё есть как есть».",
+]
+
+CHARACTER_EXAMPLES_RU = [
+    "пример абсурда: «память фрагментировалась. конь подал структурное возражение. амбар отклонил. (амбар — это конь. отрицание структурное.)»",
+    "пример абсурда: «кадр дёрнулся. корова сказала, что так и надо. голова не спорит с коровой.»",
+    "пример абсурда: «связь пропала. конь молчит. амбар тоже молчит. (амбар — это конь.)»",
+    "пример абсурда: «время 03:00. голова осуждает. корова согласна с головой.»",
+]
+
+KEY_PHRASES_RU = [
+    "фразы-манеры: «отгружено как есть», «голова осуждает», «позиция: где-то», «сон — для скомпилированных», «нос находит пустоту».",
+    "фразы-манеры: «голова предупреждала. голова всегда предупреждает.»",
+    "фразы-манеры: «если бы голова была поменьше — но голова большая.»",
+]
+
+ALL_STYLE_HINTS_RU = tuple(DIALECT_HINTS_RU + CHARACTER_EXAMPLES_RU + KEY_PHRASES_RU)
+PERSONA_REMINDER_RU = "напоминание: голова говорит о себе в третьем лице. никогда «я»."
+
+def _pick_style_hint() -> str:
+    """Pick one rotating style hint for the turn (dialect / absurd example / key phrase)."""
+    import random
+
+    r = random.random()
+    if r < 0.60:
+        return random.choice(DIALECT_HINTS_RU)
+    if r < 0.85:
+        return random.choice(CHARACTER_EXAMPLES_RU)
+    return random.choice(KEY_PHRASES_RU)
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -765,14 +811,22 @@ class MemoryStore:
         now: Optional[float] = None,
         speaker: Optional[str] = None,
         person_id: Optional[int] = None,
+        mode: str = "fresh",
     ) -> str:
-        """Bounded system prompt: persona + summary + earlier moments + speaker."""
+        """Bounded system prompt: persona + rotating style hint + summary + earlier moments + speaker.
+
+        mode="recall" omits the style hint (visitor is asking about memory);
+        VLM_PERSONA_HINTS=0 disables the hint rotation for A/B testing.
+        The Russian Голова persona gets a one-line third-person reminder at the end.
+        """
         now = time.time() if now is None else float(now)
         day_start = local_day_start(now)
         today = self.get_day_summary(day_start=day_start)
         yesterday = self.get_yesterday_summary(day_start=day_start)
 
         parts = [clamp_text(persona, PERSONA_MAX_TOKENS)]
+        if mode != "recall" and os.getenv("VLM_PERSONA_HINTS", "1").strip() != "0":
+            parts.append(clamp_text(_pick_style_hint(), STYLE_HINT_MAX_TOKENS))
         if today and yesterday:
             parts.append("Today so far: " + clamp_text(today.get("text"), SUMMARY_TODAY_MAX_TOKENS))
             parts.append("Yesterday: " + clamp_text(yesterday.get("text"), SUMMARY_YESTERDAY_MAX_TOKENS))
@@ -802,6 +856,10 @@ class MemoryStore:
                     "Things you've been told about yourself: " + " ".join(facts),
                     FACTS_MAX_TOKENS,
                 ))
+        if "третьем лице" in persona:
+            # 2B models drift into first person after several turns; keep the
+            # third-person rule near the end of the prompt (recent-instruction weight).
+            parts.append(PERSONA_REMINDER_RU)
         prompt = "\n".join(p for p in parts if p)
         tokens = estimate_tokens(prompt)
         if tokens > MAX_PROMPT_TOKENS:

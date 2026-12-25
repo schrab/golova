@@ -43,7 +43,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from app.memory import facts_enabled
+from app.memory import HOST_PERSONA_RU, facts_enabled
 from app.pipeline import PipelineState, audio_debug
 from app.recognition import FACE_MATCH_THRESHOLD, MATCH_MIN_FACE_WIDTH_RATIO
 from app.translate import tr_en2ru_safe
@@ -106,14 +106,9 @@ RETURN_VISIT_HINT = (
 
 
 # ── Direct-Russian mode (VLM_DIRECT_RU=1, e.g. Qwen3-VL-2B) ──────────────
-# Same roles/prompts in Russian: the VLM answers Russian directly and the CT2
-# en->ru stage is skipped. Sandwich mode (VLM_DIRECT_RU=0) stays unchanged.
-HOST_PERSONA_RU = (
-    "Ты — любопытная говорящая голова. Комментируй дружелюбно и уместно — не обсуждай "
-    "тела и внешность. Замечай конкретные детали и легко комментируй их, задавай короткие "
-    "вопросы. Если не уверен, где ты или почему, спроси. Отвечай по-русски, 1–2 короткими "
-    "предложениями, без markdown."
-)
+# HOST_PERSONA_RU (Голова persona) is defined in app.memory and imported above;
+# rotating dialect/example/phrase hints are injected by MemoryStore.build_prompt.
+# Sandwich mode (VLM_DIRECT_RU=0) keeps HOST_PERSONA (English) unchanged.
 
 GREETING_VARIANTS_RU = [
     # look-focused
@@ -848,7 +843,9 @@ class PresenceLoop(threading.Thread):
             system_prompt = self.persona or ""
             if self.memory is not None and person_id is not None:
                 try:
-                    system_prompt = self.memory.build_prompt(system_prompt, person_id=person_id)
+                    system_prompt = self.memory.build_prompt(
+                        system_prompt, person_id=person_id, mode="returning"
+                    )
                 except Exception as exc:
                     self._log(f"[presence] prompt build error: {exc}")
 
@@ -933,7 +930,9 @@ class PresenceLoop(threading.Thread):
             system_prompt = self.persona or ""
             if self.memory is not None and person_id is not None:
                 try:
-                    system_prompt = self.memory.build_prompt(system_prompt, person_id=person_id)
+                    system_prompt = self.memory.build_prompt(
+                        system_prompt, person_id=person_id, mode="returning"
+                    )
                 except Exception as exc:
                     self._log(f"[presence] follow-up prompt build error: {exc}")
 

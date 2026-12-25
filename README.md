@@ -448,7 +448,7 @@ Measured Dec 25 2026 on the Jetson with the full golova stack running (same dayl
 
 - **Qwen3-VL-4B was evaluated and rejected**: Q4_K_M (2.5 GB) is rejected by this llama.cpp build ("tensor not within file bounds", file sha256 verified) and would leave ~370 MB free; Q3_K_M + mmproj-Q8_0 fits at 788 MB idle / 652 MB after inference (at the 800 MiB gate, no headroom) and ran ~13.5 tok/s decode — half of Cosmos. Qwen3-VL-2B is lighter than Cosmos and faster.
 - **Model files:** `~/models/Qwen3-VL-2B-GGUF/Qwen3VL-2B-Instruct-Q4_K_M.gguf` (1.11 GB) + `mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf` (0.45 GB), from `Qwen/Qwen3-VL-2B-Instruct-GGUF`. Unit: `deploy/qwen3vl-2b.service` (llama-server `-c 4096 -ngl 999 -np 1 --jinja --cache-ram 0 --no-cache-prompt --no-cache-idle-slots`; no `--image-min-tokens`: default image tokens gave the fastest TTFT; add `--image-min-tokens 1024` for grounding-heavy use at +~2 s TTFT).
-- **Direct Russian mode (`VLM_DIRECT_RU=1`):** STT `task=transcribe` (language ru) → Russian transcript → VLM with Russian persona (`HOST_PERSONA_RU`) and Russian greeting/follow-up prompts → Russian answer split into sentences by `StreamingRuPipeline` with an identity translate_fn → WS tokens + Piper TTS; `done` has `ru` and `en: ""`. Russian context-fact triggers (`мы в …`, `это галерея …`) added. Name regex already supported «меня зовут».
+- **Direct Russian mode (`VLM_DIRECT_RU=1`):** STT `task=transcribe` (language ru) → Russian transcript → VLM with the Russian **Голова** persona (`HOST_PERSONA_RU` in `app/memory.py`: third-person self-reference «голова думает», weary judgmental tone, physical computation sensations, barnyard cast конь/амбар/корова) plus one rotating style hint per turn (street / tactical / mystic dialect, absurd example, or key phrase; `VLM_PERSONA_HINTS=0` disables rotation) → Russian answer split into sentences by `StreamingRuPipeline` with an identity translate_fn → WS tokens + Piper TTS; `done` has `ru` and `en: ""`. Russian context-fact triggers (`мы в …`, `это галерея …`) added. Name regex already supported «меня зовут».
 - **Repeat-loop guard (`VLM_REPEAT_PENALTY`=1.15):** passed as `repeat_penalty` on VLM chat completions in `app/llm.py` (0 disables); stops Qwen3-VL-2B sentence repetition loops (verified llama.cpp accepts the field).
 - **Switch/revert:** `bash scripts/switch_vlm.sh cosmos` stops/disables `qwen3vl-2b`, enables/starts `cosmos-llama`, writes `/etc/systemd/system/golova-audio.service.d/vlm.conf` with `VLM_DIRECT_RU=0` and restarts `golova-audio`; `bash scripts/switch_vlm.sh qwen` does the reverse (`VLM_DIRECT_RU=1`). Both directions verified live (log lines `[vlm] mode=direct_ru model=Qwen3VL-2B-Instruct-Q4_K_M.gguf` / `[vlm] mode=sandwich_ru model=Cosmos-Reason2-2B-Q4_K_M.gguf`). Cosmos unit is left unchanged for the revert.
 - **Tests:** `scripts/test_streaming.py` (adds `test_process_utterance_direct_ru`), `scripts/test_presence.py` (adds `test_direct_ru_presence`, `test_direct_ru_follow_up_uses_russian_template`, RU prompt guards).
@@ -498,15 +498,14 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   enrolled user scored **0.668** (2.0 s) and **0.575** (1.8 s) against the stored embedding; the 0.6 default
   would have missed the 1.8 s utterance (different speakers ~−0.05). Measured live during-STT available
   memory: **~1.44 GiB (1474 MiB)** while the CUDA worker ran, above the 800 MiB gate.
-- Persona is a curious talking head (≤80 tokens / 320 chars; no location-specific wording) that explicitly says
+- English persona `HOST_PERSONA` (in `app/presence.py`) is a curious talking head (≤80 tokens / 320 chars; no location-specific wording) that explicitly says
   "Keep comments friendly and appropriate — avoid remarks about bodies or appearance" and no longer mentions
   "clothing" (the 30-min soak produced an awkward "shirtless in this room" follow-up). Guard test enforces the
-  clause and the banned-word list. `build_prompt()` speaker branches: unknown ("Speaking with someone you have not met before."), known
+  clause and the banned-word list.
+- Russian **Голова** persona `HOST_PERSONA_RU` (in `app/memory.py`, 709 chars / 177 estimated tokens ≤ `PERSONA_MAX_TOKENS=180`): sentient, weary, judgmental talking head; third-person self-reference only («голова думает», never «я»); computation felt physically (кость трещит, внутри гудит, в голове туман); barnyard cast конь / амбар / корова; lowercase short Russian sentences; guardrail against rudeness. `build_prompt()` injects one rotating style hint per turn from `DIALECT_HINTS_RU` (60%: street / tactical / mystic), `CHARACTER_EXAMPLES_RU` (25%), or `KEY_PHRASES_RU` (15%), clamped to `STYLE_HINT_MAX_TOKENS=35`; presence greeting/follow-up use `mode="returning"` (hint included), while `mode="recall"` skips the hint; `VLM_PERSONA_HINTS=0` disables hint rotation. `build_prompt()` speaker branches: unknown ("Speaking with someone you have not met before."), known
   unnamed ("Speaking with someone you have met before (met Nx)." + description + name hint if
-  `name_asked < 2`), or named ("Speaking with {name} (met Nx)." + description). Budget is **≤380 tokens**
-  (worst-case measured: unknown 342, known unnamed 349, known + facts 374, named + facts 356). **380 is a ceiling,
-  not a target:** 374 leaves just 6 tokens of margin and the 4-chars/token estimate has ~5% error — re-measure
-  before adding another prompt line.
+  `name_asked < 2`), or named ("Speaking with {name} (met Nx)." + description). Budget is **≤550 tokens**
+  (see `docs/Web-Vision-Chat-Documentation.md` for measured worst cases: up to 495 tokens; Russian persona+hint saturated 512/550).
 - CLI: `python3 -m app.memory --persons [--unnamed]`, `--purge --unnamed --yes` deletes only NULL-name
   persons and events whose `speaker_id` references them (does not touch facts); `--facts`, `--facts-add "..."`,
   `--facts-purge --yes`, `--purge --yes` (all memory incl. facts), `--merge-person KEEP DROP --yes` (fills only NULL fields on KEEP, moves events to KEEP, deletes DROP, writes KEEP/PRE-MERGE backup `<db>.pre-merge.bak` first); `--clear-voice ID ...` clears voice embedding(s) so they re-enroll on the current mic (writes `<db>.pre-clear-voice.bak` first); `--clear-face ID ...` clears face embedding(s) so the person can be re-enrolled fresh on the current camera (writes `<db>.pre-clear-face.bak` first). Face-size gate: `pick_best` requires bbox width ≥ `MIN_FACE_WIDTH_RATIO` 0.15; low-confidence matches (<0.5) log for review; presence/follow-up skip while `MicRecorder.speech_active` is set (`[presence] skipped: vad_speaking …` under `AUDIO_DEBUG=1`).
@@ -528,7 +527,7 @@ utterance, optional `speaker_id`), `summaries` (rolling daily summary in Russian
 the VLM with `max_tokens=120`, `temperature=0.2`; written directly in Russian with no CT2 translation), and `persons` (A2: name, look_description,
 face_embedding, voice_embedding, first_seen, last_seen, encounter_count, name_asked; legacy unused
 persons table is dropped/recreated on init), plus `facts` (id, text, source_event_id, first_seen,
-last_confirmed). Each question gets a bounded system prompt (≤380 tokens): persona + today's/yesterday's
+last_confirmed). Each question gets a bounded system prompt (≤550 tokens): persona + one rotating style hint (skipped for `mode="recall"` / `VLM_PERSONA_HINTS=0`) + today's/yesterday's
 summary + up to 3 earlier events + speaker context + up to 3 facts (≤25 tokens, when FACTS_ENABLED=1); raw
 history is never replayed. WAL is bounded with `wal_autocheckpoint=1000`, `journal_size_limit=4 MB`, and
 `PRAGMA wal_checkpoint(TRUNCATE)` on startup, `close()`, and each hourly summary tick (live WAL 222 KB → 0 B

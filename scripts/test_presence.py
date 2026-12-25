@@ -13,7 +13,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from app.memory import MemoryStore, estimate_tokens as memory_mod_tokens  # noqa: E402
+from app.memory import MemoryStore, PERSONA_MAX_TOKENS, estimate_tokens as memory_mod_tokens  # noqa: E402
 from app.presence import (  # noqa: E402
     FOLLOW_UP_TEMPLATE,
     FOLLOW_UP_TEMPLATE_RU,
@@ -616,7 +616,7 @@ def test_direct_ru_presence(tmp):
         calls = c["vlm"].greeting_calls()
         assert len(calls) == 1
         assert calls[0]["prompt"] in GREETING_VARIANTS_RU, calls[0]["prompt"]
-        assert "Отвечай по-русски" in calls[0]["system_prompt"], calls[0]["system_prompt"]
+        assert HOST_PERSONA_RU in calls[0]["system_prompt"], calls[0]["system_prompt"]
         assert c["tts"].spoken and c["tts"].spoken[0] == c["vlm"].greeting
         done = [m for m in c["broadcaster"].messages if m.get("type") == "done"][-1]
         assert done["presence"] == "greeting", done
@@ -658,7 +658,7 @@ def test_prompt_strings_no_banned_location_words(tmp):
         for word in banned:
             assert word not in low, f"banned word {word!r} in prompt string: {s!r}"
     # Direct-Russian prompt strings: same guards (length clamp + no location words).
-    assert len(HOST_PERSONA_RU) <= 320 and memory_mod_tokens(HOST_PERSONA_RU) <= 80, (
+    assert len(HOST_PERSONA_RU) <= PERSONA_MAX_TOKENS * 4 and memory_mod_tokens(HOST_PERSONA_RU) <= PERSONA_MAX_TOKENS, (
         len(HOST_PERSONA_RU), memory_mod_tokens(HOST_PERSONA_RU))
     ru_banned = ("выставк", "галере", "музе", "посетител")
     ru_strings = [HOST_PERSONA_RU, FOLLOW_UP_TEMPLATE_RU, RETURN_VISIT_HINT_RU, *GREETING_VARIANTS_RU]

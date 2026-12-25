@@ -18,13 +18,20 @@ DUMMY_AUDIO = np.zeros(1600, dtype=np.float32)
 import app.memory as memory_mod
 from app.presence import extract_context_fact, learn_context_fact
 from app.memory import (
+    CHARACTER_EXAMPLES_RU,
+    DIALECT_HINTS_RU,
+    HOST_PERSONA_RU,
+    KEY_PHRASES_RU,
     MemoryStore,
     SummaryWorker,
     _deserialize_embedding,
+    _pick_style_hint,
     _serialize_embedding,
     estimate_tokens,
     local_day_start,
 )
+
+ALL_STYLE_HINTS_RU = DIALECT_HINTS_RU + CHARACTER_EXAMPLES_RU + KEY_PHRASES_RU
 
 
 class FakeLLM:
@@ -195,8 +202,7 @@ def test_worst_case_prompt_budget(tmp):
         )
     prompt = mem.build_prompt(("p " * 5000), now=today0 + 60, speaker=("speaker " * 50))
     tokens = estimate_tokens(prompt)
-    assert tokens <= 380, f"{tokens} tokens > 380 (380 is the ceiling, not a target; current worst case is 374 with 6 tok margin; re-measure before adding prompt lines)"
-    assert tokens <= memory_mod.MAX_PROMPT_TOKENS
+    assert tokens <= memory_mod.MAX_PROMPT_TOKENS, f"{tokens} tokens > {memory_mod.MAX_PROMPT_TOKENS}; re-measure before adding prompt lines"
 
     # Worst case with a known but unnamed person (speaker line + look + name hint).
     pid = mem.create_person(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), first_seen=now)
@@ -205,8 +211,7 @@ def test_worst_case_prompt_budget(tmp):
     assert "someone you have met before" in prompt_known
     assert "ask casually" in prompt_known
     tokens_known = estimate_tokens(prompt_known)
-    assert tokens_known <= 380, f"{tokens_known} tokens > 380 (known unnamed; 380 is the ceiling; current worst case is 374, 6 tok margin)"
-    assert tokens_known <= memory_mod.MAX_PROMPT_TOKENS
+    assert tokens_known <= memory_mod.MAX_PROMPT_TOKENS, f"{tokens_known} tokens > {memory_mod.MAX_PROMPT_TOKENS} (known unnamed)"
 
     # Full worst case: known unnamed person + 3 long facts + summaries + recall.
     mem.add_fact("this place is an art space with several rooms and a long hallway near the river bridge")
@@ -215,13 +220,12 @@ def test_worst_case_prompt_budget(tmp):
     prompt_facts = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
     assert "Things you've been told about yourself:" in prompt_facts
     tokens_facts = estimate_tokens(prompt_facts)
-    assert tokens_facts <= 380, f"{tokens_facts} tokens > 380 (known + facts; 380 is the ceiling; current worst case is 374, 6 tok margin; re-measure before adding prompt lines)"
-    assert tokens_facts <= memory_mod.MAX_PROMPT_TOKENS
+    assert tokens_facts <= memory_mod.MAX_PROMPT_TOKENS, f"{tokens_facts} tokens > {memory_mod.MAX_PROMPT_TOKENS} (known + facts)"
     # Named variant with facts also stays inside the cap.
     mem.update_person_name(pid, "Alexander")
     prompt_named = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
     tokens_named = estimate_tokens(prompt_named)
-    assert tokens_named <= 380, f"{tokens_named} tokens > 380 (named + facts; 380 is the ceiling; current worst case is 374, 6 tok margin)"
+    assert tokens_named <= memory_mod.MAX_PROMPT_TOKENS, f"{tokens_named} tokens > {memory_mod.MAX_PROMPT_TOKENS} (named + facts)"
     print(f"  prompt budget worst-case: unknown={tokens}, known_unnamed={tokens_known}, known_facts={tokens_facts}, named_facts={tokens_named}", flush=True)
     mem.close()
 
@@ -244,6 +248,131 @@ def test_prompt_over_budget_clamps(tmp):
         assert "prompt over budget" in buf.getvalue()
     finally:
         memory_mod.MAX_PROMPT_TOKENS = old_limit
+        mem.close()
+
+
+def test_persona_contains_third_person_rule(_tmp=None):
+    assert "третьем лице" in HOST_PERSONA_RU
+    assert "голова" in HOST_PERSONA_RU
+    assert "голова думает" in HOST_PERSONA_RU and "никогда «я»" in HOST_PERSONA_RU
+
+
+def test_persona_no_place_words(_tmp=None):
+    import re
+    assert not re.search(r"галере|музе|выставк|gallery|museum|exhibition", HOST_PERSONA_RU, re.IGNORECASE)
+
+
+def test_persona_mentions_barnyard_cast(_tmp=None):
+    low = HOST_PERSONA_RU.lower()
+    for word in ("конь", "амбар", "корова"):
+        assert word in low, word
+
+
+def test_dialect_hints_count(_tmp=None):
+    assert len(DIALECT_HINTS_RU) == 3
+
+
+def test_dialect_hint_selected_from_pools(_tmp=None):
+    import random
+    state = random.getstate()
+    random.seed(12345)
+    try:
+        picks = [_pick_style_hint() for _ in range(200)]
+    finally:
+        random.setstate(state)
+    n_dialect = sum(1 for p in picks if p in DIALECT_HINTS_RU)
+    n_char = sum(1 for p in picks if p in CHARACTER_EXAMPLES_RU)
+    n_phrase = sum(1 for p in picks if p in KEY_PHRASES_RU)
+    assert n_dialect + n_char + n_phrase == 200
+    assert 105 <= n_dialect <= 135, (n_dialect, n_char, n_phrase)
+    assert 35 <= n_char <= 65, (n_dialect, n_char, n_phrase)
+    assert 15 <= n_phrase <= 45, (n_dialect, n_char, n_phrase)
+
+
+def test_build_prompt_contains_one_style_hint(tmp):
+    db = os.path.join(tmp, "m_hint.db")
+    mem = MemoryStore(db)
+    old = os.environ.get("VLM_PERSONA_HINTS")
+    os.environ["VLM_PERSONA_HINTS"] = "1"
+    try:
+        for _ in range(20):
+            prompt = mem.build_prompt(HOST_PERSONA_RU, mode="fresh")
+            assert HOST_PERSONA_RU in prompt
+            hits = [h for h in ALL_STYLE_HINTS_RU if h in prompt]
+            assert len(hits) == 1, hits
+            assert "напоминание: голова говорит о себе в третьем лице" in prompt
+    finally:
+        if old is None:
+            os.environ.pop("VLM_PERSONA_HINTS", None)
+        else:
+            os.environ["VLM_PERSONA_HINTS"] = old
+        mem.close()
+
+
+def test_build_prompt_recall_omits_style_hint(tmp):
+    db = os.path.join(tmp, "m_recall.db")
+    mem = MemoryStore(db)
+    try:
+        prompt = mem.build_prompt(HOST_PERSONA_RU, mode="recall")
+        assert HOST_PERSONA_RU in prompt
+        assert not any(h in prompt for h in ALL_STYLE_HINTS_RU)
+    finally:
+        mem.close()
+
+
+def test_prompt_budget_with_persona_and_hint(tmp):
+    db = os.path.join(tmp, "m_budget_persona.db")
+    mem = MemoryStore(db)
+    now = time.time()
+    today0 = local_day_start(now)
+    yesterday0 = today0 - 86400
+    old = os.environ.get("VLM_PERSONA_HINTS")
+    os.environ["VLM_PERSONA_HINTS"] = "1"
+    try:
+        mem.save_summary(yesterday0, today0 - 60, "day", "вчера " * 5000)
+        mem.save_summary(today0, today0 + 30, "day", "сегодня " * 5000)
+        for i in range(5):
+            mem.log_event(
+                text_ru=("вопрос " * 100) + str(i),
+                text_en=("question " * 100) + str(i),
+                answer_ru=("ответ " * 100) + str(i),
+                answer_en=("answer " * 100) + str(i),
+                ts=yesterday0 + 3600 * (i + 1),
+            )
+        pid = mem.create_person(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), first_seen=now)
+        mem.update_person_look_description(pid, "высокий человек в тёмном пальто с красной кружкой у двери")
+        mem.add_fact("это художественное пространство с несколькими комнатами и длинным коридором у реки")
+        mem.add_fact("сюда приходят смотреть картины и говорить о местной истории и культуре")
+        mem.add_fact("хозяин находится в старом городе у реки и центральной площади")
+        prompt = mem.build_prompt(HOST_PERSONA_RU, now=today0 + 60, person_id=pid, mode="fresh")
+        tokens = estimate_tokens(prompt)
+        assert prompt.startswith(HOST_PERSONA_RU)
+        assert any(h in prompt for h in ALL_STYLE_HINTS_RU)
+        assert tokens <= memory_mod.MAX_PROMPT_TOKENS, (
+            tokens, memory_mod.MAX_PROMPT_TOKENS)
+        print(f"  persona+hint worst-case prompt: {tokens}/{memory_mod.MAX_PROMPT_TOKENS} tokens", flush=True)
+    finally:
+        if old is None:
+            os.environ.pop("VLM_PERSONA_HINTS", None)
+        else:
+            os.environ["VLM_PERSONA_HINTS"] = old
+        mem.close()
+
+
+def test_env_gate_disables_hints(tmp):
+    db = os.path.join(tmp, "m_hint_off.db")
+    mem = MemoryStore(db)
+    old = os.environ.get("VLM_PERSONA_HINTS")
+    os.environ["VLM_PERSONA_HINTS"] = "0"
+    try:
+        prompt = mem.build_prompt(HOST_PERSONA_RU, mode="fresh")
+        assert HOST_PERSONA_RU in prompt
+        assert not any(h in prompt for h in ALL_STYLE_HINTS_RU)
+    finally:
+        if old is None:
+            os.environ.pop("VLM_PERSONA_HINTS", None)
+        else:
+            os.environ["VLM_PERSONA_HINTS"] = old
         mem.close()
 
 
@@ -674,6 +803,8 @@ def test_facts_prompt_injection_and_env_switch(tmp):
     db = os.path.join(tmp, "facts_prompt.db")
     mem = MemoryStore(db)
     old = os.environ.get("FACTS_ENABLED")
+    old_hints = os.environ.get("VLM_PERSONA_HINTS")
+    os.environ["VLM_PERSONA_HINTS"] = "0"
     try:
         base = mem.build_prompt(HOST_PERSONA)
         assert "Things you've been told about yourself:" not in base
@@ -681,7 +812,7 @@ def test_facts_prompt_injection_and_env_switch(tmp):
         with_facts = mem.build_prompt(HOST_PERSONA)
         assert "Things you've been told about yourself:" in with_facts
         assert "This is an art space." in with_facts
-        assert estimate_tokens(with_facts) <= 380
+        assert estimate_tokens(with_facts) <= memory_mod.MAX_PROMPT_TOKENS
         assert with_facts != base
 
         os.environ["FACTS_ENABLED"] = "0"
@@ -699,6 +830,10 @@ def test_facts_prompt_injection_and_env_switch(tmp):
             os.environ.pop("FACTS_ENABLED", None)
         else:
             os.environ["FACTS_ENABLED"] = old
+        if old_hints is None:
+            os.environ.pop("VLM_PERSONA_HINTS", None)
+        else:
+            os.environ["VLM_PERSONA_HINTS"] = old_hints
         mem.close()
 
 
@@ -909,6 +1044,15 @@ def main():
         ("prompt_context_and_budget", test_prompt_context_and_budget),
         ("worst_case_prompt_budget", test_worst_case_prompt_budget),
         ("prompt_over_budget_clamps", test_prompt_over_budget_clamps),
+        ("persona_contains_third_person_rule", test_persona_contains_third_person_rule),
+        ("persona_no_place_words", test_persona_no_place_words),
+        ("persona_mentions_barnyard_cast", test_persona_mentions_barnyard_cast),
+        ("dialect_hints_count", test_dialect_hints_count),
+        ("dialect_hint_selected_from_pools", test_dialect_hint_selected_from_pools),
+        ("build_prompt_contains_one_style_hint", test_build_prompt_contains_one_style_hint),
+        ("build_prompt_recall_omits_style_hint", test_build_prompt_recall_omits_style_hint),
+        ("prompt_budget_with_persona_and_hint", test_prompt_budget_with_persona_and_hint),
+        ("env_gate_disables_hints", test_env_gate_disables_hints),
         ("summary_worker_and_busy", test_summary_worker_and_busy),
         ("process_utterance_logging", test_process_utterance_logging),
         ("process_utterance_without_memory_unchanged", test_process_utterance_without_memory_unchanged),
