@@ -106,9 +106,12 @@ def test_memory():
         mem = MemoryStore(db)
         try:
             mem.log_event(text_en="Smoke question?", answer_en="Smoke answer.")
-            prompt = mem.build_prompt("You are Golova.")
-            assert "Today so far:" in prompt, "summary line missing from prompt"
-            assert "Speaking with someone you have not met before." in prompt, "speaker line missing from prompt"
+            prompt = mem.build_prompt("You are Golova.", mode="recall")
+            assert "Today so far:" in prompt, "summary line missing from recall prompt"
+            assert "Speaking with someone you have not met before." in prompt, "speaker line missing from recall prompt"
+            fresh = mem.build_prompt("You are Golova.", mode="fresh")
+            assert "Собеседник: незнакомец." in fresh, "minimal speaker line missing from fresh prompt"
+            assert "Today so far:" not in fresh, "memory leaked into fresh prompt"
         finally:
             mem.close()
         mem2 = MemoryStore(db)

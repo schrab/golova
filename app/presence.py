@@ -43,7 +43,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from app.memory import HOST_PERSONA_RU, facts_enabled
+from app.memory import HOST_FEW_SHOT_RU, HOST_PERSONA_RU, facts_enabled, few_shot_enabled
 from app.pipeline import PipelineState, audio_debug
 from app.recognition import FACE_MATCH_THRESHOLD, MATCH_MIN_FACE_WIDTH_RATIO
 from app.translate import tr_en2ru_safe
@@ -106,9 +106,10 @@ RETURN_VISIT_HINT = (
 
 
 # ── Direct-Russian mode (VLM_DIRECT_RU=1, e.g. Qwen3-VL-2B) ──────────────
-# HOST_PERSONA_RU (Голова persona) is defined in app.memory and imported above;
-# rotating dialect/example/phrase hints are injected by MemoryStore.build_prompt.
-# Sandwich mode (VLM_DIRECT_RU=0) keeps HOST_PERSONA (English) unchanged.
+# HOST_PERSONA_RU (compact Голова persona) and HOST_FEW_SHOT_RU live in
+# app.memory and are imported above; few-shot examples go through the LLM
+# message list (VLM_FEW_SHOT=0 disables). Sandwich mode (VLM_DIRECT_RU=0)
+# keeps HOST_PERSONA (English) unchanged.
 
 GREETING_VARIANTS_RU = [
     # look-focused
@@ -281,6 +282,7 @@ def _query_vlm(
     frame=None,
     max_tokens: Optional[int] = None,
     temperature: Optional[float] = None,
+    few_shot: Optional[list] = None,
 ) -> str:
     """Call the real LLM.generate_stream or a minimal fake .query(frame, prompt)."""
     if hasattr(vlm, "generate_stream"):
@@ -289,6 +291,8 @@ def _query_vlm(
             kwargs["max_tokens"] = max_tokens
         if temperature is not None:
             kwargs["temperature"] = temperature
+        if few_shot is not None:
+            kwargs["few_shot"] = few_shot
         if frame is not None:
             b64 = frame_to_b64(frame)
             if b64:
@@ -696,6 +700,7 @@ class PresenceLoop(threading.Thread):
                 frame=frame,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                few_shot=HOST_FEW_SHOT_RU if (self.direct_ru and few_shot_enabled()) else None,
             )
             vlm_elapsed = time.perf_counter() - t_gen
             if cancel_ev.is_set():

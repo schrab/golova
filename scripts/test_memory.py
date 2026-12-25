@@ -18,20 +18,16 @@ DUMMY_AUDIO = np.zeros(1600, dtype=np.float32)
 import app.memory as memory_mod
 from app.presence import extract_context_fact, learn_context_fact
 from app.memory import (
-    CHARACTER_EXAMPLES_RU,
-    DIALECT_HINTS_RU,
+    HOST_FEW_SHOT_RU,
     HOST_PERSONA_RU,
-    KEY_PHRASES_RU,
     MemoryStore,
     SummaryWorker,
     _deserialize_embedding,
-    _pick_style_hint,
+    _detect_recall_mode,
     _serialize_embedding,
     estimate_tokens,
     local_day_start,
 )
-
-ALL_STYLE_HINTS_RU = DIALECT_HINTS_RU + CHARACTER_EXAMPLES_RU + KEY_PHRASES_RU
 
 
 class FakeLLM:
@@ -165,7 +161,7 @@ def test_prompt_context_and_budget(tmp):
         ts=today0 + 60,
     )
     persona = "You are Golova, a vision assistant. Answer briefly in English."
-    prompt = mem.build_prompt(persona, now=today0 + 120, speaker=None)
+    prompt = mem.build_prompt(persona, now=today0 + 120, speaker=None, mode="recall")
     assert prompt.startswith(persona)
     assert "Yesterday: Yesterday Ivan asked about the garage camera" in prompt
     # top-3 earlier events only (newest three of the four), no raw today turns
@@ -177,7 +173,7 @@ def test_prompt_context_and_budget(tmp):
 
     # today's summary present: clamped, both today + yesterday kept within budget
     mem.save_summary(today0, today0 + 130, "day", "Today: " + "x" * 3000)
-    prompt2 = mem.build_prompt(persona, now=today0 + 200, speaker="ivan")
+    prompt2 = mem.build_prompt(persona, now=today0 + 200, speaker="ivan", mode="recall")
     assert "Today so far: Today:" in prompt2
     assert "Yesterday:" in prompt2
     assert "Current speaker: ivan." in prompt2
@@ -200,14 +196,14 @@ def test_worst_case_prompt_budget(tmp):
             answer_en=("answer " * 100) + str(i),
             ts=yesterday0 + 3600 * (i + 1),
         )
-    prompt = mem.build_prompt(("p " * 5000), now=today0 + 60, speaker=("speaker " * 50))
+    prompt = mem.build_prompt(("p " * 5000), now=today0 + 60, speaker=("speaker " * 50), mode="recall")
     tokens = estimate_tokens(prompt)
     assert tokens <= memory_mod.MAX_PROMPT_TOKENS, f"{tokens} tokens > {memory_mod.MAX_PROMPT_TOKENS}; re-measure before adding prompt lines"
 
     # Worst case with a known but unnamed person (speaker line + look + name hint).
     pid = mem.create_person(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), first_seen=now)
     mem.update_person_look_description(pid, "a tall person in a dark coat holding a red cup near the door")
-    prompt_known = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
+    prompt_known = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid, mode="recall")
     assert "someone you have met before" in prompt_known
     assert "ask casually" in prompt_known
     tokens_known = estimate_tokens(prompt_known)
@@ -217,13 +213,13 @@ def test_worst_case_prompt_budget(tmp):
     mem.add_fact("this place is an art space with several rooms and a long hallway near the river bridge")
     mem.add_fact("people come here to look at paintings and talk about local history and culture")
     mem.add_fact("the host is located in the old town near the river bridge and the central square")
-    prompt_facts = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
+    prompt_facts = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid, mode="recall")
     assert "Things you've been told about yourself:" in prompt_facts
     tokens_facts = estimate_tokens(prompt_facts)
     assert tokens_facts <= memory_mod.MAX_PROMPT_TOKENS, f"{tokens_facts} tokens > {memory_mod.MAX_PROMPT_TOKENS} (known + facts)"
     # Named variant with facts also stays inside the cap.
     mem.update_person_name(pid, "Alexander")
-    prompt_named = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid)
+    prompt_named = mem.build_prompt(("p " * 5000), now=today0 + 60, person_id=pid, mode="recall")
     tokens_named = estimate_tokens(prompt_named)
     assert tokens_named <= memory_mod.MAX_PROMPT_TOKENS, f"{tokens_named} tokens > {memory_mod.MAX_PROMPT_TOKENS} (named + facts)"
     print(f"  prompt budget worst-case: unknown={tokens}, known_unnamed={tokens_known}, known_facts={tokens_facts}, named_facts={tokens_named}", flush=True)
@@ -251,10 +247,14 @@ def test_prompt_over_budget_clamps(tmp):
         mem.close()
 
 
-def test_persona_contains_third_person_rule(_tmp=None):
+def test_persona_length(_tmp=None):
+    assert len(HOST_PERSONA_RU) <= 400
+    assert len(HOST_PERSONA_RU) <= memory_mod.PERSONA_MAX_TOKENS * memory_mod.CHARS_PER_TOKEN
+
+
+def test_persona_third_person_rule(_tmp=None):
     assert "третьем лице" in HOST_PERSONA_RU
-    assert "голова" in HOST_PERSONA_RU
-    assert "голова думает" in HOST_PERSONA_RU and "никогда «я»" in HOST_PERSONA_RU
+    assert "никогда «я»" in HOST_PERSONA_RU
 
 
 def test_persona_no_place_words(_tmp=None):
@@ -262,118 +262,184 @@ def test_persona_no_place_words(_tmp=None):
     assert not re.search(r"галере|музе|выставк|gallery|museum|exhibition", HOST_PERSONA_RU, re.IGNORECASE)
 
 
-def test_persona_mentions_barnyard_cast(_tmp=None):
-    low = HOST_PERSONA_RU.lower()
-    for word in ("конь", "амбар", "корова"):
-        assert word in low, word
+def test_persona_no_cast_prose(_tmp=None):
+    import re
+    assert not re.search(r"конь|амбар|корова", HOST_PERSONA_RU, re.IGNORECASE)
 
 
-def test_dialect_hints_count(_tmp=None):
-    assert len(DIALECT_HINTS_RU) == 3
+def test_few_shot_shape(_tmp=None):
+    assert isinstance(HOST_FEW_SHOT_RU, list) and HOST_FEW_SHOT_RU
+    for i, msg in enumerate(HOST_FEW_SHOT_RU):
+        assert set(msg.keys()) == {"role", "content"}, msg
+        assert msg["role"] == ("user" if i % 2 == 0 else "assistant"), msg
+        assert isinstance(msg["content"], str) and msg["content"].strip()
+    assert HOST_FEW_SHOT_RU[0]["role"] == "user"
 
 
-def test_dialect_hint_selected_from_pools(_tmp=None):
-    import random
-    state = random.getstate()
-    random.seed(12345)
-    try:
-        picks = [_pick_style_hint() for _ in range(200)]
-    finally:
-        random.setstate(state)
-    n_dialect = sum(1 for p in picks if p in DIALECT_HINTS_RU)
-    n_char = sum(1 for p in picks if p in CHARACTER_EXAMPLES_RU)
-    n_phrase = sum(1 for p in picks if p in KEY_PHRASES_RU)
-    assert n_dialect + n_char + n_phrase == 200
-    assert 105 <= n_dialect <= 135, (n_dialect, n_char, n_phrase)
-    assert 35 <= n_char <= 65, (n_dialect, n_char, n_phrase)
-    assert 15 <= n_phrase <= 45, (n_dialect, n_char, n_phrase)
+def test_few_shot_has_cast(_tmp=None):
+    assistant = " ".join(m["content"].lower() for m in HOST_FEW_SHOT_RU if m["role"] == "assistant")
+    assert "конь" in assistant and "амбар" in assistant
 
 
-def test_build_prompt_contains_one_style_hint(tmp):
-    db = os.path.join(tmp, "m_hint.db")
-    mem = MemoryStore(db)
-    old = os.environ.get("VLM_PERSONA_HINTS")
-    os.environ["VLM_PERSONA_HINTS"] = "1"
-    try:
-        for _ in range(20):
-            prompt = mem.build_prompt(HOST_PERSONA_RU, mode="fresh")
-            assert HOST_PERSONA_RU in prompt
-            hits = [h for h in ALL_STYLE_HINTS_RU if h in prompt]
-            assert len(hits) == 1, hits
-            assert "напоминание: голова говорит о себе в третьем лице" in prompt
-    finally:
-        if old is None:
-            os.environ.pop("VLM_PERSONA_HINTS", None)
-        else:
-            os.environ["VLM_PERSONA_HINTS"] = old
-        mem.close()
+def test_few_shot_no_name_collision(_tmp=None):
+    joined = " ".join(m["content"] for m in HOST_FEW_SHOT_RU)
+    assert "Александр" not in joined
+    assert "Иван" in joined
 
 
-def test_build_prompt_recall_omits_style_hint(tmp):
-    db = os.path.join(tmp, "m_recall.db")
+def test_hint_pools_removed(_tmp=None):
+    for name in ("DIALECT_HINTS_RU", "CHARACTER_EXAMPLES_RU", "KEY_PHRASES_RU",
+                 "ALL_STYLE_HINTS_RU", "_pick_style_hint", "STYLE_HINT_MAX_TOKENS"):
+        assert not hasattr(memory_mod, name), name
+
+
+def test_no_reminder_line(tmp):
+    db = os.path.join(tmp, "no_reminder.db")
     mem = MemoryStore(db)
     try:
-        prompt = mem.build_prompt(HOST_PERSONA_RU, mode="recall")
-        assert HOST_PERSONA_RU in prompt
-        assert not any(h in prompt for h in ALL_STYLE_HINTS_RU)
+        for mode in ("fresh", "returning", "recall"):
+            prompt = mem.build_prompt(HOST_PERSONA_RU, mode=mode)
+            assert "напоминание:" not in prompt.lower()
     finally:
         mem.close()
 
 
-def test_prompt_budget_with_persona_and_hint(tmp):
-    db = os.path.join(tmp, "m_budget_persona.db")
+def _seed_full_memory(tmp, name):
+    db = os.path.join(tmp, name)
     mem = MemoryStore(db)
     now = time.time()
     today0 = local_day_start(now)
     yesterday0 = today0 - 86400
-    old = os.environ.get("VLM_PERSONA_HINTS")
-    os.environ["VLM_PERSONA_HINTS"] = "1"
+    mem.save_summary(yesterday0, today0 - 3600, "day", "Вчера Иван спрашивал про камеру.")
+    mem.save_summary(today0, today0 + 30, "day", "Сегодня Александр показывал стол.")
+    for i in range(1, 5):
+        mem.log_event(
+            text_ru=f"Старый вопрос {i}",
+            text_en=f"Old question {i}",
+            answer_ru=f"Старый ответ {i}",
+            answer_en=f"Old answer {i}",
+            ts=yesterday0 + 3600 * i,
+        )
+    pid = mem.create_person(np.array([1.0, 0.0, 0.0], dtype=np.float32), first_seen=now)
+    mem.update_person_look_description(pid, "высокий человек в тёмном пальто с красной кружкой")
+    mem.update_person_name(pid, "Александр")
+    mem.add_fact("это художественное пространство с длинным коридором у реки")
+    return mem, pid, now, today0
+
+
+def test_build_prompt_fresh_minimal(tmp):
+    mem, pid, now, today0 = _seed_full_memory(tmp, "fresh_min.db")
     try:
-        mem.save_summary(yesterday0, today0 - 60, "day", "вчера " * 5000)
-        mem.save_summary(today0, today0 + 30, "day", "сегодня " * 5000)
-        for i in range(5):
-            mem.log_event(
-                text_ru=("вопрос " * 100) + str(i),
-                text_en=("question " * 100) + str(i),
-                answer_ru=("ответ " * 100) + str(i),
-                answer_en=("answer " * 100) + str(i),
-                ts=yesterday0 + 3600 * (i + 1),
-            )
-        pid = mem.create_person(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), first_seen=now)
-        mem.update_person_look_description(pid, "высокий человек в тёмном пальто с красной кружкой у двери")
-        mem.add_fact("это художественное пространство с несколькими комнатами и длинным коридором у реки")
-        mem.add_fact("сюда приходят смотреть картины и говорить о местной истории и культуре")
-        mem.add_fact("хозяин находится в старом городе у реки и центральной площади")
         prompt = mem.build_prompt(HOST_PERSONA_RU, now=today0 + 60, person_id=pid, mode="fresh")
-        tokens = estimate_tokens(prompt)
         assert prompt.startswith(HOST_PERSONA_RU)
-        assert any(h in prompt for h in ALL_STYLE_HINTS_RU)
-        assert tokens <= memory_mod.MAX_PROMPT_TOKENS, (
-            tokens, memory_mod.MAX_PROMPT_TOKENS)
-        print(f"  persona+hint worst-case prompt: {tokens}/{memory_mod.MAX_PROMPT_TOKENS} tokens", flush=True)
+        assert "Собеседник: Александр." in prompt
+        for banned in ("Today so far", "Yesterday", "Relevant earlier moments",
+                       "You remember them as", "Things you've been told",
+                       "высокий человек", "художественное пространство"):
+            assert banned not in prompt, banned
     finally:
-        if old is None:
-            os.environ.pop("VLM_PERSONA_HINTS", None)
-        else:
-            os.environ["VLM_PERSONA_HINTS"] = old
         mem.close()
 
 
-def test_env_gate_disables_hints(tmp):
-    db = os.path.join(tmp, "m_hint_off.db")
-    mem = MemoryStore(db)
-    old = os.environ.get("VLM_PERSONA_HINTS")
-    os.environ["VLM_PERSONA_HINTS"] = "0"
+def test_build_prompt_returning_minimal(tmp):
+    mem, pid, now, today0 = _seed_full_memory(tmp, "returning_min.db")
     try:
-        prompt = mem.build_prompt(HOST_PERSONA_RU, mode="fresh")
-        assert HOST_PERSONA_RU in prompt
-        assert not any(h in prompt for h in ALL_STYLE_HINTS_RU)
+        mem.increment_encounter(pid, now)
+        prompt = mem.build_prompt(HOST_PERSONA_RU, now=today0 + 60, person_id=pid, mode="returning")
+        assert prompt.startswith(HOST_PERSONA_RU)
+        assert "Собеседник: Александр." in prompt
+        for banned in ("Today so far", "Yesterday", "Relevant earlier moments",
+                       "You remember them as", "Things you've been told",
+                       "высокий человек", "художественное пространство"):
+            assert banned not in prompt, banned
     finally:
-        if old is None:
-            os.environ.pop("VLM_PERSONA_HINTS", None)
-        else:
-            os.environ["VLM_PERSONA_HINTS"] = old
         mem.close()
+
+
+def test_build_prompt_recall_full(tmp):
+    mem, pid, now, today0 = _seed_full_memory(tmp, "recall_full.db")
+    try:
+        prompt = mem.build_prompt(HOST_PERSONA_RU, now=today0 + 60, person_id=pid, mode="recall")
+        assert prompt.startswith(HOST_PERSONA_RU)
+        assert "Today so far:" in prompt
+        assert "You remember them as" in prompt
+        assert "высокий человек в тёмном пальто" in prompt
+        assert "Things you've been told about yourself:" in prompt
+    finally:
+        mem.close()
+
+
+def test_prompt_budget_per_mode(tmp):
+    mem, pid, now, today0 = _seed_full_memory(tmp, "budget_modes.db")
+    try:
+        mem.increment_encounter(pid, now)
+        seen = {}
+        for mode in ("fresh", "returning", "recall"):
+            prompt = mem.build_prompt(HOST_PERSONA_RU, now=today0 + 60, person_id=pid, mode=mode)
+            seen[mode] = estimate_tokens(prompt)
+            assert seen[mode] <= memory_mod.MAX_PROMPT_TOKENS, (
+                mode, seen[mode], memory_mod.MAX_PROMPT_TOKENS)
+        print(f"  prompt budget per mode: {seen} (max {memory_mod.MAX_PROMPT_TOKENS})", flush=True)
+    finally:
+        mem.close()
+
+
+def test_recall_keyword_detection(_tmp=None):
+    assert _detect_recall_mode("", "Ты меня помнишь?")
+    assert _detect_recall_mode("", "Что было вчера?")
+    assert _detect_recall_mode("", "Кто я?")
+    assert _detect_recall_mode("Do you remember me?", "")
+    assert _detect_recall_mode("What did we talk about yesterday?", "")
+    assert not _detect_recall_mode("Что ты видишь?", "Что ты видишь?")
+    assert not _detect_recall_mode("How are you?", "")
+
+
+def test_repeat_penalty_default(_tmp=None):
+    import app.llm as llm_mod
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def iter_lines(self):
+            yield "data: [DONE]"
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def stream(self, method, url, json=None):
+            captured.clear()
+            captured.update(json or {})
+            return FakeResp()
+
+    orig_client = llm_mod.httpx.Client
+    orig_env = os.environ.get("VLM_REPEAT_PENALTY")
+    llm_mod.httpx.Client = FakeClient
+    try:
+        os.environ.pop("VLM_REPEAT_PENALTY", None)
+        llm = llm_mod.LLM(model="test", backend="openai")
+        llm._loaded = True
+        list(llm.generate_stream("привет"))
+        assert captured.get("repeat_penalty") == 1.05, captured
+        os.environ["VLM_REPEAT_PENALTY"] = "1.2"
+        list(llm.generate_stream("привет"))
+        assert captured.get("repeat_penalty") == 1.2, captured
+        os.environ["VLM_REPEAT_PENALTY"] = "1.0"
+        list(llm.generate_stream("привет"))
+        assert "repeat_penalty" not in captured, captured
+    finally:
+        llm_mod.httpx.Client = orig_client
+        if orig_env is None:
+            os.environ.pop("VLM_REPEAT_PENALTY", None)
+        else:
+            os.environ["VLM_REPEAT_PENALTY"] = orig_env
 
 
 def test_summary_worker_and_busy(tmp):
@@ -434,7 +500,8 @@ def test_process_utterance_logging(tmp):
         assert [m["type"] for m in bc.msgs] == ["transcript", "token", "done"]
         assert bc.msgs[2]["ru"] == "Я вижу флаг на стене."
         assert llm.calls[0]["system_prompt"].startswith("You are Golova")
-        assert "Today so far:" in llm.calls[0]["system_prompt"]
+        assert "Собеседник: незнакомец." in llm.calls[0]["system_prompt"]
+        assert "Today so far:" not in llm.calls[0]["system_prompt"]
         rows = mem.recent_events(5)
         assert len(rows) == 1
         ev = rows[0]
@@ -624,12 +691,12 @@ def test_embedding_serialization_and_prompt_branches(tmp):
     mem = MemoryStore(db)
     try:
         persona = "You are a curious talking head."
-        unknown = mem.build_prompt(persona)
+        unknown = mem.build_prompt(persona, mode="recall")
         assert "Speaking with someone you have not met before." in unknown
-        assert estimate_tokens(unknown) <= 350
+        assert estimate_tokens(unknown) <= memory_mod.MAX_PROMPT_TOKENS
 
         pid = mem.create_person(np.array([1.0, 0.0, 0.0], dtype=np.float32))
-        known = mem.build_prompt(persona, person_id=pid)
+        known = mem.build_prompt(persona, person_id=pid, mode="recall")
         assert "Speaking with someone you have met before (met 1x)." in known
         assert "You remember them as:" not in known
         assert "ask casually" in known  # name_asked=0 < 2
@@ -637,14 +704,14 @@ def test_embedding_serialization_and_prompt_branches(tmp):
         mem.update_person_look_description(pid, "man in a gray hoodie")
         mem.mark_name_asked(pid)
         mem.mark_name_asked(pid)
-        no_hint = mem.build_prompt(persona, person_id=pid)
+        no_hint = mem.build_prompt(persona, person_id=pid, mode="recall")
         assert "someone you have met before (met 1x)" in no_hint
         assert "You remember them as: man in a gray hoodie." in no_hint
         assert "ask casually" not in no_hint
 
         mem.update_person_name(pid, "Ivan")
         mem.increment_encounter(pid)
-        named = mem.build_prompt(persona, person_id=pid)
+        named = mem.build_prompt(persona, person_id=pid, mode="recall")
         assert "Speaking with Ivan (met 2x)." in named
         assert "gray hoodie" in named
         assert "ask casually" not in named
@@ -803,20 +870,20 @@ def test_facts_prompt_injection_and_env_switch(tmp):
     db = os.path.join(tmp, "facts_prompt.db")
     mem = MemoryStore(db)
     old = os.environ.get("FACTS_ENABLED")
-    old_hints = os.environ.get("VLM_PERSONA_HINTS")
-    os.environ["VLM_PERSONA_HINTS"] = "0"
     try:
-        base = mem.build_prompt(HOST_PERSONA)
+        base = mem.build_prompt(HOST_PERSONA, mode="recall")
         assert "Things you've been told about yourself:" not in base
         mem.add_fact("This is an art space.")
-        with_facts = mem.build_prompt(HOST_PERSONA)
+        fresh = mem.build_prompt(HOST_PERSONA, mode="fresh")
+        assert "Things you've been told about yourself:" not in fresh
+        with_facts = mem.build_prompt(HOST_PERSONA, mode="recall")
         assert "Things you've been told about yourself:" in with_facts
         assert "This is an art space." in with_facts
         assert estimate_tokens(with_facts) <= memory_mod.MAX_PROMPT_TOKENS
         assert with_facts != base
 
         os.environ["FACTS_ENABLED"] = "0"
-        off = mem.build_prompt(HOST_PERSONA)
+        off = mem.build_prompt(HOST_PERSONA, mode="recall")
         assert "Things you've been told about yourself:" not in off
         assert off == base  # byte-identical to no-facts prompt
         # extraction hook also disabled cleanly
@@ -830,10 +897,6 @@ def test_facts_prompt_injection_and_env_switch(tmp):
             os.environ.pop("FACTS_ENABLED", None)
         else:
             os.environ["FACTS_ENABLED"] = old
-        if old_hints is None:
-            os.environ.pop("VLM_PERSONA_HINTS", None)
-        else:
-            os.environ["VLM_PERSONA_HINTS"] = old_hints
         mem.close()
 
 
@@ -886,7 +949,7 @@ def test_process_utterance_facts_extraction(tmp):
         ev = mem.recent_events(1)[0]
         assert facts[0]["source_event_id"] == ev["id"]
         assert sum(1 for c in llm.calls if "Did the person state where they are" in c) == 1
-        nxt = mem.build_prompt(HOST_PERSONA)
+        nxt = mem.build_prompt(HOST_PERSONA, mode="recall")
         assert "Things you've been told about yourself:" in nxt and "This is an art space." in nxt
 
         # Non-trigger question: no extraction VLM call, no new fact.
@@ -1044,15 +1107,21 @@ def main():
         ("prompt_context_and_budget", test_prompt_context_and_budget),
         ("worst_case_prompt_budget", test_worst_case_prompt_budget),
         ("prompt_over_budget_clamps", test_prompt_over_budget_clamps),
-        ("persona_contains_third_person_rule", test_persona_contains_third_person_rule),
+        ("persona_length", test_persona_length),
+        ("persona_third_person_rule", test_persona_third_person_rule),
         ("persona_no_place_words", test_persona_no_place_words),
-        ("persona_mentions_barnyard_cast", test_persona_mentions_barnyard_cast),
-        ("dialect_hints_count", test_dialect_hints_count),
-        ("dialect_hint_selected_from_pools", test_dialect_hint_selected_from_pools),
-        ("build_prompt_contains_one_style_hint", test_build_prompt_contains_one_style_hint),
-        ("build_prompt_recall_omits_style_hint", test_build_prompt_recall_omits_style_hint),
-        ("prompt_budget_with_persona_and_hint", test_prompt_budget_with_persona_and_hint),
-        ("env_gate_disables_hints", test_env_gate_disables_hints),
+        ("persona_no_cast_prose", test_persona_no_cast_prose),
+        ("few_shot_shape", test_few_shot_shape),
+        ("few_shot_has_cast", test_few_shot_has_cast),
+        ("few_shot_no_name_collision", test_few_shot_no_name_collision),
+        ("hint_pools_removed", test_hint_pools_removed),
+        ("no_reminder_line", test_no_reminder_line),
+        ("build_prompt_fresh_minimal", test_build_prompt_fresh_minimal),
+        ("build_prompt_returning_minimal", test_build_prompt_returning_minimal),
+        ("build_prompt_recall_full", test_build_prompt_recall_full),
+        ("prompt_budget_per_mode", test_prompt_budget_per_mode),
+        ("recall_keyword_detection", test_recall_keyword_detection),
+        ("repeat_penalty_default", test_repeat_penalty_default),
         ("summary_worker_and_busy", test_summary_worker_and_busy),
         ("process_utterance_logging", test_process_utterance_logging),
         ("process_utterance_without_memory_unchanged", test_process_utterance_without_memory_unchanged),

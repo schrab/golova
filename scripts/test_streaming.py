@@ -207,7 +207,11 @@ def test_process_utterance_direct_ru():
     class FakeLLM:
         system_prompt = "Ты — любопытная говорящая голова."
 
-        def generate_stream(self, question, system_prompt=None, images_b64=None):
+        def __init__(self):
+            self.few_shot = None
+
+        def generate_stream(self, question, system_prompt=None, images_b64=None, few_shot=None):
+            self.few_shot = few_shot
             yield ("На камере виден стол. ", {})
             time.sleep(0.01)
             yield ("На нём стоит чашка.", {})
@@ -215,11 +219,14 @@ def test_process_utterance_direct_ru():
     stt = FakeSTT()
     broadcaster = FakeBroadcaster()
     tts = FakeTTS()
+    fake_llm = FakeLLM()
     answer = chat.process_utterance(
         np.zeros(1600, dtype=np.float32),
-        stt=stt, llm=FakeLLM(), cam=FakeCam(), broadcaster=broadcaster,
+        stt=stt, llm=fake_llm, cam=FakeCam(), broadcaster=broadcaster,
         ru_mode=True, direct_ru=True, tts=tts, memory=None,
     )
+    from app.memory import HOST_FEW_SHOT_RU
+    assert fake_llm.few_shot == HOST_FEW_SHOT_RU, fake_llm.few_shot
     assert stt.calls == [{"task": "transcribe", "language": "ru"}], stt.calls
     transcript = [m for m in broadcaster.messages if m.get("type") == "transcript"]
     assert len(transcript) == 1

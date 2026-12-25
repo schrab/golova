@@ -134,12 +134,14 @@ class LLM:
                     "max_tokens": max_tokens, "temperature": temperature,
                 }
                 # Qwen3-VL-2B can fall into repetition loops ("...снимок экрана.
-                # Это не кадр видеозаписи, а снимок экрана." xN): a llama.cpp
-                # repeat_penalty keeps it from re-emitting the same sentence.
+                # Это не кадр видеозаписи, а снимок экрана." xN): a light
+                # llama.cpp repeat_penalty (1.05) keeps it from re-emitting the
+                # same sentence without penalising repeated names (1.15 corrupted
+                # "Александр" -> "Альберт" when name appeared in speaker + memory).
                 try:
-                    rp = float(os.getenv("VLM_REPEAT_PENALTY", "1.15"))
+                    rp = float(os.getenv("VLM_REPEAT_PENALTY", "1.05"))
                 except ValueError:
-                    rp = 1.15
+                    rp = 1.05
                 if rp > 1.0:
                     body["repeat_penalty"] = rp
                 with client.stream("POST", f"{self.base_url}/v1/chat/completions", json=body) as r:

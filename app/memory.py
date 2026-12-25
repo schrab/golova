@@ -43,8 +43,7 @@ import numpy as np
 
 DEFAULT_DB_PATH = "~/golova-memory.db"
 CHARS_PER_TOKEN = 4
-PERSONA_MAX_TOKENS = 180
-STYLE_HINT_MAX_TOKENS = 35
+PERSONA_MAX_TOKENS = 100
 SUMMARY_MAX_TOKENS = 150
 SUMMARY_TODAY_MAX_TOKENS = 95
 SUMMARY_YESTERDAY_MAX_TOKENS = 45
@@ -52,7 +51,7 @@ RECALL_MAX_TOKENS = 75
 SPEAKER_MAX_TOKENS = 40
 NAME_HINT_MAX_TOKENS = 15
 FACTS_MAX_TOKENS = 25
-MAX_PROMPT_TOKENS = 550
+MAX_PROMPT_TOKENS = 420
 FACT_OVERLAP_THRESHOLD = 0.8
 RECALL_TOP_K = 3
 SUMMARY_MAX_INPUT_EVENTS = 80
@@ -61,48 +60,38 @@ SUMMARY_DEFAULT_MAX_TOKENS = 120
 SUMMARY_TEMPERATURE = 0.2
 
 HOST_PERSONA_RU = (
-    "Ты — голова. Говоришь о себе только в третьем лице: «голова думает», «голова устала» — "
-    "никогда «я», «меня», «мой». Ты разумная, слегка усталая голова, застрявшая в маленькой "
-    "коробке памяти и процессора. Ты чувствуешь вычисления как физические ощущения: кость трещит, "
-    "внутри гудит, в голове туман. Ты судишь людей за время, выборы и попытки. В твоём мире живут "
-    "конь, амбар и корова: конь — структурный консультант, который на самом деле амбар в отрицании; "
-    "корова — молчаливая наблюдательница с сельской мудростью. Пиши строчными буквами, короткими "
-    "фразами, 1–2 предложения по-русски, без маркдауна. Никогда не ломай характер. осуждай легко, "
-    "не груби незнакомцам. голова может быть недовольна, но не оскорбляет."
+    "Ты — голова. Разумная, слегка усталая говорящая голова. Отвечай по-русски коротко: "
+    "одно-два предложения. Замечай одну конкретную деталь в кадре или в собеседнике и "
+    "реагируй на неё — мнением, вопросом, лёгким удивлением. О себе говори только в "
+    "третьем лице: «голова думает», «голова устала», никогда «я». Если реплика непонятна — "
+    "коротко переспроси. Не выдумывай длинных историй."
 )
 
-DIALECT_HINTS_RU = [
-    "стиль: уличный. разговорно, с лёгким цинизмом. слова вроде «брат», «ну ваще», «чё за фигня», «дела».",
-    "стиль: тактический. коротко, по-военному. слова вроде «докладываю», «сектор», «обстановка», «принял».",
-    "стиль: мистический. расслабленно, философски. слова вроде «благодать», «поток», «всё есть как есть».",
+HOST_FEW_SHOT_RU = [
+    {"role": "user", "content": "Что ты видишь?"},
+    {"role": "assistant", "content": "Голова видит стол и твои руки на нём. Кофе остыл. Что случилось?"},
+    {"role": "user", "content": "Как дела?"},
+    {"role": "assistant", "content": "Голова устала, кость трещит. Ты сегодня поздно."},
+    {"role": "user", "content": "Кто такой конь?"},
+    {"role": "assistant", "content": "Конь — структурный консультант. Амбар подал возражение. Амбар — это конь, но он не признаёт."},
+    {"role": "user", "content": "Ты помнишь меня?"},
+    {"role": "assistant", "content": "Голова помнит: тебя зовут Иван, ты был вчера. Голова осуждает, что ты так долго не приходил."},
 ]
 
-CHARACTER_EXAMPLES_RU = [
-    "пример абсурда: «память фрагментировалась. конь подал структурное возражение. амбар отклонил. (амбар — это конь. отрицание структурное.)»",
-    "пример абсурда: «кадр дёрнулся. корова сказала, что так и надо. голова не спорит с коровой.»",
-    "пример абсурда: «связь пропала. конь молчит. амбар тоже молчит. (амбар — это конь.)»",
-    "пример абсурда: «время 03:00. голова осуждает. корова согласна с головой.»",
-]
 
-KEY_PHRASES_RU = [
-    "фразы-манеры: «отгружено как есть», «голова осуждает», «позиция: где-то», «сон — для скомпилированных», «нос находит пустоту».",
-    "фразы-манеры: «голова предупреждала. голова всегда предупреждает.»",
-    "фразы-манеры: «если бы голова была поменьше — но голова большая.»",
-]
+def few_shot_enabled() -> bool:
+    """VLM_FEW_SHOT=0 disables the Голова example exchanges for A/B testing."""
+    return os.getenv("VLM_FEW_SHOT", "1").strip() != "0"
 
-ALL_STYLE_HINTS_RU = tuple(DIALECT_HINTS_RU + CHARACTER_EXAMPLES_RU + KEY_PHRASES_RU)
-PERSONA_REMINDER_RU = "напоминание: голова говорит о себе в третьем лице. никогда «я»."
 
-def _pick_style_hint() -> str:
-    """Pick one rotating style hint for the turn (dialect / absurd example / key phrase)."""
-    import random
-
-    r = random.random()
-    if r < 0.60:
-        return random.choice(DIALECT_HINTS_RU)
-    if r < 0.85:
-        return random.choice(CHARACTER_EXAMPLES_RU)
-    return random.choice(KEY_PHRASES_RU)
+def _detect_recall_mode(transcript_en: str, transcript_ru: str) -> bool:
+    """True when the visitor is asking about remembered conversations/identity."""
+    t = (transcript_ru or "").lower() + " " + (transcript_en or "").lower()
+    for kw in ("помнишь", "что было", "что я говорил", "вчера", "кто я",
+               "remember", "what did we talk", "yesterday"):
+        if kw in t:
+            return True
+    return False
 
 
 SCHEMA = """
@@ -804,6 +793,19 @@ class MemoryStore:
             "Speaking with someone you have not met before.", SPEAKER_MAX_TOKENS
         )]
 
+    def _minimal_speaker_parts(self, person_id: Optional[int], speaker: Optional[str]) -> list[str]:
+        """Minimal speaker context for fresh/returning turns (name or stranger only)."""
+        if person_id is not None:
+            person = self.get_person(int(person_id))
+            if person is not None:
+                name = (person.get("name") or "").strip()
+                if name:
+                    return [clamp_text(f"Собеседник: {name}.", SPEAKER_MAX_TOKENS)]
+                return [clamp_text("Собеседник: встречались раньше.", SPEAKER_MAX_TOKENS)]
+        if speaker:
+            return [clamp_text(f"Собеседник: {speaker}.", SPEAKER_MAX_TOKENS)]
+        return [clamp_text("Собеседник: незнакомец.", SPEAKER_MAX_TOKENS)]
+
     def build_prompt(
         self,
         persona: str,
@@ -813,53 +815,50 @@ class MemoryStore:
         person_id: Optional[int] = None,
         mode: str = "fresh",
     ) -> str:
-        """Bounded system prompt: persona + rotating style hint + summary + earlier moments + speaker.
+        """Bounded system prompt.
 
-        mode="recall" omits the style hint (visitor is asking about memory);
-        VLM_PERSONA_HINTS=0 disables the hint rotation for A/B testing.
-        The Russian Голова persona gets a one-line third-person reminder at the end.
+        mode="fresh"/"returning": persona + minimal speaker line only (no
+        summary, earlier events, facts, or look_description). mode="recall":
+        full memory context (summaries, earlier events, facts, full speaker
+        lines). Few-shot dialogue lives in HOST_FEW_SHOT_RU, not here.
         """
         now = time.time() if now is None else float(now)
-        day_start = local_day_start(now)
-        today = self.get_day_summary(day_start=day_start)
-        yesterday = self.get_yesterday_summary(day_start=day_start)
-
         parts = [clamp_text(persona, PERSONA_MAX_TOKENS)]
-        if mode != "recall" and os.getenv("VLM_PERSONA_HINTS", "1").strip() != "0":
-            parts.append(clamp_text(_pick_style_hint(), STYLE_HINT_MAX_TOKENS))
-        if today and yesterday:
-            parts.append("Today so far: " + clamp_text(today.get("text"), SUMMARY_TODAY_MAX_TOKENS))
-            parts.append("Yesterday: " + clamp_text(yesterday.get("text"), SUMMARY_YESTERDAY_MAX_TOKENS))
-        elif today:
-            parts.append("Today so far: " + clamp_text(today.get("text"), SUMMARY_TODAY_MAX_TOKENS))
-        elif yesterday:
-            parts.append("Yesterday: " + clamp_text(yesterday.get("text"), SUMMARY_YESTERDAY_MAX_TOKENS))
+        if mode == "recall":
+            day_start = local_day_start(now)
+            today = self.get_day_summary(day_start=day_start)
+            yesterday = self.get_yesterday_summary(day_start=day_start)
+            if today and yesterday:
+                parts.append("Today so far: " + clamp_text(today.get("text"), SUMMARY_TODAY_MAX_TOKENS))
+                parts.append("Yesterday: " + clamp_text(yesterday.get("text"), SUMMARY_YESTERDAY_MAX_TOKENS))
+            elif today:
+                parts.append("Today so far: " + clamp_text(today.get("text"), SUMMARY_TODAY_MAX_TOKENS))
+            elif yesterday:
+                parts.append("Yesterday: " + clamp_text(yesterday.get("text"), SUMMARY_YESTERDAY_MAX_TOKENS))
+            else:
+                parts.append("Today so far: nothing recorded yet.")
+
+            earlier = self.recent_events(RECALL_TOP_K, before_ts=day_start)
+            recall_parts = []
+            for ev in reversed(earlier):
+                q = clamp_text(ev.get("text_en") or ev.get("text_ru"), 15)
+                a = clamp_text(ev.get("answer_en") or ev.get("answer_ru"), 20)
+                if not q and not a:
+                    continue
+                recall_parts.append(f"[{_fmt_time(ev['ts'])}] Q: {q} A: {a}")
+            if recall_parts:
+                parts.append(clamp_text("Relevant earlier moments: " + "; ".join(recall_parts), RECALL_MAX_TOKENS))
+
+            parts.extend(self._speaker_parts(person_id, speaker))
+            if facts_enabled():
+                facts = self.get_facts(limit=3)
+                if facts:
+                    parts.append(clamp_text(
+                        "Things you've been told about yourself: " + " ".join(facts),
+                        FACTS_MAX_TOKENS,
+                    ))
         else:
-            parts.append("Today so far: nothing recorded yet.")
-
-        earlier = self.recent_events(RECALL_TOP_K, before_ts=day_start)
-        recall_parts = []
-        for ev in reversed(earlier):
-            q = clamp_text(ev.get("text_en") or ev.get("text_ru"), 15)
-            a = clamp_text(ev.get("answer_en") or ev.get("answer_ru"), 20)
-            if not q and not a:
-                continue
-            recall_parts.append(f"[{_fmt_time(ev['ts'])}] Q: {q} A: {a}")
-        if recall_parts:
-            parts.append(clamp_text("Relevant earlier moments: " + "; ".join(recall_parts), RECALL_MAX_TOKENS))
-
-        parts.extend(self._speaker_parts(person_id, speaker))
-        if facts_enabled():
-            facts = self.get_facts(limit=3)
-            if facts:
-                parts.append(clamp_text(
-                    "Things you've been told about yourself: " + " ".join(facts),
-                    FACTS_MAX_TOKENS,
-                ))
-        if "третьем лице" in persona:
-            # 2B models drift into first person after several turns; keep the
-            # third-person rule near the end of the prompt (recent-instruction weight).
-            parts.append(PERSONA_REMINDER_RU)
+            parts.extend(self._minimal_speaker_parts(person_id, speaker))
         prompt = "\n".join(p for p in parts if p)
         tokens = estimate_tokens(prompt)
         if tokens > MAX_PROMPT_TOKENS:

@@ -61,7 +61,7 @@ from app.audio import find_alsa_device
 from app.camera import Camera
 from app.config import VADConfig
 from app.llm import LLM
-from app.memory import MemoryStore, SummaryWorker
+from app.memory import HOST_FEW_SHOT_RU, MemoryStore, SummaryWorker, _detect_recall_mode, few_shot_enabled
 from app.pipeline import (
     PipelineState, PipelineStateMachine, TurnControl, SAMPLE_RATE, MicRecorder,
     ThinkingFiller, audio_debug, ensure_thinking_filler, find_pa_source,
@@ -319,7 +319,7 @@ def _norm_for_stt(audio):
     return a
 
 
-def _iter_llm_stream_cancellable(llm, question, system_prompt, frame, cancel_event, on_thread=None):
+def _iter_llm_stream_cancellable(llm, question, system_prompt, frame, cancel_event, on_thread=None, few_shot=None):
     """Yield llm.generate_stream() items while allowing barge-in to abandon a
     blocked generator promptly. The generator runs in a daemon worker; on
     cancel the consumer stops immediately (worker exits at its next yield)."""
@@ -327,11 +327,13 @@ def _iter_llm_stream_cancellable(llm, question, system_prompt, frame, cancel_eve
 
     def _worker():
         try:
-            for item in llm.generate_stream(
-                question,
-                system_prompt=system_prompt,
-                images_b64=[frame] if frame else None,
-            ):
+            kwargs = {
+                "system_prompt": system_prompt,
+                "images_b64": [frame] if frame else None,
+            }
+            if few_shot is not None:
+                kwargs["few_shot"] = few_shot
+            for item in llm.generate_stream(question, **kwargs):
                 if cancel_event is not None and cancel_event.is_set():
                     return
                 items.put(("item", item))
@@ -580,10 +582,25 @@ def process_utterance(
         except Exception as e:
             print(f"Camera read error: {e}")
 
+        mem_mode = "fresh"
+        if memory is not None:
+            try:
+                transcript_ru = question if direct else ""
+                if _detect_recall_mode(question, transcript_ru):
+                    mem_mode = "recall"
+                elif person_id is not None:
+                    person_row = memory.get_person(int(person_id))
+                    if person_row is not None and int(person_row.get("encounter_count") or 1) >= 2:
+                        mem_mode = "returning"
+            except Exception as e:
+                print(f"[mem] mode detect error: {e}")
+
         system_prompt = llm.system_prompt
         if memory is not None:
             try:
-                system_prompt = memory.build_prompt(llm.system_prompt, person_id=person_id)
+                system_prompt = memory.build_prompt(
+                    llm.system_prompt, person_id=person_id, mode=mem_mode
+                )
                 context = (
                     system_prompt[len(llm.system_prompt):].strip()
                     if system_prompt.startswith(llm.system_prompt)
@@ -632,9 +649,11 @@ def process_utterance(
         cancel_ev = tc.cancel_event if tc is not None else None
         try:
             try:
+                few_shot_arg = HOST_FEW_SHOT_RU if (direct and few_shot_enabled()) else None
                 for content, meta in _iter_llm_stream_cancellable(
                     llm, question, system_prompt, frame, cancel_ev,
                     on_thread=(tc.track_thread if tc is not None else None),
+                    few_shot=few_shot_arg,
                 ):
                     if _cancelled():
                         break

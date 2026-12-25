@@ -42,8 +42,8 @@ class FakeVLM:
         self.follow_up = follow_up
         self.calls = []
 
-    def generate_stream(self, prompt, system_prompt=None, max_tokens=None, temperature=None, images_b64=None, **_):
-        self.calls.append({"prompt": prompt, "system_prompt": system_prompt, "images_b64": images_b64})
+    def generate_stream(self, prompt, system_prompt=None, max_tokens=None, temperature=None, images_b64=None, few_shot=None, **_):
+        self.calls.append({"prompt": prompt, "system_prompt": system_prompt, "images_b64": images_b64, "few_shot": few_shot})
         if "Describe the person" in prompt:
             yield (self.description, {})
         elif "hasn't replied" in prompt:
@@ -191,8 +191,9 @@ def test_state_transitions_and_reset(tmp):
         assert not c["state"].conversation_active
         greet = c["vlm"].greeting_calls()[0]
         assert greet["images_b64"] and len(greet["images_b64"]) == 1
-        assert "someone you have met before (met 1x)" in greet["system_prompt"]
-        assert "ask casually" in greet["system_prompt"]
+        assert "Собеседник: встречались раньше." in greet["system_prompt"]
+        assert "Speaking with someone you have met before" not in greet["system_prompt"]
+        assert "Today so far:" not in greet["system_prompt"]
 
         # Present face stays: no re-trigger.
         loop._handle_face_present(face, frame, 5.0)
@@ -616,7 +617,10 @@ def test_direct_ru_presence(tmp):
         calls = c["vlm"].greeting_calls()
         assert len(calls) == 1
         assert calls[0]["prompt"] in GREETING_VARIANTS_RU, calls[0]["prompt"]
+        from app.memory import HOST_FEW_SHOT_RU
         assert HOST_PERSONA_RU in calls[0]["system_prompt"], calls[0]["system_prompt"]
+        assert "Собеседник:" in calls[0]["system_prompt"]
+        assert calls[0]["few_shot"] == HOST_FEW_SHOT_RU, calls[0].get("few_shot")
         assert c["tts"].spoken and c["tts"].spoken[0] == c["vlm"].greeting
         done = [m for m in c["broadcaster"].messages if m.get("type") == "done"][-1]
         assert done["presence"] == "greeting", done
