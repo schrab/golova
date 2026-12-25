@@ -1205,6 +1205,7 @@ def main():
                     silero=silero_model,
                     on_speech_start=_on_speech_start,
                     on_utterance_rejected=_on_utterance_rejected,
+                    is_muted=lambda: not broadcaster.ptt_active,
                 ):
                     segment_q.put(segment)
                 break  # generator finished (mic stopped) -> exit cleanly

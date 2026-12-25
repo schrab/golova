@@ -1245,6 +1245,7 @@ def vad_loop(
     silero: Optional[SileroVAD] = None,
     on_speech_start: Optional[Callable[[], None]] = None,
     on_utterance_rejected: Optional[Callable[[float, float], None]] = None,
+    is_muted: Optional[Callable[[], bool]] = None,
 ) -> Iterator[SpeechSegment]:
     """Yields SpeechSegment each time a complete utterance is detected.
 
@@ -1284,6 +1285,27 @@ def vad_loop(
             raw = mic.audio_q.get(timeout=0.1)
         except queue.Empty:
             continue
+
+        # UI "Mute mic" (the broadcaster's push-to-talk flag): while muted the
+        # audio is discarded and any in-progress segment is dropped, so no
+        # utterance, STT call or barge-in can happen.
+        if is_muted is not None:
+            try:
+                muted = bool(is_muted())
+            except Exception:
+                muted = False
+            if muted:
+                if is_speaking:
+                    is_speaking = False
+                    speech_raw = []
+                    silence_count = 0
+                    lookback.clear()
+                    mic.mark_speech(False)
+                    try:
+                        silero.reset()
+                    except Exception:
+                        pass
+                continue
 
         rms = chunk_rms(raw)
         # Hysteresis: STARTING a segment uses the adaptive gate (1.25x the

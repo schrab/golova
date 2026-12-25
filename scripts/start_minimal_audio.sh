@@ -27,10 +27,11 @@ export STT_DEVICE="${STT_DEVICE:-cuda}"
 export STT_COMPUTE="${STT_COMPUTE:-auto}"
 # Echo cancellation (module-echo-cancel, webrtc) ON by default: MIC_SOURCE=i2s_aec_source and
 # TTS_SINK=echo-cancel-sink (TTS/filler are played INTO the module's virtual sink so the module
-# has the echo reference and cancels ~40 dB of speaker echo -> barge-in works while the bot speaks).
-# The old distortion came from playing straight to the physical sink while the module was also
-# feeding it; the module's own sink path (= this routing) is clean.
-# AEC_ENABLED=0 reverts to the raw I2S source + physical sink (no echo cancellation).
+# has the echo reference and cancels ~40 dB of speaker echo -> no self-barge-in while speaking).
+# The earlier hoarseness was NOT AEC: the I2S2 MAX98357A/speaker chain distorts at high output
+# (2nd harmonic ~-16 dB at 90% sink volume vs ~-26 dB at 50%), fixed by the 50% default volume
+# below. AEC_ENABLED=0 reverts to raw I2S source + physical sink (no echo cancellation; the bot
+# then hears its own TTS and can barge in on itself).
 export AEC_ENABLED="${AEC_ENABLED:-1}"
 # Software mic gain (soft-limited). INMP441 I2S mic needs 30x (raw speech rms ~0.0002-0.0003; normal-distance onsets were marginal at 20x);
 # parecord --channels=1 downmixes (L+R)/2 (-6 dB) so the effective left-channel gain is ~10x.
@@ -208,6 +209,13 @@ else
   export MIC_SOURCE="${RAW_SOURCE:-${MIC_SOURCE:-}}"
   export TTS_SINK="${TTS_SINK:-${RAW_SINK:-}}"
 fi
+# Default playback level: the I2S2 MAX98357A/speaker chain distorts at high output
+# (mic-measured 2nd harmonic ~-16 dB at 90% volume vs ~-26 dB at 50% -> slightly hoarse
+# TTS). Start at a clean 50%; the UI slider still changes it live, I2S_SINK_VOLUME overrides.
+if [ -n "${RAW_SINK:-}" ] && command -v pactl >/dev/null 2>&1; then
+  pactl set-sink-volume "${RAW_SINK}" "${I2S_SINK_VOLUME:-50}%" >/dev/null 2>&1 || true
+fi
+
 # ── I2S sink keep-alive (prevents capture-stream stalls) ──────────────────
 # Live Dec 25 2026: with nothing holding the I2S sink open, every playback
 # start/stop suspends/resumes the shared I2S2 graph, and the long-lived capture
