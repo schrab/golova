@@ -192,14 +192,15 @@ if [ "${AEC_ENABLED}" = "1" ] && [ "$AEC_ACTIVE" = "1" ]; then
   AEC_SINK="$(pa_sinks | grep -m1 '^echo-cancel-sink$' || true)"
   export TTS_SINK="${AEC_SINK:-$RAW_SINK}"
   echo "[aec] route: MIC_SOURCE=$MIC_SOURCE (capture) + TTS_SINK=$TTS_SINK (playback via module, ~40 dB echo cancel)"
-  # The AEC module + ALSA I2S graph showed constant hw resync/suppressed xruns
-  # at PipeWire's default quantum (0/480) during playback. A fixed 512-sample
-  # quantum measured 0 resyncs while playing through echo-cancel-sink and is
-  # kept for the session (env AEC_QUANTUM=0 disables the override).
-  AEC_QUANTUM="${AEC_QUANTUM:-512}"
+  # PipeWire echo-cancel playback is clean at a 480-sample (10 ms) quantum.
+  # Forcing 512 (10.67 ms) or 1024 makes the module's internal 480-sample
+  # capture path glitch against the graph quantum: a 440 Hz monitor capture
+  # showed 2nd harmonic -9 dB and hundreds of phase jumps at 512 vs -125 dB
+  # and 0 jumps at 480. Keep 480 for the session (env AEC_QUANTUM=0 disables).
+  AEC_QUANTUM="${AEC_QUANTUM:-480}"
   if [ -n "$AEC_QUANTUM" ] && [ "$AEC_QUANTUM" != "0" ] && command -v pw-metadata >/dev/null 2>&1; then
     if pw-metadata -n settings 0 clock.force-quantum "$AEC_QUANTUM" >/dev/null 2>&1; then
-      echo "[aec] PipeWire clock.force-quantum=$AEC_QUANTUM (stable I2S playback with AEC module)"
+      echo "[aec] PipeWire clock.force-quantum=$AEC_QUANTUM (clean echo-cancel playback; 480 = 10 ms)"
     else
       echo "[aec] warning: could not set PipeWire clock.force-quantum=$AEC_QUANTUM"
     fi
