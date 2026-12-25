@@ -1,0 +1,22 @@
+[Unit]
+Description=Qwen3.5-2B Q4_K_M + mmproj Q8_0 (llama.cpp, direct Russian) - 4096 ctx, thinking off
+# Qwen3.5 uses Gated DeltaNet layers (llama.cpp >= b12343 upstream). This
+# Jetson build (b2-60fb491 turboquant, sm_87) already supports qwen35/GDN
+# (verified by loading/running Qwen3.5-9B); no rebuild was needed for this A/B.
+After=network.target
+
+[Service]
+Type=simple
+User=enochroot
+WorkingDirectory=/home/enochroot/models/Qwen3.5-2B-GGUF
+Environment=LD_LIBRARY_PATH=/opt/jetson-gemma4-assistant/bin-turboquant:/usr/local/cuda-13.2/targets/sbsa-linux/lib
+# Thinking is globally disabled (mandatory for Qwen3.5 templates): --reasoning off
+# is the current llama.cpp flag (log: chat template, thinking = 0); the legacy
+# --chat-template-kwargs '{"enable_thinking":false}' is kept for parity.
+# 512 image tokens for A/B parity with the Qwen3-VL-2B run.
+ExecStart=/opt/jetson-gemma4-assistant/bin-turboquant/llama-server -m /home/enochroot/models/Qwen3.5-2B-GGUF/Qwen3.5-2B-Q4_K_M.gguf --mmproj /home/enochroot/models/Qwen3.5-2B-GGUF/mmproj-Qwen3.5-2B-Q8_0.gguf --host 0.0.0.0 --port 8090 -ngl 999 -c 4096 -np 1 --jinja --image-min-tokens 512 --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 0 --no-cache-prompt --no-cache-idle-slots
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

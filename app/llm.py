@@ -133,17 +133,29 @@ class LLM:
                     "model": self.model, "messages": messages, "stream": True,
                     "max_tokens": max_tokens, "temperature": temperature,
                 }
-                # Qwen3-VL-2B can fall into repetition loops ("...снимок экрана.
-                # Это не кадр видеозаписи, а снимок экрана." xN): a light
-                # llama.cpp repeat_penalty (1.05) keeps it from re-emitting the
-                # same sentence without penalising repeated names (1.15 corrupted
-                # "Александр" -> "Альберт" when name appeared in speaker + memory).
+                # Qwen3-VL-2B repeats sentences without a light repeat_penalty;
+                # 1.05 stops loops without penalising repeated names (1.15
+                # corrupted "Александр" -> "Альберт" when name appeared in
+                # speaker + memory). Qwen3.5 GDN prefers 1.0 (env).
                 try:
                     rp = float(os.getenv("VLM_REPEAT_PENALTY", "1.05"))
                 except ValueError:
                     rp = 1.05
                 if rp > 1.0:
                     body["repeat_penalty"] = rp
+                reasoning_chars = 0
+                saw_content = False
+
+                def _warn_if_thinking_leaked() -> None:
+                    # Qwen3.5 templates think unless --chat-template-kwargs
+                    # '{"enable_thinking":false}' is honored. If only
+                    # reasoning_content arrived (empty content), flag it.
+                    if not saw_content and reasoning_chars > 0:
+                        print(
+                            f"[llm] thinking leaked: reasoning_content={reasoning_chars} chars, content empty",
+                            flush=True,
+                        )
+
                 with client.stream("POST", f"{self.base_url}/v1/chat/completions", json=body) as r:
                     if r.status_code != 200:
                         err = r.read().decode(errors="replace")[:300]
@@ -155,19 +167,28 @@ class LLM:
                             continue
                         line = line.strip()
                         if line == "data: [DONE]":
+                            _warn_if_thinking_leaked()
                             yield ("", {"done": True})
                             return
                         try:
                             data = json.loads(line[5:])
                             usage = data.get("usage")
                             if usage:
+                                _warn_if_thinking_leaked()
                                 yield ("", {"done": True, "eval_count": usage.get("completion_tokens", 0)})
                                 return
-                            content = ((data.get("choices") or [{}])[0].get("delta") or {}).get("content", "")
+                            choice = (data.get("choices") or [{}])[0]
+                            delta = choice.get("delta") or {}
+                            reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                            if reasoning:
+                                reasoning_chars += len(reasoning)
+                            content = delta.get("content", "")
                             if content:
+                                saw_content = True
                                 yield (content, {})
                         except json.JSONDecodeError:
                             continue
+                    _warn_if_thinking_leaked()
         except Exception as e:
             print(f"LLM stream error: {e}")
             yield ("", {})

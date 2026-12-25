@@ -442,6 +442,45 @@ def test_repeat_penalty_default(_tmp=None):
             os.environ["VLM_REPEAT_PENALTY"] = orig_env
 
 
+def test_thinking_leak_guard(_tmp=None):
+    import contextlib
+    import io
+    import app.llm as llm_mod
+
+    class FakeResp:
+        status_code = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def iter_lines(self):
+            yield 'data: {"choices":[{"delta":{"reasoning_content":"думаю "}}]}'
+            yield 'data: {"choices":[{"delta":{"reasoning_content":"ещё"}}]}'
+            yield "data: [DONE]"
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def stream(self, method, url, json=None):
+            return FakeResp()
+
+    orig = llm_mod.httpx.Client
+    llm_mod.httpx.Client = FakeClient
+    try:
+        llm = llm_mod.LLM(model="test", backend="openai")
+        llm._loaded = True
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            list(llm.generate_stream("привет"))
+        assert "[llm] thinking leaked" in buf.getvalue(), buf.getvalue()
+    finally:
+        llm_mod.httpx.Client = orig
+
+
 def test_summary_worker_and_busy(tmp):
     db = os.path.join(tmp, "m4.db")
     mem = MemoryStore(db)
@@ -1122,6 +1161,7 @@ def main():
         ("prompt_budget_per_mode", test_prompt_budget_per_mode),
         ("recall_keyword_detection", test_recall_keyword_detection),
         ("repeat_penalty_default", test_repeat_penalty_default),
+        ("thinking_leak_guard", test_thinking_leak_guard),
         ("summary_worker_and_busy", test_summary_worker_and_busy),
         ("process_utterance_logging", test_process_utterance_logging),
         ("process_utterance_without_memory_unchanged", test_process_utterance_without_memory_unchanged),

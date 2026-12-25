@@ -19,6 +19,9 @@ fi
 # VLM_DIRECT_RU=0 = classic Cosmos + CT2 en->ru sandwich (pair with
 # scripts/switch_vlm.sh cosmos).
 export VLM_DIRECT_RU="${VLM_DIRECT_RU:-1}"
+# Qwen3.5 GDN is sensitive to repeat_penalty: 1.0 (off) for the Qwen3.5 test;
+# scripts/switch_vlm.sh sets 1.05 via the systemd drop-in for qwen/qwen3vl/cosmos.
+export VLM_REPEAT_PENALTY="${VLM_REPEAT_PENALTY:-1.0}"
 export CT2_EN_RU_DIR="${CT2_EN_RU_DIR:-$HOME/models/ct2/opus-mt-en-ru}"
 export MEMORY_DB="${MEMORY_DB:-$HOME/golova-memory.db}"
 export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
