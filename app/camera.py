@@ -355,6 +355,8 @@ class Camera:
         When max_frames == 1, returns the most recent frame (best context).
         When max_frames > 1, evenly samples across the window including
         PRE_SPEECH_SECS lookback for temporal context.
+        If no frame falls in the window, falls back to the newest ring frame
+        (or latest JPEG), which can be newer than speech_end.
         """
         if max_frames > 1:
             window_start = speech_start - PRE_SPEECH_SECS

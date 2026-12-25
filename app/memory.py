@@ -11,7 +11,7 @@ Memory layers:
 Prompt trimming: raw history is never replayed into the VLM prompt. The prompt
 receives a bounded context: persona + today's (or yesterday's) summary +
 up to 3 earlier events + the current speaker line. The token budget is
-asserted in build_prompt().
+enforced in build_prompt() (clamped with a warning, never an assert).
 
 Environment variables used by the chat service:
   MEMORY_DB                       SQLite path (default ~/golova-memory.db; 0/off disables)
@@ -250,7 +250,12 @@ class MemoryStore:
             self._db.commit()
 
     def _migrate_persons_schema(self) -> None:
-        """Drop the legacy unused persons table and recreate the A2 schema."""
+        """Drop the legacy unused persons table and recreate the A2 schema.
+
+        Events store speaker_id as TEXT and do not foreign-key persons, so
+        dropping a legacy table cannot orphan events; it only discards legacy
+        persons rows. The current schema is a no-op, so this runs once on old DBs.
+        """
         cols = {row["name"] for row in self._db.execute("PRAGMA table_info(persons)").fetchall()}
         if PERSON_COLUMNS.issubset(cols):
             return
@@ -794,7 +799,17 @@ class MemoryStore:
                 ))
         prompt = "\n".join(p for p in parts if p)
         tokens = estimate_tokens(prompt)
-        assert tokens <= MAX_PROMPT_TOKENS, f"memory prompt too long: {tokens} tokens > {MAX_PROMPT_TOKENS}"
+        if tokens > MAX_PROMPT_TOKENS:
+            # Never crash a turn on a prompt-budget overrun: the 4-chars/token
+            # estimate is approximate and the worst case sits close to the cap.
+            # Clamp the assembled prompt (tail truncation, newlines kept) and
+            # keep going.
+            print(
+                f"[mem] prompt over budget: {tokens} tokens > {MAX_PROMPT_TOKENS}; clamping",
+                flush=True,
+            )
+            limit = MAX_PROMPT_TOKENS * CHARS_PER_TOKEN
+            prompt = prompt[: max(0, limit - 1)].rstrip() + "…"
         return prompt
 
     # ── summarization ─────────────────────────────────────────

@@ -13,6 +13,8 @@ sys.path.insert(0, str(REPO))
 
 import numpy as np
 
+DUMMY_AUDIO = np.zeros(1600, dtype=np.float32)
+
 import app.memory as memory_mod
 from app.presence import extract_context_fact, learn_context_fact
 from app.memory import (
@@ -217,6 +219,27 @@ def test_worst_case_prompt_budget(tmp):
     mem.close()
 
 
+def test_prompt_over_budget_clamps(tmp):
+    import contextlib
+    import io
+    db = os.path.join(tmp, "m3c.db")
+    mem = MemoryStore(db)
+    now = time.time()
+    persona = "You are Golova. " + ("detail " * 200)
+    old_limit = memory_mod.MAX_PROMPT_TOKENS
+    buf = io.StringIO()
+    try:
+        memory_mod.MAX_PROMPT_TOKENS = 60
+        with contextlib.redirect_stdout(buf):
+            prompt = mem.build_prompt(persona, now=now)
+        assert estimate_tokens(prompt) <= 60, estimate_tokens(prompt)
+        assert len(prompt) <= 60 * memory_mod.CHARS_PER_TOKEN
+        assert "prompt over budget" in buf.getvalue()
+    finally:
+        memory_mod.MAX_PROMPT_TOKENS = old_limit
+        mem.close()
+
+
 def test_summary_worker_and_busy(tmp):
     db = os.path.join(tmp, "m4.db")
     mem = MemoryStore(db)
@@ -268,7 +291,7 @@ def test_process_utterance_logging(tmp):
         llm = FakeChatLLM()
         bc = BC()
         ans = chat.process_utterance(
-            "dummy", stt=FakeSTT(), llm=llm, cam=FakeCam(), broadcaster=bc,
+            DUMMY_AUDIO, stt=FakeSTT(), llm=llm, cam=FakeCam(), broadcaster=bc,
             ru_mode=True, memory=mem,
         )
         assert ans == "Я вижу флаг на стене."
@@ -319,7 +342,7 @@ def test_process_utterance_without_memory_unchanged(tmp):
 
     llm = FakeChatLLM()
     bc = BC()
-    ans = chat.process_utterance("dummy", stt=FakeSTT(), llm=llm, cam=FakeCam(), broadcaster=bc, ru_mode=False)
+    ans = chat.process_utterance(DUMMY_AUDIO, stt=FakeSTT(), llm=llm, cam=FakeCam(), broadcaster=bc, ru_mode=False)
     assert ans == "It is a flag."
     assert llm.calls == ["You are Golova."]
     assert [m["type"] for m in bc.msgs] == ["transcript", "token", "done"]
@@ -712,7 +735,7 @@ def test_process_utterance_facts_extraction(tmp):
         console = Console(quiet=True)
         llm = FactLLM()
         ans = chat.process_utterance(
-            "dummy", stt=FactSTT("This is an art space. What do you see?"), llm=llm,
+            DUMMY_AUDIO, stt=FactSTT("This is an art space. What do you see?"), llm=llm,
             cam=FakeCam(), broadcaster=BC(), ru_mode=False, memory=mem, console=console,
         )
         assert ans == "I see a red flag."
@@ -727,7 +750,7 @@ def test_process_utterance_facts_extraction(tmp):
         # Non-trigger question: no extraction VLM call, no new fact.
         llm2 = FactLLM()
         ans2 = chat.process_utterance(
-            "dummy", stt=FactSTT("What do you see?"), llm=llm2, cam=FakeCam(),
+            DUMMY_AUDIO, stt=FactSTT("What do you see?"), llm=llm2, cam=FakeCam(),
             broadcaster=BC(), ru_mode=False, memory=mem, console=console,
         )
         assert ans2 == "I see a red flag."
@@ -738,7 +761,7 @@ def test_process_utterance_facts_extraction(tmp):
         os.environ["FACTS_ENABLED"] = "0"
         llm3 = FactLLM()
         chat.process_utterance(
-            "dummy", stt=FactSTT("This is a room. What do you see?"), llm=llm3,
+            DUMMY_AUDIO, stt=FactSTT("This is a room. What do you see?"), llm=llm3,
             cam=FakeCam(), broadcaster=BC(), ru_mode=False, memory=mem, console=console,
         )
         assert not any("Did the person state where they are" in c for c in llm3.calls)
@@ -878,6 +901,7 @@ def main():
         ("summarize_flow", test_summarize_flow),
         ("prompt_context_and_budget", test_prompt_context_and_budget),
         ("worst_case_prompt_budget", test_worst_case_prompt_budget),
+        ("prompt_over_budget_clamps", test_prompt_over_budget_clamps),
         ("summary_worker_and_busy", test_summary_worker_and_busy),
         ("process_utterance_logging", test_process_utterance_logging),
         ("process_utterance_without_memory_unchanged", test_process_utterance_without_memory_unchanged),

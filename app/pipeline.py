@@ -729,6 +729,17 @@ class MicRecorder:
         self.listening.set()
         self._paused_at: Optional[float] = None
         self._dropped_chunks = 0
+        self._orphan_drops = 0
+        self._chunk_count = 0
+        self._last_chunk_ts: Optional[float] = None
+        self._last_nonzero_ts: Optional[float] = None
+        self._last_signal_ts: Optional[float] = None
+        self._capture_started_ts: Optional[float] = None
+        self._rms_window_max = 0.0
+        self._rms_window_ts = 0.0
+        self._watchdog_started = False
+        self._capture_48k_stereo = False
+        self._vad_noise_floor = 0.0
         self._waiting_first_chunk = False
         self.speech_active = threading.Event()  # set by vad_loop while a phrase is in progress
         self._speech_lock = threading.Lock()
@@ -855,7 +866,7 @@ class MicRecorder:
         wd_ticks = 0
         wd_last_drops = -1
         wd_last_orphans = -1
-        wd_last_chunks = 0
+        wd_last_chunks = int(getattr(self, "_chunk_count", 0))
         wd_trickle_ticks = 0
         while self.alive:
             time.sleep(1.0)
@@ -887,11 +898,15 @@ class MicRecorder:
                 wd_last_chunks = chunks_now
                 started_r = getattr(self, "_capture_started_ts", None)
                 in_grace = started_r is not None and (time.monotonic() - started_r) < 8.0
-                if not in_grace and chunk_rate < 10:
+                # A busy CPU (VLM decode + Whisper + Piper) can briefly dip
+                # delivery below the ~31 chunks/s nominal rate without the
+                # stream being dead, so trip only below 15 chunks/s for 3
+                # consecutive seconds (a truly orphaned stream trickles ~1/s).
+                if not in_grace and chunk_rate < 15:
                     wd_trickle_ticks += 1
                 else:
                     wd_trickle_ticks = 0
-                if wd_trickle_ticks >= 2:
+                if wd_trickle_ticks >= 3:
                     self.console.print(
                         f"  [yellow]mic trickle ({chunk_rate}/s, expect ~31); restarting capture[/yellow]"
                     )
@@ -936,7 +951,8 @@ class MicRecorder:
                 # (never the 5 s rms log window, which resets).
                 # A dead stream delivers exact zeros (both backends; quiet-room
                 # ambient always has nonzero LSBs).
-                silent = (now - getattr(self, "_last_nonzero_ts", now)) >= 10.0
+                last_nonzero = getattr(self, "_last_nonzero_ts", None)
+                silent = (now - (last_nonzero if last_nonzero is not None else now)) >= 10.0
                 silent_max = getattr(self, "_rms_window_max", 0.0)
                 healthy_signal = not silent
                 if stall < 5.0 and healthy_signal:
