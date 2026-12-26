@@ -78,6 +78,85 @@ def _gpu_pct() -> Optional[float]:
     return None
 
 
+def _read_cpu_temp_c() -> Optional[float]:
+    """CPU temperature in Celsius from Jetson thermal_zone sysfs."""
+    try:
+        temps = {}
+        for zone in Path("/sys/class/thermal").glob("thermal_zone*"):
+            try:
+                name = (zone / "type").read_text().strip()
+                temps[name] = float((zone / "temp").read_text().strip()) / 1000.0
+            except Exception:
+                continue
+        for key in ("cpu-thermal", "tj-thermal", "soc0-thermal", "soc1-thermal", "gpu-thermal"):
+            if key in temps:
+                return round(temps[key], 1)
+    except Exception:
+        pass
+    return None
+
+
+def _read_power_w() -> Optional[float]:
+    """VDD_IN board power in watts from the INA3221 hwmon (in1 mV * curr1 mA / 1e6)."""
+    try:
+        for hw in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+            try:
+                if (hw / "name").read_text().strip().lower() != "ina3221":
+                    continue
+            except Exception:
+                continue
+            for idx in range(1, 4):
+                try:
+                    label = (hw / f"in{idx}_label").read_text().strip().upper()
+                    if label != "VDD_IN":
+                        continue
+                    volts = float((hw / f"in{idx}_input").read_text().strip()) / 1000.0
+                    amps = float((hw / f"curr{idx}_input").read_text().strip()) / 1000.0
+                    return round(volts * amps, 2)
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
+def _nvpmodel_info() -> dict:
+    """Current nvpmodel power mode, supported mode names and nominal limit (W)."""
+    modes: list[str] = []
+    names: dict[int, str] = {}
+    try:
+        for line in Path("/etc/nvpmodel.conf").read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"\s*<\s*POWER_MODEL\s+ID=(\d+)\s+NAME=([^>\s]+)", line)
+            if m:
+                mid = int(m.group(1))
+                name = m.group(2).strip()
+                names[mid] = name
+                modes.append(name)
+    except Exception:
+        pass
+    current_id = None
+    try:
+        m = re.search(r"pmode:(\d+)", Path("/var/lib/nvpmodel/status").read_text())
+        if m:
+            current_id = int(m.group(1))
+    except Exception:
+        pass
+    mode = names.get(current_id) if current_id is not None else None
+    limit_w = None
+    if mode:
+        m = re.match(r"(\d+(?:\.\d+)?)\s*W", mode, re.IGNORECASE)
+        if m:
+            limit_w = float(m.group(1))
+        elif "MAXN" in mode.upper():
+            limit_w = 25.0
+    return {
+        "name": mode,
+        "id": current_id,
+        "modes": modes,
+        "limit_w": limit_w,
+    }
+
+
 def _ram_usage_mb() -> tuple[int, int]:
     total_kb = avail_kb = None
     try:
@@ -136,11 +215,18 @@ class SystemStats(threading.Thread):
             cpu = self._cpu_pct
         used_mb, total_mb = _ram_usage_mb()
         short, full = platform_names()
+        pm = _nvpmodel_info()
         return {
             "cpu_pct": cpu,
             "gpu_pct": _gpu_pct(),
             "ram_used_mb": used_mb,
             "ram_total_mb": total_mb,
+            "cpu_temp_c": _read_cpu_temp_c(),
+            "power_w": _read_power_w(),
+            "power_mode": pm.get("name"),
+            "power_mode_id": pm.get("id"),
+            "power_modes": pm.get("modes") or [],
+            "power_limit_w": pm.get("limit_w"),
             "platform": short,
             "platform_full": full,
         }
@@ -181,6 +267,7 @@ class Broadcaster:
         self._speaker_volume_setter: Optional[Callable[[int], dict]] = None
         self._info_provider: Optional[Callable[[], dict]] = None
         self._vad_getter: Optional[Callable[[], str]] = None
+        self._status_getter: Optional[Callable[[], str]] = None
 
     def set_loop(self, loop: asyncio.AbstractEventLoop):
         self._loop = loop
@@ -234,6 +321,17 @@ class Broadcaster:
 
     def configure_vad(self, getter: Callable[[], str]):
         self._vad_getter = getter
+
+    def configure_status(self, getter: Callable[[], str]):
+        self._status_getter = getter
+
+    def get_status(self) -> Optional[str]:
+        if not self._status_getter:
+            return None
+        try:
+            return str(self._status_getter())
+        except Exception:
+            return None
 
     def get_vad_state(self) -> Optional[str]:
         if not self._vad_getter:
@@ -335,6 +433,9 @@ def create_app(broadcaster: Broadcaster, control: Optional[object] = None) -> Fa
         vad = broadcaster.get_vad_state()
         if vad:
             stats["vad"] = vad
+        stage = broadcaster.get_status()
+        if stage:
+            stats["stage"] = stage
         return JSONResponse(stats)
 
     @app.get("/")
@@ -357,6 +458,9 @@ def create_app(broadcaster: Broadcaster, control: Optional[object] = None) -> Fa
         if info:
             q.put_nowait(info)
         q.put_nowait({"type": "ptt_state", "active": broadcaster.ptt_active})
+        stage = broadcaster.get_status()
+        if stage:
+            q.put_nowait({"type": "status", "stage": stage})
         q.put_nowait(broadcaster.get_speaker_state())
 
         async def _sender():

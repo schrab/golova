@@ -462,3 +462,11 @@ Quick reference (full copy: `C:\Users\schra\jetson\CONNECTION.md`):
 
 - Installed Piper ru_RU-ruslan-medium (voices/ru_RU-ruslan-medium.onnx 63,221,984 bytes + .onnx.json from https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/ruslan/medium/); added VOICE_LABELS entry "Ruslan (medium, male)", download_models.py entry, committed .onnx.json; selectable in Controls TTS voice dropdown; default remains ru_RU-dmitri-medium.
 - Added Shutdown Jetson button next to Restart bot / Restart Jetson: helper verb shutdown (systemd-run --on-active=1 systemctl poweroff), sudoers allow-list entry, ControlPlane.shutdown requiring confirm "SHUTDOWN", POST /api/control/shutdown (202), UI modal requires typing SHUTDOWN and shows a static shutting-down overlay. Unit-tested; not fired live (same as reboot).
+
+## UI cleanup + live status + resource telemetry (Dec 26 2026)
+
+- Combined the audio block and Controls into one two-column Controls panel (audio left: Speaker/Volume/Mic gain; settings right: Camera/VLM/TTS/action buttons); header holds live status pill + Mute mic. Removed Status/Listening row under Platform and "Voice: ..." text next to TTS selector. Compact rows/selects; stacks to 1 col <=900px.
+- Live status: added server status watcher pushing WS {"type":"status","stage":...} (listening/recording/transcribing/thinking/speaking; ptt_state false -> muted) computed from PipelineStateMachine + mic.speech_active; /stats includes stage; UI updates pipelineStage from status WS and /stats. Previously no status WS was sent, so pill stayed green "Listening...".
+- Speaker label bug: volume/select setters bypassed _speaker_state_for_ui label enrichment; wrapped with _apply_ui_speaker_labels; live WS set_speaker_volume kept label I2S2 DAC.
+- Telemetry: /stats adds cpu_temp_c (cpu-thermal 54.2C), power_w (INA3221 VDD_IN = in1 mV * curr1 mA / 1e6 = ~6.62 W), power_mode MAXN_SUPER (id 2), power_modes [15W, 25W, MAXN_SUPER] (no 7W on this Orin Nano config), power_limit_w 25.0; UI adds CPU temp bar and Power W bar with mode sublabel/tooltip.
+- Tests: test_control 20/20; /stats live verified.

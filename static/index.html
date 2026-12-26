@@ -167,6 +167,24 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   margin-left:2px;vertical-align:text-bottom;animation:blink .7s step-end infinite}
 @keyframes blink{50%{opacity:0}}
 .empty-state{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--dim);font-size:.95rem;text-align:center;padding:16px}
+/* Combined audio + controls panel (two columns) */
+.ctrl-head{padding:5px 10px;font-size:.86rem;gap:8px}
+.ctrl-head-title{display:flex;align-items:baseline;gap:6px;min-width:0}
+.ctrl-hint{font-size:.7rem;font-weight:400;color:var(--warn)}
+.ctrl-head-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ctrl-head .ptt-btn{padding:3px 10px;font-size:.78rem}
+.ctrl-head .ptt-btn svg{width:14px;height:14px}
+.ctrl-cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px 16px;padding:7px 10px 8px;align-items:start}
+.ctrl-col{display:flex;flex-direction:column;gap:6px;min-width:0}
+.ctrl-col .audio-route{grid-template-columns:58px minmax(0,1fr) minmax(0,72px);padding:0;gap:6px;font-size:.78rem}
+.ctrl-col .audio-route .speaker-select{height:26px;padding:3px 8px;font-size:.78rem}
+.ctrl-col .volume-route{grid-template-columns:58px 26px minmax(0,1fr) 42px 26px;padding:0;gap:6px;font-size:.78rem}
+.ctrl-col .mic-route{grid-template-columns:58px minmax(0,1fr) 48px;padding:0;gap:6px;font-size:.78rem}
+.ctrl-col .mic-warn,.ctrl-col .mic-err{grid-column:1/4;margin:0}
+.ctrl-col .ctrl-row{grid-template-columns:58px minmax(0,1fr) auto minmax(0,110px)}
+.ctrl-col .ctrl-status{font-size:.7rem}
+.resource-sub{font-size:.66rem;color:var(--dim);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:900px){.ctrl-cols{grid-template-columns:1fr}}
 @media(max-width:768px){
   .main{flex-direction:column}
   .left{flex:0 0 auto;flex-basis:auto!important;width:100%;min-width:0;border-bottom:1px solid var(--border);max-height:50vh}
@@ -225,6 +243,21 @@ body.resizing iframe,body.resizing img{pointer-events:none}
           </div>
           <div class="stat-bar"><div class="stat-bar-fill green" id="ramBar" style="width:0%"></div></div>
         </div>
+        <div class="resource-stat">
+          <div class="resource-top">
+            <span class="resource-label">CPU temp</span>
+            <span class="resource-value" id="tempVal">--°C</span>
+          </div>
+          <div class="stat-bar"><div class="stat-bar-fill green" id="tempBar" style="width:0%"></div></div>
+        </div>
+        <div class="resource-stat">
+          <div class="resource-top">
+            <span class="resource-label">Power</span>
+            <span class="resource-value" id="powerVal">-- W</span>
+          </div>
+          <div class="stat-bar"><div class="stat-bar-fill green" id="powerBar" style="width:0%"></div></div>
+          <div class="resource-sub" id="powerMode">--</div>
+        </div>
         <div class="resource-stat platform-stat">
           <div class="resource-top">
             <span class="resource-label">Platform</span>
@@ -234,7 +267,6 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       </div>
       <div class="sys-info-grid">
         <div class="sys-info-item"><span class="label">STT</span><span class="val" id="modelSTT">--</span></div>
-        <div class="sys-info-item"><span class="label">Status</span><span class="val" id="robotConn">--</span></div>
         <div class="sys-info-item"><span class="label">VLM</span><span class="val" id="modelVLM">--</span></div>
         <div class="sys-info-item"><span class="label">TTS</span><span class="val" id="modelTTS">--</span></div>
         <div class="sys-info-item"><span class="label">VAD</span><span class="val" id="modelVAD">--</span></div>
@@ -249,62 +281,65 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 
   <!-- Right: controls, system details, conversation -->
   <div class="right">
-    <div class="panel pipe-panel">
-      <div class="pipe-row">
-        <span class="pipe-status" id="pipeStatus" role="status" aria-live="polite">Connecting...</span>
-        <button class="ptt-btn live" id="pttBtn" title="Waiting for microphone state" aria-label="Microphone control" disabled>
-          <svg id="micIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/><line id="micSlash" x1="1" y1="1" x2="23" y2="23" stroke="currentColor" stroke-width="2.5"/></svg>
-          <span id="pttLabel">Connecting...</span>
-        </button>
-      </div>
-      <div class="audio-route">
-        <label for="speakerSelect">Speaker</label>
-        <select class="speaker-select" id="speakerSelect" disabled>
-          <option>Detecting outputs...</option>
-        </select>
-        <span class="speaker-status" id="speakerStatus"></span>
-      </div>
-      <div class="volume-route">
-        <label for="speakerVolume">Volume</label>
-        <button class="volume-btn" id="volumeDown" type="button" aria-label="Decrease speaker volume" disabled>&minus;</button>
-        <input class="volume-slider" id="speakerVolume" type="range" min="0" max="100" step="1" value="90" aria-label="Speaker volume" disabled>
-        <output class="volume-value" id="volumeValue" for="speakerVolume">--%</output>
-        <button class="volume-btn" id="volumeUp" type="button" aria-label="Increase speaker volume" disabled>+</button>
-      </div>
-      <div class="mic-route">
-        <label for="micGain">Mic gain</label>
-        <input class="volume-slider" id="micGain" type="range" min="5" max="30" step="0.5" value="30" aria-label="Mic gain" disabled>
-        <output class="volume-value" id="micGainValue" for="micGain">&times;--</output>
-        <span class="mic-warn" id="micGainWarn">High gain may cause echo/feedback.</span>
-        <span class="mic-err" id="micGainErr"></span>
-      </div>
-    </div>
-
     <div class="panel ctrl-panel">
-      <div class="panel-hdr"><span>Controls</span><span style="font-size:.75rem;font-weight:400" id="ctrlHint"></span></div>
-      <div class="ctrl-body">
-        <div class="ctrl-row">
-          <label for="cameraPreset">Camera</label>
-          <select class="speaker-select" id="cameraPreset" disabled><option>Loading...</option></select>
-          <button class="ctrl-btn" id="cameraApply" type="button" disabled>Apply</button>
-          <div class="ctrl-status" id="cameraStatus"></div>
+      <div class="panel-hdr ctrl-head">
+        <span class="ctrl-head-title">Controls <span class="ctrl-hint" id="ctrlHint"></span></span>
+        <div class="ctrl-head-right">
+          <span class="pipe-status" id="pipeStatus" role="status" aria-live="polite">Connecting...</span>
+          <button class="ptt-btn live" id="pttBtn" title="Waiting for microphone state" aria-label="Microphone control" disabled>
+            <svg id="micIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/><line id="micSlash" x1="1" y1="1" x2="23" y2="23" stroke="currentColor" stroke-width="2.5"/></svg>
+            <span id="pttLabel">Connecting...</span>
+          </button>
         </div>
-        <div class="ctrl-row">
-          <label for="vlmProfile">VLM</label>
-          <select class="speaker-select" id="vlmProfile" disabled><option>Loading...</option></select>
-          <button class="ctrl-btn" id="vlmApply" type="button" disabled>Apply</button>
-          <div class="ctrl-status" id="vlmStatus"></div>
+      </div>
+      <div class="ctrl-cols">
+        <div class="ctrl-col audio-col">
+          <div class="audio-route">
+            <label for="speakerSelect">Speaker</label>
+            <select class="speaker-select" id="speakerSelect" disabled>
+              <option>Detecting outputs...</option>
+            </select>
+            <span class="speaker-status" id="speakerStatus"></span>
+          </div>
+          <div class="volume-route">
+            <label for="speakerVolume">Volume</label>
+            <button class="volume-btn" id="volumeDown" type="button" aria-label="Decrease speaker volume" disabled>&minus;</button>
+            <input class="volume-slider" id="speakerVolume" type="range" min="0" max="100" step="1" value="90" aria-label="Speaker volume" disabled>
+            <output class="volume-value" id="volumeValue" for="speakerVolume">--%</output>
+            <button class="volume-btn" id="volumeUp" type="button" aria-label="Increase speaker volume" disabled>+</button>
+          </div>
+          <div class="mic-route">
+            <label for="micGain">Mic gain</label>
+            <input class="volume-slider" id="micGain" type="range" min="5" max="30" step="0.5" value="30" aria-label="Mic gain" disabled>
+            <output class="volume-value" id="micGainValue" for="micGain">&times;--</output>
+            <span class="mic-warn" id="micGainWarn">High gain may cause echo/feedback.</span>
+            <span class="mic-err" id="micGainErr"></span>
+          </div>
         </div>
-        <div class="ctrl-row">
-          <label for="ttsVoice">TTS voice</label>
-          <select class="speaker-select" id="ttsVoice" disabled><option>Loading...</option></select>
-          <button class="ctrl-btn" id="ttsApply" type="button" disabled>Apply</button>
-          <div class="ctrl-status" id="ttsStatus"></div>
-        </div>
-        <div class="ctrl-actions">
-          <button class="ctrl-btn" id="restartBot" type="button" disabled>Restart bot</button>
-          <button class="ctrl-btn danger" id="restartJetson" type="button" disabled>Restart Jetson</button>
-          <button class="ctrl-btn danger" id="shutdownJetson" type="button" disabled>Shutdown Jetson</button>
+        <div class="ctrl-col settings-col">
+          <div class="ctrl-row">
+            <label for="cameraPreset">Camera</label>
+            <select class="speaker-select" id="cameraPreset" disabled><option>Loading...</option></select>
+            <button class="ctrl-btn" id="cameraApply" type="button" disabled>Apply</button>
+            <div class="ctrl-status" id="cameraStatus"></div>
+          </div>
+          <div class="ctrl-row">
+            <label for="vlmProfile">VLM</label>
+            <select class="speaker-select" id="vlmProfile" disabled><option>Loading...</option></select>
+            <button class="ctrl-btn" id="vlmApply" type="button" disabled>Apply</button>
+            <div class="ctrl-status" id="vlmStatus"></div>
+          </div>
+          <div class="ctrl-row">
+            <label for="ttsVoice">TTS voice</label>
+            <select class="speaker-select" id="ttsVoice" disabled><option>Loading...</option></select>
+            <button class="ctrl-btn" id="ttsApply" type="button" disabled>Apply</button>
+            <div class="ctrl-status" id="ttsStatus"></div>
+          </div>
+          <div class="ctrl-actions">
+            <button class="ctrl-btn" id="restartBot" type="button" disabled>Restart bot</button>
+            <button class="ctrl-btn danger" id="restartJetson" type="button" disabled>Restart Jetson</button>
+            <button class="ctrl-btn danger" id="shutdownJetson" type="button" disabled>Shutdown Jetson</button>
+          </div>
         </div>
       </div>
     </div>
@@ -418,7 +453,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 
     const labels = {
       connecting:'Connecting...', muted:'Mic muted', listening:'Listening...',
-      recording:'Recording...', transcribing:'Transcribing...',
+      recording:'Hearing speech...', transcribing:'Transcribing...',
       thinking:'Thinking...', speaking:'Speaking...'
     };
     let text = labels[stage];
@@ -436,13 +471,6 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       stage === 'connecting' ? '' : 'busy'
     );
 
-    const sys = $('robotConn');
-    if(sys){
-      if(isError) sys.textContent = text;
-      else if(stage === 'connecting' || stage === 'muted') sys.textContent = 'Ready';
-      else sys.textContent = text.replace('...', '');
-      sys.style.color = isError ? 'var(--danger)' : '';
-    }
   }
 
   function onStatus(msg){
@@ -530,6 +558,37 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     if(msg.vad){
       $('modelVAD').textContent = 'Silero VAD ' + msg.vad;
     }
+    if(msg.stage && pipelineStage.indexOf('error') !== 0 && msg.stage !== pipelineStage){
+      pipelineStage = msg.stage;
+      renderPipelineStatus();
+    }
+    if(Number.isFinite(msg.cpu_temp_c)){
+      const temp = msg.cpu_temp_c;
+      $('tempVal').textContent = temp.toFixed(0) + '\u00b0C';
+      $('tempVal').title = temp.toFixed(1) + ' \u00b0C (cpu-thermal)';
+      $('tempBar').style.width = Math.max(0, Math.min(100, temp)).toFixed(0) + '%';
+      $('tempBar').className = 'stat-bar-fill ' + (temp >= 80 ? 'red' : temp >= 65 ? 'amber' : 'green');
+    } else {
+      $('tempVal').textContent = '--\u00b0C';
+      $('tempBar').style.width = '0%';
+    }
+    if(Number.isFinite(msg.power_w)){
+      const watts = msg.power_w;
+      const limit = Number.isFinite(msg.power_limit_w) && msg.power_limit_w > 0 ? msg.power_limit_w : 25;
+      const pct = watts / limit * 100;
+      $('powerVal').textContent = watts.toFixed(1) + ' W';
+      $('powerVal').title = watts.toFixed(2) + ' W VDD_IN (limit ' + limit.toFixed(0) + ' W)';
+      $('powerBar').style.width = Math.max(0, Math.min(100, pct)).toFixed(0) + '%';
+      $('powerBar').className = 'stat-bar-fill ' + (pct >= 90 ? 'red' : pct >= 70 ? 'amber' : 'green');
+      if(msg.power_mode){
+        $('powerMode').textContent = msg.power_mode;
+        const modes = Array.isArray(msg.power_modes) && msg.power_modes.length ? ' \u00b7 supported: ' + msg.power_modes.join(', ') : '';
+        $('powerMode').title = 'Power mode: ' + msg.power_mode + modes + ' \u00b7 limit ' + limit.toFixed(0) + ' W';
+      }
+    } else {
+      $('powerVal').textContent = '-- W';
+      $('powerBar').style.width = '0%';
+    }
   }
 
   function onStats(msg){
@@ -551,7 +610,6 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     if(sys.vlm) $('modelVLM').textContent = sys.vlm;
     if(sys.tts) $('modelTTS').textContent = sys.tts;
     if(sys.vad) $('modelVAD').textContent = sys.vad;
-    if(sys.status) $('robotConn').textContent = sys.status;
     if(sys.platform || msg.platform){
       const p = sys.platform || msg.platform;
       $('platformFooter').textContent = p;
@@ -765,6 +823,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       controlCurrent.tts = tts.active || (st.tts && st.tts.voice) || null;
       const voices = (tts.voices || (st.tts && st.tts.voices) || []).map(v => ({id:v.id, label:(v.label || v.id) + (v.available === false ? ' (unavailable)' : ''), disabled:v.available === false}));
       fillSelect($('ttsVoice'), voices, controlCurrent.tts);
+      if($('ttsStatus').textContent.indexOf('Voice:') === 0) setStatus('ttsStatus', '', false);
 
       const aud = audR.status === 200 ? audR.data : (st.audio || {});
       if(audR.status === 200 && Number.isFinite(aud.mic_gain)){
@@ -919,9 +978,8 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     try{
       const r = await apiRequest('/api/tts/voice', {method:'POST', body:JSON.stringify({voice})});
       if(r.status === 200){
-        const msg = r.data.message || 'Voice updated';
         await loadControls();
-        setStatus('ttsStatus', msg, false);
+        setStatus('ttsStatus', '', false);
       } else if(r.status === 409){
         setStatus('ttsStatus', 'Wait for the current answer to finish.', true);
       } else {

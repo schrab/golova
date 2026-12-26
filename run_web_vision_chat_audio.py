@@ -200,12 +200,9 @@ def _ui_speaker_label(sink_id: str, default_label: str) -> str:
     return default_label
 
 
-def _speaker_state_for_ui(mic, tts) -> dict:
-    """Speaker selector state: real descriptions, or always at least one output entry."""
-    try:
-        state = dict(mic.speaker_state())
-    except Exception as exc:
-        state = {"speakers": [], "selected": None, "error": str(exc)}
+def _apply_ui_speaker_labels(state: dict) -> dict:
+    """Relabel sink entries consistently (I2S2 DAC instead of Jetson Audio)."""
+    state = dict(state)
     speakers = list(state.get("speakers") or [])
     if speakers:
         desc = _pactl_sink_descriptions()
@@ -217,7 +214,17 @@ def _speaker_state_for_ui(mic, tts) -> dict:
             item["label"] = _ui_speaker_label(sid, label)
             enriched.append(item)
         state["speakers"] = enriched
-        return state
+    return state
+
+
+def _speaker_state_for_ui(mic, tts) -> dict:
+    """Speaker selector state: real descriptions, or always at least one output entry."""
+    try:
+        state = dict(mic.speaker_state())
+    except Exception as exc:
+        state = {"speakers": [], "selected": None, "error": str(exc)}
+    if state.get("speakers"):
+        return _apply_ui_speaker_labels(state)
     tts_sink = getattr(tts, "sink", None) if tts is not None else None
     if tts_sink:
         low = tts_sink.lower()
@@ -240,6 +247,16 @@ def _speaker_state_for_ui(mic, tts) -> dict:
     state["speakers"] = [{"id": rid, "label": _ui_speaker_label(rid, label)}]
     state["selected"] = rid
     return state
+
+
+def _select_speaker_for_ui(mic, sink_id: str) -> dict:
+    """Select output and return UI-labelled speaker state (no Jetson Audio flash)."""
+    return _apply_ui_speaker_labels(mic.select_speaker(sink_id))
+
+
+def _set_speaker_volume_for_ui(mic, volume: int) -> dict:
+    """Set volume and return UI-labelled speaker state (no Jetson Audio flash)."""
+    return _apply_ui_speaker_labels(mic.set_speaker_volume(volume))
 
 
 def _audio_debug_on() -> bool:
@@ -1091,12 +1108,41 @@ def main():
     broadcaster = Broadcaster()
     broadcaster.configure_speakers(
         lambda: _speaker_state_for_ui(mic, tts),
-        mic.select_speaker,
-        mic.set_speaker_volume,
+        lambda sink_id: _select_speaker_for_ui(mic, sink_id),
+        lambda volume: _set_speaker_volume_for_ui(mic, int(volume)),
     )
+
+    def _current_stage() -> str:
+        st = state_machine.state
+        if st == PipelineState.STT:
+            return "transcribing"
+        if st == PipelineState.THINKING:
+            return "thinking"
+        if st == PipelineState.SPEAKING:
+            return "speaking"
+        speech = getattr(mic, "speech_active", None)
+        if speech is not None and speech.is_set():
+            return "recording"
+        return "listening"
+
+    broadcaster.configure_status(_current_stage)
     broadcaster.configure_vad(
         lambda: "speaking" if getattr(mic, "speech_active", None) is not None and mic.speech_active.is_set() else "idle"
     )
+
+    def _status_broadcast_loop():
+        last_stage = None
+        while True:
+            try:
+                stage = _current_stage()
+                if stage != last_stage:
+                    broadcaster.send({"type": "status", "stage": stage})
+                    last_stage = stage
+            except Exception:
+                pass
+            time.sleep(0.1)
+
+    threading.Thread(target=_status_broadcast_loop, daemon=True, name="status-broadcast").start()
 
     # ── A2: presence trigger + auto-enrollment (ONNX, env-gated) ──
     runtime_state = RuntimeState()

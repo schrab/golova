@@ -540,8 +540,27 @@ def test_ui_has_controls(_tmp=None):
     html = (REPO / "static" / "index.html").read_text(encoding="utf-8")
     for token in ('id="cameraPreset"', 'id="vlmProfile"', 'id="ttsVoice"', 'id="micGain"',
                   'id="restartBot"', 'id="restartJetson"', 'id="shutdownJetson"', 'id="confirmModal"', 'id="restartOverlay"',
+                  'id="pipeStatus"', 'id="pttBtn"', 'id="tempVal"', 'id="tempBar"', 'id="powerVal"', 'id="powerBar"', 'id="powerMode"',
+                  'ctrl-cols', 'Hearing speech',
                   '/api/control/state', '/api/audio/mic-gain', '/api/tts/voice', '/api/vlm/switch', '/api/control/shutdown'):
         assert token in html, token
+    assert 'id="robotConn"' not in html, "removed Status/Listening row is back"
+    assert "setStatus('ttsStatus', msg" not in html, "active voice text must not be printed next to the TTS selector"
+    assert 'id="speakerSelect"' in html and 'id="speakerVolume"' in html
+
+
+def test_system_telemetry_and_status(_tmp=None):
+    from app.web import Broadcaster, SystemStats, _nvpmodel_info
+    snap = SystemStats().snapshot()
+    for key in ("cpu_temp_c", "power_w", "power_mode", "power_modes", "power_limit_w"):
+        assert key in snap, key
+    assert isinstance(snap["power_modes"], list)
+    if snap["power_mode"]:
+        assert snap["power_mode"] in snap["power_modes"] or not snap["power_modes"]
+    bc = Broadcaster()
+    assert bc.get_status() is None
+    bc.configure_status(lambda: "transcribing")
+    assert bc.get_status() == "transcribing"
 
 
 def test_helper_rejects_bad_verb(_tmp=None):
@@ -581,6 +600,7 @@ def main():
         ("download_models_includes_denis", test_download_models_includes_denis),
         ("control_api_auth_and_codes", test_control_api_auth_and_codes),
         ("ui_has_controls", test_ui_has_controls),
+        ("system_telemetry_and_status", test_system_telemetry_and_status),
         ("helper_rejects_bad_verb", test_helper_rejects_bad_verb),
     ]
     ok = True
