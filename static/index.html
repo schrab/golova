@@ -65,31 +65,31 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 
 /* Pipeline controls */
 .pipe-panel{flex-shrink:0}
-.pipe-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 16px 10px;flex-wrap:wrap}
-.pipe-status{display:flex;align-items:center;gap:7px;font-size:.95rem;color:var(--dim);white-space:nowrap}
+.pipe-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px 6px;flex-wrap:wrap}
+.pipe-status{display:flex;align-items:center;gap:6px;font-size:.88rem;color:var(--dim);white-space:nowrap}
 .pipe-status::before{content:'';width:8px;height:8px;border-radius:50%;background:var(--dim);flex-shrink:0}
 .pipe-status.live::before{background:var(--accent);box-shadow:0 0 6px var(--accent)}
 .pipe-status.busy::before{background:#58a6ff;box-shadow:0 0 6px #58a6ff}
 .pipe-status.muted::before{background:#8b949e}
 .pipe-status.error{color:var(--danger)}
 .pipe-status.error::before{background:var(--danger);box-shadow:0 0 6px var(--danger)}
-.ptt-btn{display:flex;align-items:center;gap:6px;padding:7px 14px;border-radius:6px;
-  border:1px solid;cursor:pointer;font-size:.95rem;font-weight:600;font-family:inherit;transition:all .2s;outline:none;flex-shrink:0}
+.ptt-btn{display:flex;align-items:center;gap:6px;padding:5px 12px;border-radius:6px;
+  border:1px solid;cursor:pointer;font-size:.86rem;font-weight:600;font-family:inherit;transition:all .2s;outline:none;flex-shrink:0}
 .ptt-btn svg{width:16px;height:16px;flex-shrink:0}
 .ptt-btn.live{background:#21262d;border-color:var(--border);color:var(--text)}
 .ptt-btn.live:hover{background:#3a2024;border-color:var(--danger);color:#ffb4ac}
 .ptt-btn.muted{background:#1a4a6e;border-color:#58a6ff;color:#fff}
 .ptt-btn.muted:hover{background:#215d89}
 .ptt-btn:disabled{cursor:not-allowed;opacity:.55}
-.audio-route{display:grid;grid-template-columns:auto minmax(120px,1fr) auto;align-items:center;gap:12px;padding:4px 16px 11px;font-size:.9rem}
+.audio-route{display:grid;grid-template-columns:auto minmax(120px,1fr) auto;align-items:center;gap:8px;padding:2px 12px 7px;font-size:.84rem}
 .audio-route label,.volume-route label{color:var(--dim);white-space:nowrap}
 .speaker-select{min-width:0;width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);
-  border-radius:6px;padding:7px 10px;font:inherit;outline:none}
+  border-radius:6px;padding:5px 8px;font:inherit;font-size:.84rem;outline:none}
 .speaker-select:focus{border-color:#58a6ff}
 .speaker-select:disabled{color:var(--dim);opacity:.7}
 .speaker-status{color:var(--danger);font-size:.85rem;white-space:nowrap}
-.volume-route{display:grid;grid-template-columns:auto 34px minmax(90px,1fr) 50px 34px;align-items:center;gap:10px;padding:2px 16px 13px;font-size:.9rem}
-.volume-btn{height:32px;border:1px solid var(--border);border-radius:6px;background:#21262d;color:var(--text);cursor:pointer;font:600 1.05rem/1 inherit}
+.volume-route{display:grid;grid-template-columns:auto 30px minmax(90px,1fr) 50px 30px;align-items:center;gap:8px;padding:0 12px 7px;font-size:.84rem}
+.volume-btn{height:26px;border:1px solid var(--border);border-radius:6px;background:#21262d;color:var(--text);cursor:pointer;font:600 1rem/1 inherit}
 .volume-btn:hover:not(:disabled){border-color:#58a6ff;background:#30363d}
 .volume-btn:disabled{cursor:not-allowed;color:var(--dim);opacity:.55}
 .volume-slider{width:100%;height:6px;accent-color:var(--accent);cursor:pointer}
@@ -104,7 +104,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 
 /* System resources */
 .resource-panel{flex-shrink:0}
-.resource-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));gap:7px;padding:8px 10px}
+.resource-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));gap:7px;padding:7px 10px 4px}
 .resource-stat{min-width:0;padding:6px 8px;background:var(--bg);border:1px solid #21262d;border-radius:6px}
 .resource-top{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;font-size:.8rem}
 .resource-label{color:var(--dim);font-weight:600}
@@ -119,19 +119,20 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 
 /* Controls panel */
 .ctrl-panel{flex-shrink:0}
-.ctrl-body{padding:8px 10px;display:flex;flex-direction:column;gap:7px}
-.ctrl-row{display:grid;grid-template-columns:74px minmax(0,1fr) auto;align-items:center;gap:8px;font-size:.82rem}
+.ctrl-panel .panel-hdr{padding:5px 10px;font-size:.86rem}
+.ctrl-body{padding:6px 10px 7px;display:flex;flex-direction:column;gap:5px}
+.ctrl-row{display:grid;grid-template-columns:58px minmax(140px,1fr) auto minmax(0,190px);align-items:center;gap:6px;font-size:.78rem}
 .ctrl-row label{color:var(--dim);white-space:nowrap}
-.ctrl-row .speaker-select{padding:5px 8px;font-size:.82rem}
+.ctrl-row .speaker-select{padding:3px 8px;font-size:.78rem;height:26px}
 .ctrl-row select:disabled,.ctrl-btn:disabled{opacity:.55;cursor:not-allowed}
-.ctrl-btn{height:28px;padding:0 10px;border:1px solid var(--border);border-radius:6px;background:#21262d;color:var(--text);cursor:pointer;font:inherit;font-size:.8rem}
+.ctrl-btn{height:26px;padding:0 9px;border:1px solid var(--border);border-radius:6px;background:#21262d;color:var(--text);cursor:pointer;font:inherit;font-size:.76rem}
 .ctrl-btn:hover:not(:disabled){border-color:#58a6ff;background:#30363d}
 .ctrl-btn.danger{color:#ffb4ac;border-color:#5a2424}
 .ctrl-btn.danger:hover:not(:disabled){background:#3a2024;border-color:var(--danger)}
-.ctrl-status{grid-column:2/4;font-size:.75rem;color:var(--dim);overflow-wrap:anywhere}
+.ctrl-status{font-size:.72rem;color:var(--dim);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ctrl-status.err{color:var(--danger)}
-.ctrl-actions{display:flex;gap:8px;flex-wrap:wrap;padding-top:2px}
-.mic-route{display:grid;grid-template-columns:auto minmax(90px,1fr) 58px;align-items:center;gap:10px;padding:0 16px 13px;font-size:.9rem}
+.ctrl-actions{display:flex;gap:6px;flex-wrap:wrap;padding-top:1px}
+.mic-route{display:grid;grid-template-columns:auto minmax(90px,1fr) 58px;align-items:center;gap:8px;padding:0 12px 8px;font-size:.84rem}
 .mic-route label{color:var(--dim);white-space:nowrap}
 .mic-warn{grid-column:2/4;font-size:.75rem;color:var(--warn);display:none}
 .mic-err{grid-column:2/4;font-size:.75rem;color:var(--danger);display:none}
@@ -149,8 +150,13 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 .overlay .ov-title{font-size:1.05rem;font-weight:600}
 .overlay .ov-msg{font-size:.85rem;color:var(--dim);max-width:420px}
 
+.sys-info-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:3px 14px;padding:0 10px 8px;font-size:.75rem}
+.sys-info-item{display:flex;justify-content:space-between;gap:8px;min-width:0;line-height:1.35}
+.sys-info-item .label{color:var(--dim);white-space:nowrap}
+.sys-info-item .val{color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}
+
 /* Conversation */
-.conv-panel{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.conv-panel{flex:1;display:flex;flex-direction:column;overflow:hidden;min-height:180px}
 .messages{flex:1;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px}
 .msg{padding:8px 12px;border-radius:8px;max-width:95%;font-size:.95rem;line-height:1.45;word-wrap:break-word}
 .msg.user{background:var(--user-bg);align-self:flex-start;border-left:3px solid var(--accent)}
@@ -226,6 +232,13 @@ body.resizing iframe,body.resizing img{pointer-events:none}
           </div>
         </div>
       </div>
+      <div class="sys-info-grid">
+        <div class="sys-info-item"><span class="label">STT</span><span class="val" id="modelSTT">--</span></div>
+        <div class="sys-info-item"><span class="label">Status</span><span class="val" id="robotConn">--</span></div>
+        <div class="sys-info-item"><span class="label">VLM</span><span class="val" id="modelVLM">--</span></div>
+        <div class="sys-info-item"><span class="label">TTS</span><span class="val" id="modelTTS">--</span></div>
+        <div class="sys-info-item"><span class="label">VAD</span><span class="val" id="modelVAD">--</span></div>
+      </div>
     </div>
   </div>
 
@@ -264,17 +277,6 @@ body.resizing iframe,body.resizing img{pointer-events:none}
         <output class="volume-value" id="micGainValue" for="micGain">&times;--</output>
         <span class="mic-warn" id="micGainWarn">High gain may cause echo/feedback.</span>
         <span class="mic-err" id="micGainErr"></span>
-      </div>
-    </div>
-
-    <div class="panel sys-panel">
-      <div class="panel-hdr"><span>System</span></div>
-      <div class="sys-grid">
-        <span class="label">STT</span><span class="val" id="modelSTT">--</span>
-        <span class="label">Status</span><span class="val" id="robotConn">--</span>
-        <span class="label">VLM</span><span class="val" id="modelVLM">--</span>
-        <span class="label">TTS</span><span class="val" id="modelTTS">--</span>
-        <span class="label">VAD</span><span class="val" id="modelVAD">--</span>
       </div>
     </div>
 
@@ -751,22 +753,16 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       controlCurrent.camera = cam.current || (st.camera && st.camera.preset) || null;
       const cams = (cam.presets || (st.camera && st.camera.presets) || []).map(p => ({id:p.id, label:p.label, disabled:false}));
       fillSelect($('cameraPreset'), cams, controlCurrent.camera);
-      if(!$('cameraStatus').classList.contains('err') && !$('cameraStatus').textContent)
-        setStatus('cameraStatus', (cams.find(c=>c.id===controlCurrent.camera)||{}).label || '');
 
       const vlm = vlmR.status === 200 ? vlmR.data : (st.vlm || {});
       controlCurrent.vlm = vlm.active || (st.vlm && st.vlm.profile) || null;
-      const vlms = (vlm.profiles || (st.vlm && st.vlm.profiles) || []).map(p => ({id:p.id, label:(p.label || p.id) + (p.model_name ? ' — ' + p.model_name : ''), disabled:false}));
+      const vlms = (vlm.profiles || (st.vlm && st.vlm.profiles) || []).map(p => ({id:p.id, label:p.label || p.id, disabled:false}));
       fillSelect($('vlmProfile'), vlms, controlCurrent.vlm);
-      if(!$('vlmStatus').classList.contains('err') && !$('vlmStatus').textContent)
-        setStatus('vlmStatus', (vlms.find(v=>v.id===controlCurrent.vlm)||{}).label || '');
 
       const tts = ttsR.status === 200 ? ttsR.data : (st.tts || {});
       controlCurrent.tts = tts.active || (st.tts && st.tts.voice) || null;
       const voices = (tts.voices || (st.tts && st.tts.voices) || []).map(v => ({id:v.id, label:(v.label || v.id) + (v.available === false ? ' (unavailable)' : ''), disabled:v.available === false}));
       fillSelect($('ttsVoice'), voices, controlCurrent.tts);
-      if(!$('ttsStatus').classList.contains('err') && !$('ttsStatus').textContent)
-        setStatus('ttsStatus', (voices.find(v=>v.id===controlCurrent.tts)||{}).label || '');
 
       const aud = audR.status === 200 ? audR.data : (st.audio || {});
       if(audR.status === 200 && Number.isFinite(aud.mic_gain)){
