@@ -450,3 +450,15 @@ Quick reference (full copy: `C:\Users\schra\jetson\CONNECTION.md`):
 - Installed Seeed/NVIDIA camera_overrides.isp at /var/nvidia/nvcam/settings/camera_overrides.isp (root:root 664, 89584 bytes; downloaded https://files.seeedstudio.com/Driver/Camera_overrides.tar.gz); no prior override existed. Restarted nvargus-daemon + golova-audio.
 - Live frame stats before → after: mean BGR 109.7/105.6/124.8 → 98.7/102.2/104.3; R-G left/center/right 19.1/9.2/29.0 → -6.5/7.3/5.2; user confirmed colors fine. Reinstall/revert via scripts/install_camera_overrides.sh [--restart] (backs up existing .bak). Residual window-side gradient may be NoIR IR flare; TV-remote test suggested if it persists.
 - Face gate: accepted greet >=0.08 / enroll >=0.09 at 4:3 normal distance (0.095-0.101); wide gap rejected because live self-cosine 0.83-0.90 and live match #24 met=3. Stale unnamed face rows #20-#25 can be cleared with --clear-face/--purge --unnamed --yes (not auto).
+
+## I2S crackle fix (Dec 26 2026)
+
+- Symptom: periodic crackles in TTS playback independent of output volume. Root cause: PipeWire/ALSA period mismatch on APE I2S2 (ADMAIF1) — ALSA opened the sink at period-size=512 while echo-cancel ran clock.force-quantum=480; pipewire logged 'spa.alsa: front:1p: follower avail:194 delay:194 target:480 thr:480, resync' about every 2 s. Quantum sweep (resyncs in 5 s): 480=2, 240=2, 0=2, 512=0, 1024=0, 960=0.
+- Fix: WirePlumber drop-in deploy/wireplumber/51-golova-i2s.lua -> ~/.config/wireplumber/main.lua.d/51-golova-i2s.lua sets api.alsa.period-size=480, api.alsa.period-num=8 for alsa_output/alsa_input.platform-sound.analog-stereo. scripts/setup_i2s_audio.sh installs it and restarts WirePlumber at service start when changed; golova-audio restarted via fresh echo-cancel module. Verified: period-size=480, resync count 0 in 15 s, user confirmed live playback clean.
+- Startup sink volume default raised 50% -> 90% (I2S_SINK_VOLUME=90 in scripts/start_minimal_audio.sh, UI slider initial value 90); user confirmed high-volume playback clean after the period-size fix.
+- Do not switch AEC_QUANTUM to 512 to match default ALSA period: 512 distorts echo-cancel playback (2nd harmonic -9 dB, 133 phase jumps vs clean at 480).
+
+## Ruslan voice + shutdown button (Dec 26 2026)
+
+- Installed Piper ru_RU-ruslan-medium (voices/ru_RU-ruslan-medium.onnx 63,221,984 bytes + .onnx.json from https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/ruslan/medium/); added VOICE_LABELS entry "Ruslan (medium, male)", download_models.py entry, committed .onnx.json; selectable in Controls TTS voice dropdown; default remains ru_RU-dmitri-medium.
+- Added Shutdown Jetson button next to Restart bot / Restart Jetson: helper verb shutdown (systemd-run --on-active=1 systemctl poweroff), sudoers allow-list entry, ControlPlane.shutdown requiring confirm "SHUTDOWN", POST /api/control/shutdown (202), UI modal requires typing SHUTDOWN and shows a static shutting-down overlay. Unit-tested; not fired live (same as reboot).

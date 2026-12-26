@@ -3,7 +3,7 @@
 
 Downloads:
 - CTranslate2 opus-mt-en-ru int8 -> ~/models/ct2/opus-mt-en-ru (or $CT2_EN_RU_DIR)
-- Piper voices (ru_RU-dmitri-medium default + ru_RU-denis-medium) -> <repo>/voices/<voice>.onnx(.json)
+- Piper voices (ru_RU-dmitri-medium default, ru_RU-denis-medium, ru_RU-ruslan-medium) -> <repo>/voices/<voice>.onnx(.json)
 - A2 face models -> <repo>/models/face/:
     version-RFB-320.onnx  (UltraFace RFB-320 face detector, HF Arm/ultraface-rfb-320-onnx-raspberry)
     w600k_mbf.onnx        (InsightFace MobileFaceNet embedder, from deepinsight/insightface buffalo_sc.zip)
@@ -30,10 +30,11 @@ CT2_DIR = Path(os.path.expanduser(os.environ.get("CT2_EN_RU_DIR", "~/models/ct2/
 VOICE = os.environ.get("PIPER_VOICE", "ru_RU-dmitri-medium")
 PIPER_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
 PIPER_MAIN = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
-PIPER_VOICES = ["ru_RU-dmitri-medium", "ru_RU-denis-medium"]
+PIPER_VOICES = ["ru_RU-dmitri-medium", "ru_RU-denis-medium", "ru_RU-ruslan-medium"]
 PIPER_VOICE_URLS = {
     "ru_RU-dmitri-medium": PIPER_BASE + "/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium",
     "ru_RU-denis-medium": PIPER_MAIN + "/ru/ru_RU/denis/medium/ru_RU-denis-medium",
+    "ru_RU-ruslan-medium": PIPER_MAIN + "/ru/ru_RU/ruslan/medium/ru_RU-ruslan-medium",
 }
 
 ULTRAFACE_URL = (
@@ -71,7 +72,7 @@ def download_ct2():
 
 
 def download_voice(voice=None, voices_dir=None, fetch=None):
-    """Fetch configured Piper voices (dmitri + denis by default).
+    """Fetch configured Piper voices (dmitri + denis + ruslan by default).
 
     Missing/failed downloads are logged and skipped so an existing voice keeps
     working; .onnx stays gitignored while .onnx.json is committed like dmitri's.

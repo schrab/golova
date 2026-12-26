@@ -4,6 +4,7 @@
 #   golova-control restart-bot
 #   golova-control restart-vlm <qwen|qwen35|cosmos>
 #   golova-control reboot
+#   golova-control shutdown
 # Long/self-restarting actions are scheduled via systemd-run so they survive
 # the golova-audio restart and the HTTP handler can return immediately.
 set -u
@@ -16,7 +17,7 @@ log() {
 }
 
 usage() {
-  echo "usage: golova-control restart-bot | restart-vlm <qwen|qwen35|cosmos> | reboot" >&2
+  echo "usage: golova-control restart-bot | restart-vlm <qwen|qwen35|cosmos> | reboot | shutdown" >&2
   exit 2
 }
 
@@ -38,6 +39,13 @@ case "$verb" in
     exec /usr/bin/systemd-run --quiet --collect --on-active=1 \
       --unit="golova-reboot-$(date +%s%N)" \
       /usr/bin/systemctl reboot
+    ;;
+  shutdown)
+    [ "$#" -eq 1 ] || usage
+    log "shutdown requested"
+    exec /usr/bin/systemd-run --quiet --collect --on-active=1 \
+      --unit="golova-shutdown-$(date +%s%N)" \
+      /usr/bin/systemctl poweroff
     ;;
   restart-vlm)
     [ "$#" -eq 2 ] || usage

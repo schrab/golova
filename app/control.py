@@ -3,8 +3,8 @@
 """Allow-listed control plane for the Golova Web UI.
 
 No arbitrary shell commands or paths: only camera presets, VLM profiles,
-mic gain and Piper voices from static allow-lists, plus three root-helper
-verbs (restart-bot, restart-vlm, reboot) spawned detached via sudo -n.
+mic gain and Piper voices from static allow-lists, plus four root-helper
+verbs (restart-bot, restart-vlm, reboot, shutdown) spawned detached via sudo -n.
 """
 
 from __future__ import annotations
@@ -320,6 +320,18 @@ class ControlPlane:
                 "ok": True,
                 "action": "reboot",
                 "message": "Jetson is rebooting",
+                "state": self.control_state(),
+            }
+
+    def shutdown(self, confirm: Any) -> dict[str, Any]:
+        if confirm != "SHUTDOWN":
+            raise ControlError(400, 'shutdown requires {"confirm": "SHUTDOWN"}')
+        with self._lock:
+            self._spawn_helper(["shutdown"])
+            return {
+                "ok": True,
+                "action": "shutdown",
+                "message": "Jetson is shutting down",
                 "state": self.control_state(),
             }
 

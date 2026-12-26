@@ -36,6 +36,44 @@ for pair in \
   fi
 done
 
+# PipeWire/WirePlumber ALSA period must match the echo-cancel quantum (480 = 10 ms @ 48 kHz).
+# ALSA defaults to period-size=512 while module-echo-cancel runs at 480, so spa.alsa logs
+# "follower ... resync" about every 2 s -> audible crackles independent of output volume.
+GOLOVA_WP_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/main.lua.d/51-golova-i2s.lua"
+GOLOVA_WP_SRC="$(cd "$(dirname "$0")/.." && pwd)/deploy/wireplumber/51-golova-i2s.lua"
+WP_CHANGED=0
+if [ -f "${GOLOVA_WP_SRC}" ]; then
+  mkdir -p "$(dirname "${GOLOVA_WP_CONF}")"
+  if [ ! -f "${GOLOVA_WP_CONF}" ] || ! cmp -s "${GOLOVA_WP_SRC}" "${GOLOVA_WP_CONF}"; then
+    cp "${GOLOVA_WP_SRC}" "${GOLOVA_WP_CONF}"
+    WP_CHANGED=1
+    echo "[i2s] installed WirePlumber drop-in ${GOLOVA_WP_CONF} (ALSA period-size=480)"
+  fi
+fi
+ps_sink_period() {
+  pactl list sinks 2>/dev/null | awk '
+    /^[[:space:]]*Name: / { name=$2 }
+    /api\.alsa\.period-size = / { gsub(/"/, "", $3); if (name ~ /^alsa_output\.platform-sound/) { print $3; exit } }
+  '
+}
+CUR_PERIOD="$(ps_sink_period)"
+if [ "${WP_CHANGED}" = "1" ] || { [ -n "$CUR_PERIOD" ] && [ "$CUR_PERIOD" != "480" ]; }; then
+  if systemctl --user restart wireplumber >/dev/null 2>&1; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      sleep 1
+      [ -n "$(pactl list short sinks 2>/dev/null | awk -F'\t' '$2 ~ /^alsa_output\\.platform-sound/ {print $2; exit}')" ] && break
+    done
+    PERIOD_AFTER="$(ps_sink_period)"
+    if [ -n "$PERIOD_AFTER" ]; then
+      echo "[i2s] WirePlumber restarted; ALSA period-size=$PERIOD_AFTER (expect 480 = AEC quantum)"
+    else
+      echo "[i2s] WirePlumber restarted with ALSA period-size=480 drop-in (property visible once the sink opens)"
+    fi
+  else
+    echo "[i2s] warning: wrote ${GOLOVA_WP_CONF} but could not restart wireplumber (systemctl --user restart wireplumber)"
+  fi
+fi
+
 has_source() { pactl list short sources 2>/dev/null | awk -F'\t' '{print $2}' | grep -qx "$1"; }
 has_sink() { pactl list short sinks 2>/dev/null | awk -F'\t' '{print $2}' | grep -qx "$1"; }
 PS_SRC=$(pactl list short sources 2>/dev/null | awk -F'\t' '$2 ~ /^alsa_input\.platform-sound/ {print $2; exit}')

@@ -32,8 +32,8 @@ export STT_COMPUTE="${STT_COMPUTE:-auto}"
 # TTS_SINK=echo-cancel-sink (TTS/filler are played INTO the module's virtual sink so the module
 # has the echo reference and cancels ~40 dB of speaker echo -> no self-barge-in while speaking).
 # The earlier hoarseness was NOT AEC: the I2S2 MAX98357A/speaker chain distorts at high output
-# (2nd harmonic ~-16 dB at 90% sink volume vs ~-26 dB at 50%), fixed by the 50% default volume
-# below. AEC_ENABLED=0 reverts to raw I2S source + physical sink (no echo cancellation; the bot
+# (2nd harmonic ~-16 dB at 90% sink volume vs ~-26 dB at 50%); live ear test after the ALSA
+# period-size=480 fix found playback clean at high volume, so default is now 90% below. AEC_ENABLED=0 reverts to raw I2S source + physical sink (no echo cancellation; the bot
 # then hears its own TTS and can barge in on itself).
 export AEC_ENABLED="${AEC_ENABLED:-1}"
 # Software mic gain (soft-limited). INMP441 I2S mic needs 30x (raw speech rms ~0.0002-0.0003; normal-distance onsets were marginal at 20x);
@@ -169,7 +169,9 @@ if [ "${AEC_ENABLED}" = "1" ]; then
     # unloaded and reloaded. The short pause lets the sink go idle before the
     # fresh module takes it. (The old "module itself distorts/or high volume"
     # hoarseness was separately traced to 90% sink volume driving the MAX98357A/
-    # speaker nonlinear: 2nd harmonic -16 dB at 90% vs -26 dB at 50% -> default 50%.)
+    # speaker nonlinear: 2nd harmonic -16 dB at 90% vs -26 dB at 50%; after the
+    # ALSA period-size=480 fix the user confirmed playback at high volume is clean,
+    # so the startup default is now 90%.)
     ec_ids="$(pactl list short modules 2>/dev/null | awk -F'\t' '$2 == "module-echo-cancel" && $0 ~ /source_name=i2s_aec_source/ {print $1}')"
     if [ -n "$ec_ids" ]; then
       for mid in $ec_ids; do
@@ -204,6 +206,9 @@ if [ "${AEC_ENABLED}" = "1" ] && [ "$AEC_ACTIVE" = "1" ]; then
   # capture path glitch against the graph quantum: a 440 Hz monitor capture
   # showed 2nd harmonic -9 dB and hundreds of phase jumps at 512 vs -125 dB
   # and 0 jumps at 480. Keep 480 for the session (env AEC_QUANTUM=0 disables).
+  # The ALSA I2S period must match: setup_i2s_audio.sh installs the WirePlumber
+  # drop-in pinning api.alsa.period-size=480 (with 512 spa.alsa logs a follower
+  # resync every ~2 s = audible crackles independent of volume).
   AEC_QUANTUM="${AEC_QUANTUM:-480}"
   if [ -n "$AEC_QUANTUM" ] && [ "$AEC_QUANTUM" != "0" ] && command -v pw-metadata >/dev/null 2>&1; then
     if pw-metadata -n settings 0 clock.force-quantum "$AEC_QUANTUM" >/dev/null 2>&1; then
@@ -229,9 +234,10 @@ else
 fi
 # Default playback level: the I2S2 MAX98357A/speaker chain distorts at high output
 # (mic-measured 2nd harmonic ~-16 dB at 90% volume vs ~-26 dB at 50% -> slightly hoarse
-# TTS). Start at a clean 50%; the UI slider still changes it live, I2S_SINK_VOLUME overrides.
+# TTS). Default is 90% (clean after the ALSA period-size=480 fix); the UI slider still
+# changes it live, I2S_SINK_VOLUME overrides.
 if [ -n "${RAW_SINK:-}" ] && command -v pactl >/dev/null 2>&1; then
-  pactl set-sink-volume "${RAW_SINK}" "${I2S_SINK_VOLUME:-50}%" >/dev/null 2>&1 || true
+  pactl set-sink-volume "${RAW_SINK}" "${I2S_SINK_VOLUME:-90}%" >/dev/null 2>&1 || true
 fi
 
 # ── I2S sink keep-alive (prevents capture-stream stalls) ──────────────────

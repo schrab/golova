@@ -527,6 +527,21 @@ def create_app(broadcaster: Broadcaster, control: Optional[object] = None) -> Fa
         except Exception as exc:
             return _api_error(500, str(exc))
 
+    @app.post("/api/control/shutdown")
+    async def api_shutdown(request: Request):
+        if not _auth_ok(request):
+            return _api_error(403, "invalid or missing control token")
+        if control is None:
+            return _no_control()
+        try:
+            data = await _json_body(request)
+            result = await asyncio.to_thread(control.shutdown, data.get("confirm"))
+            return JSONResponse(status_code=202, content=result)
+        except ControlError as exc:
+            return _api_error(exc.status_code, exc.message, **exc.extra)
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
     @app.get("/api/audio/settings")
     async def api_audio_settings():
         if control is None:

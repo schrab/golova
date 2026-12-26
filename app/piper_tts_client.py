@@ -25,6 +25,7 @@ DEFAULT_VOICE = "ru_RU-dmitri-medium"
 VOICE_LABELS = {
     "ru_RU-dmitri-medium": "Dmitri (medium, male)",
     "ru_RU-denis-medium": "Denis (medium, male)",
+    "ru_RU-ruslan-medium": "Ruslan (medium, male)",
 }
 
 

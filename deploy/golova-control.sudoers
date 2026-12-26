@@ -1,4 +1,4 @@
 # Allow the Golova web service (user enochroot) to run ONLY the allow-listed
 # control helper verbs without a password. Install as /etc/sudoers.d/golova-control
 # (root:root, mode 0440) and validate with: visudo -cf /etc/sudoers.d/golova-control
-enochroot ALL=(root) NOPASSWD: /usr/local/bin/golova-control restart-bot, /usr/local/bin/golova-control restart-vlm *, /usr/local/bin/golova-control reboot
+enochroot ALL=(root) NOPASSWD: /usr/local/bin/golova-control restart-bot, /usr/local/bin/golova-control restart-vlm *, /usr/local/bin/golova-control reboot, /usr/local/bin/golova-control shutdown

@@ -267,7 +267,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       <div class="volume-route">
         <label for="speakerVolume">Volume</label>
         <button class="volume-btn" id="volumeDown" type="button" aria-label="Decrease speaker volume" disabled>&minus;</button>
-        <input class="volume-slider" id="speakerVolume" type="range" min="0" max="100" step="1" value="50" aria-label="Speaker volume" disabled>
+        <input class="volume-slider" id="speakerVolume" type="range" min="0" max="100" step="1" value="90" aria-label="Speaker volume" disabled>
         <output class="volume-value" id="volumeValue" for="speakerVolume">--%</output>
         <button class="volume-btn" id="volumeUp" type="button" aria-label="Increase speaker volume" disabled>+</button>
       </div>
@@ -304,6 +304,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
         <div class="ctrl-actions">
           <button class="ctrl-btn" id="restartBot" type="button" disabled>Restart bot</button>
           <button class="ctrl-btn danger" id="restartJetson" type="button" disabled>Restart Jetson</button>
+          <button class="ctrl-btn danger" id="shutdownJetson" type="button" disabled>Shutdown Jetson</button>
         </div>
       </div>
     </div>
@@ -709,6 +710,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     $('micGain').disabled = controlBusy || !controlLoaded;
     $('restartBot').disabled = controlBusy || !controlLoaded;
     $('restartJetson').disabled = controlBusy || !controlLoaded;
+    $('shutdownJetson').disabled = controlBusy || !controlLoaded;
     updateApplyButtons();
   }
   function updateApplyButtons(){
@@ -975,6 +977,35 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       pollForServer({title:'Jetson is rebooting…', message:'This may take 1–2 minutes.', timeoutMs:180000, reconnectButton:true});
     }
   }
+  async function shutdownJetson(){
+    if(controlBusy || !controlLoaded) return;
+    const ok = await confirmModal({
+      title:'Shut down Jetson?',
+      message:'This will power off the Jetson. Type SHUTDOWN to confirm.',
+      requireText:'SHUTDOWN',
+      confirmLabel:'Shutdown Jetson'
+    });
+    if(!ok) return;
+    setControlsBusy(true);
+    let poweredOff = false;
+    try{
+      const r = await apiRequest('/api/control/shutdown', {method:'POST', body:JSON.stringify({confirm:'SHUTDOWN'})});
+      if(r.status === 202 || r.status === 200){
+        poweredOff = true;
+      } else {
+        setControlsBusy(false);
+        alert(r.data.error || 'Shutdown failed');
+      }
+    }catch(e){ poweredOff = true; }
+    if(poweredOff){
+      showOverlay('Jetson is shutting down…', 'Wait for the LED to turn off, then press the power button to boot it again.');
+      $('restartSpinner').style.display = 'none';
+      const btn = $('overlayReconnect');
+      btn.textContent = 'Reload';
+      btn.style.display = 'inline-block';
+      btn.onclick = () => location.reload();
+    }
+  }
   async function sendMicGain(value){
     if(controlBusy || !controlLoaded) return;
     const prev = micGainLast;
@@ -1004,6 +1035,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   $('ttsApply').addEventListener('click', applyTts);
   $('restartBot').addEventListener('click', restartBot);
   $('restartJetson').addEventListener('click', restartJetson);
+  $('shutdownJetson').addEventListener('click', shutdownJetson);
   $('micGain').addEventListener('input', function(){
     const v = Number(this.value);
     setMicGainUi(v);

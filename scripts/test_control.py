@@ -308,6 +308,16 @@ def test_reboot_requires_confirm(tmp):
         res = cp.reboot("REBOOT")
         assert res["ok"] and res["action"] == "reboot"
         assert calls == [["sudo", "-n", str(helper), "reboot"]], calls
+        calls.clear()
+        for bad in (None, "", "yes", "shutdown", "SHUTDOWN "):
+            try:
+                cp.shutdown(bad)
+                raise AssertionError(f"expected 400 for {bad!r}")
+            except ControlError as exc:
+                assert exc.status_code == 400
+        res = cp.shutdown("SHUTDOWN")
+        assert res["ok"] and res["action"] == "shutdown"
+        assert calls == [["sudo", "-n", str(helper), "shutdown"]], calls
     finally:
         control_mod.subprocess.Popen = old_popen
         control_mod.detect_active_vlm_profile = old_detect
@@ -348,16 +358,17 @@ def test_mic_gain_api_validation(tmp):
 def test_tts_voice_scan(tmp):
     vdir = Path(tmp) / "voices"
     vdir.mkdir()
-    for vid in ("ru_RU-dmitri-medium", "ru_RU-denis-medium"):
+    for vid in ("ru_RU-dmitri-medium", "ru_RU-denis-medium", "ru_RU-ruslan-medium"):
         (vdir / f"{vid}.onnx").write_bytes(b"model")
         (vdir / f"{vid}.onnx.json").write_text("{}", encoding="utf-8")
     (vdir / "ru_RU-broken-medium.onnx").write_bytes(b"model-no-json")
     voices = scan_voices(vdir)
     by_id = {v["id"]: v for v in voices}
-    assert set(by_id) == {"ru_RU-dmitri-medium", "ru_RU-denis-medium", "ru_RU-broken-medium"}
-    assert by_id["ru_RU-dmitri-medium"]["available"] and by_id["ru_RU-denis-medium"]["available"]
+    assert set(by_id) == {"ru_RU-dmitri-medium", "ru_RU-denis-medium", "ru_RU-ruslan-medium", "ru_RU-broken-medium"}
+    assert by_id["ru_RU-dmitri-medium"]["available"] and by_id["ru_RU-denis-medium"]["available"] and by_id["ru_RU-ruslan-medium"]["available"]
     assert not by_id["ru_RU-broken-medium"]["available"]
     assert by_id["ru_RU-denis-medium"]["label"] == "Denis (medium, male)"
+    assert by_id["ru_RU-ruslan-medium"]["label"] == "Ruslan (medium, male)"
     st = _settings(tmp, name="tts.json", PIPER_VOICE="ru_RU-dmitri-medium")
     cp = ControlPlane(FakeBroadcaster(), st, camera=FakeCamera(), tts=FakeTTS(), state_machine=FakeSM(), voices_dir=vdir, dry_run=True)
     payload = cp.tts_voices_payload()
@@ -435,8 +446,11 @@ def test_download_models_includes_denis(_tmp=None):
     spec.loader.exec_module(mod)
     assert "ru_RU-denis-medium" in mod.PIPER_VOICES
     assert "ru_RU-dmitri-medium" in mod.PIPER_VOICES
+    assert "ru_RU-ruslan-medium" in mod.PIPER_VOICES
     url = mod.PIPER_VOICE_URLS["ru_RU-denis-medium"]
     assert url.endswith("/ru/ru_RU/denis/medium/ru_RU-denis-medium")
+    rurl = mod.PIPER_VOICE_URLS["ru_RU-ruslan-medium"]
+    assert rurl.endswith("/ru/ru_RU/ruslan/medium/ru_RU-ruslan-medium")
     with tempfile.TemporaryDirectory() as td:
         calls = []
         def fake_fetch(u, dst):
@@ -449,6 +463,12 @@ def test_download_models_includes_denis(_tmp=None):
         ], calls
         names = sorted(p.name for p in Path(td).iterdir())
         assert names == ["ru_RU-denis-medium.onnx", "ru_RU-denis-medium.onnx.json"]
+        calls.clear()
+        assert mod.download_voice(voice="ru_RU-ruslan-medium", voices_dir=td, fetch=fake_fetch) is True
+        assert calls == [
+            rurl + ".onnx",
+            rurl + ".onnx.json",
+        ], calls
 
 
 def test_control_api_auth_and_codes(tmp):
@@ -487,6 +507,11 @@ def test_control_api_auth_and_codes(tmp):
         assert r.status_code == 400
         r = client.post("/api/control/reboot", json={"confirm": "REBOOT"}, headers={"X-Control-Token": "s3cret"})
         assert r.status_code == 202
+        r = client.post("/api/control/shutdown", json={"confirm": "nope"}, headers={"X-Control-Token": "s3cret"})
+        assert r.status_code == 400
+        r = client.post("/api/control/shutdown", json={"confirm": "SHUTDOWN"}, headers={"X-Control-Token": "s3cret"})
+        assert r.status_code == 202 and r.json()["action"] == "shutdown"
+        assert calls and calls[-1][-1] == "shutdown"
         r = client.get("/api/camera/presets")
         assert r.status_code == 200 and r.json()["current"]
         r = client.post("/api/audio/mic-gain", json={"gain": 22.5}, headers={"X-Control-Token": "s3cret"})
@@ -514,8 +539,8 @@ def test_control_api_auth_and_codes(tmp):
 def test_ui_has_controls(_tmp=None):
     html = (REPO / "static" / "index.html").read_text(encoding="utf-8")
     for token in ('id="cameraPreset"', 'id="vlmProfile"', 'id="ttsVoice"', 'id="micGain"',
-                  'id="restartBot"', 'id="restartJetson"', 'id="confirmModal"', 'id="restartOverlay"',
-                  '/api/control/state', '/api/audio/mic-gain', '/api/tts/voice', '/api/vlm/switch'):
+                  'id="restartBot"', 'id="restartJetson"', 'id="shutdownJetson"', 'id="confirmModal"', 'id="restartOverlay"',
+                  '/api/control/state', '/api/audio/mic-gain', '/api/tts/voice', '/api/vlm/switch', '/api/control/shutdown'):
         assert token in html, token
 
 
@@ -530,6 +555,10 @@ def test_helper_rejects_bad_verb(_tmp=None):
     assert r.returncode == 2
     r = subprocess.run(["/bin/bash", str(helper), "restart-vlm", "evil"], capture_output=True, text=True)
     assert r.returncode == 2
+    r = subprocess.run(["/bin/bash", str(helper), "shutdown", "extra"], capture_output=True, text=True)
+    assert r.returncode == 2
+    since = (REPO / "deploy" / "golova-control.sudoers").read_text(encoding="utf-8")
+    assert "/usr/local/bin/golova-control shutdown" in since
 
 
 def main():
