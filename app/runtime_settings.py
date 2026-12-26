@@ -19,6 +19,7 @@ from typing import Any, Optional
 DEFAULT_CAMERA_PRESET = "1232p30_4x3_640x480"
 DEFAULT_VLM_PROFILE = "qwen"
 DEFAULT_TTS_VOICE = "ru_RU-dmitri-medium"
+DEFAULT_PROMPT_PACK = "prompts/golova.json"
 MIC_GAIN_MIN = 5.0
 MIC_GAIN_MAX = 30.0
 MIC_GAIN_STEP = 0.5
@@ -38,6 +39,16 @@ _VLM_ALIASES = {
 }
 VLM_PROFILE_IDS = ("qwen", "qwen35", "cosmos")
 _VOICE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_PROMPT_PACK_RE = re.compile(r"^(?:/)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.json$")
+
+
+def _prompt_pack_ok(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if not s or ".." in s:
+        return False
+    return bool(_PROMPT_PACK_RE.match(s))
 
 
 def normalize_vlm_profile(value: Any) -> Optional[str]:
@@ -92,11 +103,15 @@ class RuntimeSettings:
         except ValueError:
             mic = 20.0
         mic = clamp_mic_gain(mic)
+        pack = (os.getenv("GOLOVA_PROMPT_PACK", "") or DEFAULT_PROMPT_PACK).strip()
+        if not _prompt_pack_ok(pack):
+            pack = DEFAULT_PROMPT_PACK
         return {
             "camera_preset": cam,
             "vlm_profile": vlm,
             "tts_voice": voice,
             "mic_gain": mic,
+            "prompt_pack": pack,
         }
 
     def _validate(self, key: str, value: Any, *, strict: bool) -> Any:
@@ -131,6 +146,12 @@ class RuntimeSettings:
                     raise ValueError(f"mic_gain must be within {MIC_GAIN_MIN}-{MIC_GAIN_MAX}")
                 return self._defaults[key]
             return clamp_mic_gain(f)
+        if key == "prompt_pack":
+            if _prompt_pack_ok(value):
+                return str(value).strip()
+            if strict:
+                raise ValueError(f"invalid prompt_pack: {value!r}")
+            return self._defaults[key]
         raise KeyError(key)
 
     def _load(self) -> None:
@@ -199,3 +220,7 @@ class RuntimeSettings:
     @property
     def mic_gain(self) -> float:
         return float(self.get("mic_gain"))
+
+    @property
+    def prompt_pack(self) -> str:
+        return str(self.get("prompt_pack"))

@@ -327,6 +327,11 @@ body.resizing iframe,body.resizing img{pointer-events:none}
             <button class="ctrl-btn" id="vlmApply" type="button" disabled>Apply</button>
           </div>
           <div class="ctrl-row">
+            <label for="personaProfile">Persona</label>
+            <select class="speaker-select" id="personaProfile" disabled><option>Loading...</option></select>
+            <button class="ctrl-btn" id="personaApply" type="button" disabled>Apply</button>
+          </div>
+          <div class="ctrl-row">
             <label for="ttsVoice">TTS voice</label>
             <select class="speaker-select" id="ttsVoice" disabled><option>Loading...</option></select>
             <button class="ctrl-btn" id="ttsApply" type="button" disabled>Apply</button>
@@ -722,7 +727,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 
   /* ── Control plane: camera / VLM / TTS / mic gain / restart ── */
   let controlToken = localStorage.getItem('golova-control-token') || '';
-  let controlCurrent = {camera: null, vlm: null, tts: null};
+  let controlCurrent = {camera: null, vlm: null, tts: null, persona: null};
   let controlLoaded = false;
   let controlBusy = false;
   let micGainLast = null;
@@ -773,6 +778,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     controlBusy = Boolean(busy);
     $('cameraPreset').disabled = controlBusy || !controlLoaded;
     $('vlmProfile').disabled = controlBusy || !controlLoaded;
+    $('personaProfile').disabled = controlBusy || !controlLoaded;
     $('ttsVoice').disabled = controlBusy || !controlLoaded;
     $('micGain').disabled = controlBusy || !controlLoaded;
     $('restartBot').disabled = controlBusy || !controlLoaded;
@@ -784,6 +790,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     const ready = controlLoaded && !controlBusy;
     $('cameraApply').disabled = !ready || !$('cameraPreset').value || $('cameraPreset').value === controlCurrent.camera;
     $('vlmApply').disabled = !ready || !$('vlmProfile').value || $('vlmProfile').value === controlCurrent.vlm;
+    $('personaApply').disabled = !ready || !$('personaProfile').value || $('personaProfile').value === controlCurrent.persona;
     $('ttsApply').disabled = !ready || !$('ttsVoice').value || $('ttsVoice').value === controlCurrent.tts;
   }
   function fillSelect(select, items, current){
@@ -812,9 +819,10 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   async function loadControls(){
     if(controlBusy) return;
     try{
-      const [stateR, camR, vlmR, ttsR, audR] = await Promise.all([
+      const [stateR, camR, vlmR, ttsR, audR, personaR] = await Promise.all([
         apiRequest('/api/control/state'), apiRequest('/api/camera/presets'),
-        apiRequest('/api/vlm/profiles'), apiRequest('/api/tts/voices'), apiRequest('/api/audio/settings')
+        apiRequest('/api/vlm/profiles'), apiRequest('/api/tts/voices'), apiRequest('/api/audio/settings'),
+        apiRequest('/api/persona/packs')
       ]);
       if(stateR.status !== 200){ setControlsBusy(false); return; }
       const st = stateR.data || {};
@@ -827,6 +835,14 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       controlCurrent.vlm = vlm.active || (st.vlm && st.vlm.profile) || null;
       const vlms = (vlm.profiles || (st.vlm && st.vlm.profiles) || []).map(p => ({id:p.id, label:p.label || p.id, disabled:false}));
       fillSelect($('vlmProfile'), vlms, controlCurrent.vlm);
+
+      const pers = personaR.status === 200 ? personaR.data : (st.persona || {});
+      controlCurrent.persona = pers.active || (st.persona && st.persona.pack) || null;
+      const packs = (pers.packs || (st.persona && st.persona.packs) || []).map(p => ({
+        id: p.name || p.id,
+        label: p.description ? (p.name || p.id) + ' — ' + p.description : (p.name || p.id)
+      }));
+      fillSelect($('personaProfile'), packs, controlCurrent.persona);
 
       const tts = ttsR.status === 200 ? ttsR.data : (st.tts || {});
       controlCurrent.tts = tts.active || (st.tts && st.tts.voice) || null;
@@ -974,6 +990,34 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       setControlsBusy(false);
     }
   }
+  async function applyPersona(){
+    if(controlBusy || !controlLoaded) return;
+    const pack = $('personaProfile').value;
+    if(!pack || pack === controlCurrent.persona) return;
+    const ok = await confirmModal({
+      title:'Switch persona?',
+      message:'Switching persona restarts the voice service.',
+      confirmLabel:'Switch persona'
+    });
+    if(!ok) return;
+    setControlsBusy(true);
+    let startPolling = false;
+    try{
+      const r = await apiRequest('/api/persona/switch', {method:'POST', body:JSON.stringify({pack})});
+      if(r.status === 202 || r.status === 200){
+        startPolling = true;
+      } else if(r.status === 409){
+        showCtrlMessage('Finish the current turn first', true);
+      } else {
+        showCtrlMessage(r.data.error || 'Persona switch failed', true);
+      }
+    }catch(e){ startPolling = true; }
+    if(startPolling){
+      pollForServer({title:'Switching persona…', message:'Restarting the voice service…', timeoutMs:90000, reconnectButton:false});
+    } else {
+      setControlsBusy(false);
+    }
+  }
   async function applyTts(){
     if(controlBusy || !controlLoaded) return;
     const voice = $('ttsVoice').value;
@@ -1090,9 +1134,11 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 
   $('cameraPreset').addEventListener('change', updateApplyButtons);
   $('vlmProfile').addEventListener('change', updateApplyButtons);
+  $('personaProfile').addEventListener('change', updateApplyButtons);
   $('ttsVoice').addEventListener('change', updateApplyButtons);
   $('cameraApply').addEventListener('click', applyCamera);
   $('vlmApply').addEventListener('click', applyVlm);
+  $('personaApply').addEventListener('click', applyPersona);
   $('ttsApply').addEventListener('click', applyTts);
   $('restartBot').addEventListener('click', restartBot);
   $('restartJetson').addEventListener('click', restartJetson);

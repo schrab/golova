@@ -536,13 +536,59 @@ def test_control_api_auth_and_codes(tmp):
             os.environ["GOLOVA_CONTROL_TOKEN"] = old_token
 
 
+def test_persona_api_codes(tmp):
+    from fastapi.testclient import TestClient
+    from app.web import create_app
+    helper = Path(tmp) / "golova-control"
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+    old_popen = control_mod.subprocess.Popen
+    old_detect = control_mod.detect_active_vlm_profile
+    calls = []
+    class P:
+        def __init__(self, cmd, **kw):
+            calls.append(cmd)
+    control_mod.subprocess.Popen = P
+    control_mod.detect_active_vlm_profile = lambda: "qwen"
+    old_token = os.environ.get("GOLOVA_CONTROL_TOKEN")
+    os.environ["GOLOVA_CONTROL_TOKEN"] = "s3cret"
+    try:
+        st = _settings(tmp, name="persona_api.json", GOLOVA_PROMPT_PACK=None)
+        cp = ControlPlane(FakeBroadcaster(), st, camera=FakeCamera(), tts=FakeTTS(),
+                          state_machine=FakeSM(), helper_path=str(helper), dry_run=False)
+        client = TestClient(create_app(FakeBroadcaster(), control=cp))
+        r = client.get("/api/persona/packs")
+        assert r.status_code == 200 and r.json()["ok"] is True
+        names = [p["name"] for p in r.json()["packs"]]
+        assert "golova" in names and "golova_plain" in names, names
+        r = client.post("/api/persona/switch", json={"pack": "golova_plain"})
+        assert r.status_code == 403
+        r = client.post("/api/persona/switch", json={"pack": "nope"}, headers={"X-Control-Token": "s3cret"})
+        assert r.status_code == 400
+        r = client.post("/api/persona/switch", json={"pack": "golova_plain"}, headers={"X-Control-Token": "s3cret"})
+        assert r.status_code == 202 and r.json()["action"] == "switch_persona"
+        assert st.get("prompt_pack") == "prompts/golova_plain.json"
+        assert ["sudo", "-n", str(helper), "restart-bot"] in calls, calls
+        cp.state_machine = FakeSM(PipelineState.SPEAKING)
+        r = client.post("/api/persona/switch", json={"pack": "golova"}, headers={"X-Control-Token": "s3cret"})
+        assert r.status_code == 409
+    finally:
+        control_mod.subprocess.Popen = old_popen
+        control_mod.detect_active_vlm_profile = old_detect
+        if old_token is None:
+            os.environ.pop("GOLOVA_CONTROL_TOKEN", None)
+        else:
+            os.environ["GOLOVA_CONTROL_TOKEN"] = old_token
+
+
 def test_ui_has_controls(_tmp=None):
     html = (REPO / "static" / "index.html").read_text(encoding="utf-8")
-    for token in ('id="cameraPreset"', 'id="vlmProfile"', 'id="ttsVoice"', 'id="micGain"',
+    for token in ('id="cameraPreset"', 'id="vlmProfile"', 'id="personaProfile"', 'id="personaApply"', 'id="ttsVoice"', 'id="micGain"',
                   'id="restartBot"', 'id="restartJetson"', 'id="shutdownJetson"', 'id="confirmModal"', 'id="restartOverlay"',
                   'id="pipeStatus"', 'id="pttBtn"', 'id="tempVal"', 'id="tempBar"', 'id="powerVal"', 'id="powerBar"', 'id="powerMode"',
                   'ctrl-cols', 'Hearing speech',
-                  '/api/control/state', '/api/audio/mic-gain', '/api/tts/voice', '/api/vlm/switch', '/api/control/shutdown'):
+                  '/api/control/state', '/api/audio/mic-gain', '/api/tts/voice', '/api/vlm/switch', '/api/control/shutdown',
+                  '/api/persona/packs', '/api/persona/switch', 'Switch persona'):
         assert token in html, token
     assert 'id="robotConn"' not in html, "removed Status/Listening row is back"
     assert 'id="cameraStatus"' not in html and 'id="vlmStatus"' not in html and 'id="ttsStatus"' not in html, "ctrl-status columns must be removed"
@@ -602,6 +648,7 @@ def main():
         ("tts_voice_switch_mock_worker", test_tts_voice_switch_mock_worker),
         ("download_models_includes_denis", test_download_models_includes_denis),
         ("control_api_auth_and_codes", test_control_api_auth_and_codes),
+        ("persona_api_codes", test_persona_api_codes),
         ("ui_has_controls", test_ui_has_controls),
         ("system_telemetry_and_status", test_system_telemetry_and_status),
         ("helper_rejects_bad_verb", test_helper_rejects_bad_verb),

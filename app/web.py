@@ -602,6 +602,30 @@ def create_app(broadcaster: Broadcaster, control: Optional[object] = None) -> Fa
         except Exception as exc:
             return _api_error(500, str(exc))
 
+    @app.get("/api/persona/packs")
+    async def api_persona_packs():
+        if control is None:
+            return _no_control()
+        try:
+            return JSONResponse(await asyncio.to_thread(control.persona_packs_payload))
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.post("/api/persona/switch")
+    async def api_persona_switch(request: Request):
+        if not _auth_ok(request):
+            return _api_error(403, "invalid or missing control token")
+        if control is None:
+            return _no_control()
+        try:
+            data = await _json_body(request)
+            result = await asyncio.to_thread(control.switch_persona, data.get("pack"))
+            return JSONResponse(status_code=202, content=result)
+        except ControlError as exc:
+            return _api_error(exc.status_code, exc.message, **exc.extra)
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
     @app.post("/api/control/restart-bot")
     async def api_restart_bot(request: Request):
         if not _auth_ok(request):

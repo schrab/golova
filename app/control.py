@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional
 from app.camera import CAMERA_PRESETS, CAMERA_PRESET_ORDER
 from app.pipeline import PipelineState
 from app.piper_tts_client import scan_voices, voice_label
+from app.prompts import list_prompt_packs
 from app.runtime_settings import (
     MIC_GAIN_MAX,
     MIC_GAIN_MIN,
@@ -300,6 +301,61 @@ class ControlPlane:
                 "state": self.control_state(),
             }
 
+    # ── persona prompt packs ─────────────────────────────────
+    def persona_packs_list(self) -> list[dict[str, Any]]:
+        return list_prompt_packs(self.settings)
+
+    def persona_packs_payload(self) -> dict[str, Any]:
+        packs = self.persona_packs_list()
+        active = next((p.get("name") for p in packs if p.get("active")), None)
+        return {"ok": True, "packs": packs, "active": active}
+
+    def switch_persona(self, pack: Any) -> dict[str, Any]:
+        if not isinstance(pack, str) or not pack.strip():
+            raise ControlError(400, "pack must be a non-empty string")
+        wanted = pack.strip()
+        packs = self.persona_packs_list()
+        info = next(
+            (p for p in packs if p.get("name") == wanted or p.get("id") == wanted),
+            None,
+        )
+        if info is None:
+            raise ControlError(
+                400,
+                f"unknown persona pack: {wanted!r}",
+                allowed=[p.get("name") for p in packs],
+            )
+        with self._lock:
+            if self._pipeline_busy():
+                raise ControlError(409, "Finish the current turn first")
+            if not self.helper_available():
+                raise ControlError(501, "control helper not installed")
+            previous = next((p.get("name") for p in packs if p.get("active")), None)
+            rel = f"prompts/{info['id']}.json"
+            try:
+                prev_setting = self.settings.get("prompt_pack")
+            except Exception:
+                prev_setting = None
+            self.settings.set("prompt_pack", rel)
+            try:
+                self._spawn_helper(["restart-bot"])
+            except Exception:
+                if prev_setting is not None:
+                    try:
+                        self.settings.set("prompt_pack", prev_setting)
+                    except Exception:
+                        pass
+                raise
+            self._broadcast_info()
+            return {
+                "ok": True,
+                "action": "switch_persona",
+                "pack": info.get("name"),
+                "previous": previous,
+                "message": f"Switching persona to {info.get('name')}; voice service will restart",
+                "state": self.control_state(),
+            }
+
     # ── restart / reboot ─────────────────────────────────────
     def restart_bot(self) -> dict[str, Any]:
         with self._lock:
@@ -440,6 +496,7 @@ class ControlPlane:
                 "profile": active_vlm,
                 "profiles": self.vlm_profiles_list(),
             },
+            "persona": self.persona_packs_payload(),
             "tts": {
                 "voice": voices_payload["active"],
                 "voices": voices_payload["voices"],

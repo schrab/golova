@@ -342,7 +342,8 @@ python3 scripts/test_streaming.py            # streaming translation/TTS pipelin
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
 python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (25 cases)
 python3 scripts/test_memory.py               # 36 offline memory/persons/facts/persona/few-shot/recall-gating/mic-gain tests
-python3 scripts/test_control.py              # 20 control-plane/UI/camera-preset/VLM/TTS/mic-gain/telemetry/API tests
+python3 scripts/test_control.py              # 21 control-plane/UI/camera-preset/VLM/persona/TTS/mic-gain/telemetry/API tests
+python3 scripts/test_prompts.py              # 15 prompt-pack loader/fallback/schema/switch/reload tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
 ```
@@ -576,13 +577,14 @@ after restart). Set `MEMORY_DB=0` to disable.
 ## Web UI control plane (Dec 26 2026)
 
 Runtime settings (atomic JSON, precedence **runtime file → environment → built-in defaults**, gitignored):
-`~/golova/runtime_settings.json` — created on startup; keys `camera_preset`, `vlm_profile` (canonical `qwen` | `qwen35` | `cosmos`; aliases like `qwen3vl` normalize to `qwen`), `tts_voice`, `mic_gain`. Managed by `app/runtime_settings.py` (`RuntimeSettings.get/set/snapshot`, tmp + `os.replace` under a lock; invalid/missing values fall back, never crash). `GOLOVA_RUNTIME_SETTINGS` overrides the path (tests).
+`~/golova/runtime_settings.json` — created on startup; keys `camera_preset`, `vlm_profile` (canonical `qwen` | `qwen35` | `cosmos`; aliases like `qwen3vl` normalize to `qwen`), `tts_voice`, `mic_gain`, `prompt_pack` (relative pack path like `prompts/golova.json`). Managed by `app/runtime_settings.py` (`RuntimeSettings.get/set/snapshot`, tmp + `os.replace` under a lock; invalid/missing values fall back, never crash). `GOLOVA_RUNTIME_SETTINGS` overrides the path (tests).
 ```json
 {
   "camera_preset": "1232p30_4x3_640x480",
- "vlm_profile": "qwen",
- "tts_voice": "ru_RU-dmitri-medium",
- "mic_gain": 20.0
+  "vlm_profile": "qwen35",
+  "tts_voice": "ru_RU-dmitri-medium",
+  "mic_gain": 20.0,
+  "prompt_pack": "prompts/golova.json"
 }
 ```
 
@@ -603,6 +605,8 @@ Verbs: `restart-bot` | `restart-vlm <qwen|qwen35|cosmos>` | `reboot` | `shutdown
 | POST | `/api/camera/apply` | `{"preset": "..."}` | 200; 400 unknown; 409 not IDLE; 500 reconfigure failed (old mode restored) |
 | GET | `/api/vlm/profiles` | — | `{id,label,active,model_name}` for qwen/qwen35/cosmos (active from systemd unit, not JSON) |
 | POST | `/api/vlm/switch` | `{"profile": "qwen35"}` | 202 + detached helper; 400 unknown; 409 busy; 501/500 helper |
+| GET | `/api/persona/packs` | — | valid prompt packs `{id,name,description,path,active}` + `active` |
+| POST | `/api/persona/switch` | `{"pack": "golova_plain"}` | 202 + detached `restart-bot`; 400 unknown/path-like; 409 busy; 501 helper |
 | POST | `/api/control/restart-bot` | `{}` | 202 detached `restart-bot` |
 | POST | `/api/control/reboot` | `{"confirm":"REBOOT"}` exactly | 400 otherwise; 202 detached reboot |
 | POST | `/api/control/shutdown` | `{"confirm":"SHUTDOWN"}` exactly | 400 otherwise; 202 detached shutdown (poweroff) |
@@ -612,6 +616,19 @@ Verbs: `restart-bot` | `restart-vlm <qwen|qwen35|cosmos>` | `reboot` | `shutdown
 | POST | `/api/tts/voice` | `{"voice": "ru_RU-denis-medium"}` | 200; 400 unknown/unavailable; 409 not IDLE; 500 worker failure (old voice restored) |
 
 All POSTs under `/api/` require `X-Control-Token: <value>` when `GOLOVA_CONTROL_TOKEN` is set (default empty = disabled; mismatch → 403). UI stores it in `localStorage` (key `golova-control-token`) or prompts on 403. **Never expose port 8092 to the public internet** — the UI is LAN-only and has no login; the allow-listed helper is the primary defense.
+
+## Prompt packs (prompt-as-data, Dec 26 2026)
+
+Prompts/persona/few-shot/examples and templates live in JSON packs under `prompts/`
+(schema documented in `prompts/README.md`):
+
+- `prompts/golova.json` — default Голова persona (current Option A wording, 440 chars / 110 tokens, 8 few-shot messages = 4 pairs, current summary/speaker/memory templates, recall keywords, name/fact patterns).
+- `prompts/golova_plain.json` — plain Russian assistant (no character) for A/B against the persona.
+- `app/prompts.py` — strict loader (`PromptPack`, schema_v1 exact keys/types, template placeholder validation, regex compile+cache on the pack, mtime-keyed cache, `reload_prompt_pack()`, `list_prompt_packs()`). Precedence: `runtime_settings.json:prompt_pack` → `GOLOVA_PROMPT_PACK` env → `prompts/golova.json` → built-in minimal pack (empty persona, empty few-shot, English labels) on missing/invalid file (logs `[prompts] invalid pack: ...` / `[prompts] missing pack ...`; service never crashes).
+- Backward compatibility: `app/memory.py` binds `HOST_PERSONA_RU`, `HOST_FEW_SHOT_RU`, `SUMMARY_SYSTEM_PROMPT` from the loaded pack at import; existing imports/tests unchanged. `app/presence.py` loads name/fact regex lists and VLM fallback prompts from the active pack (compiled patterns cached; English name patterns keep inline case flags, Russian/fact triggers are case-insensitive). Persona longer than `PERSONA_MAX_TOKENS*4=480` logs a warning but still loads (downstream clamps). Schema-less legacy presence greeting/follow-up/description strings remain code.
+- Byte-identical migration guard: pre/post migration JSON dump of persona, few-shot, summary system/prompt, event format, recall flags, fresh/returning/recall prompts, speaker fallback, and name/fact VLM prompts matched exactly (sha256 03517e44ee215009); `python3 -c "from app.prompts import get_prompt_pack; p=get_prompt_pack(); print(p.name, len(p.persona), len(p.few_shot))"` → `golova 440 8` (the earlier 378/94 estimate predates the name-source rule added to the persona; current tuned wording was kept verbatim).
+- Switching: `GET /api/persona/packs` lists valid packs; `POST /api/persona/switch` `{"pack":"golova_plain"}` validates the allow-listed pack name, rejects busy (409) and unknown/path-like names (400), writes `runtime_settings.json:prompt_pack` = `prompts/<pack>.json`, spawns detached `golova-control restart-bot` (voice service only, ~8-25 s; VLM untouched), returns 202. UI Controls has a **Persona** dropdown + Apply with a “Switching persona restarts the voice service.” confirm modal and the same restart overlay/polling as VLM switch. No hot reload in v1.
+- Live acceptance: service log `[prompts] loaded pack=golova path=/home/enochroot/golova/prompts/golova.json persona_tokens=110 few_shot=4 pairs`; switched live `golova → golova_plain` (202, log loaded pack=golova_plain, `GET /api/persona/packs` active golova_plain, runtime prompt_pack `prompts/golova_plain.json`) and back to `golova` (active golova, runtime prompt_pack `prompts/golova.json`, bot chat 200). Tests: `test_prompts.py` 15/15, `test_control.py` 21/21, `test_memory.py` 36/36, `test_presence.py` 29/29.
 
 **Camera presets (IMX219, output width always 640):**
 
@@ -636,7 +653,7 @@ All POSTs under `/api/` require `X-Control-Token: <value>` when `GOLOVA_CONTROL_
 - **Combined Controls + live status + telemetry (Dec 26 2026):** the separate audio panel and Controls panel are merged into one **Controls** panel with two side-by-side columns (left: Speaker / Volume / Mic gain; right: Camera / VLM / TTS voice / Restart bot / Restart Jetson / Shutdown Jetson), so selects no longer stretch across the whole right column and Conversation gets the freed height; stacks to one column at <=900 px. Controls header shows the live pipeline/STT status with the Mute mic button; the server pushes `{"type":"status","stage":...}` from a 0.1 s watcher over `PipelineStateMachine` + `mic.speech_active` (and includes `"stage"` in `/stats`): `listening` (green dot) → `recording` ("Hearing speech...", blue) → `transcribing` (Whisper STT, blue) → `thinking` → `speaking`; `ptt_state` false overrides to `muted`. Previously no `status` WS messages were sent at all, so the pill stayed "Listening..." green forever. Removed the redundant `Status / Listening` row under the Platform block (the top pill is now the single status indicator) and the "Voice: ..." text next to the TTS selector (the dropdown already shows the active voice; success clears the status field). Fixed the speaker selector flash to **Jetson Audio** after a volume change: `Broadcaster` volume/selection setters called `SpeakerSelector` directly and bypassed `_speaker_state_for_ui()` label enrichment; `_select_speaker_for_ui()` / `_set_speaker_volume_for_ui()` now apply `_apply_ui_speaker_labels()` so the label stays **I2S2 DAC** (live WS check after `set_speaker_volume`: `label=I2S2 DAC`).
 - **System Resources telemetry:** added **CPU temp** and **Power** bars. `/stats` now also returns `cpu_temp_c` (from `/sys/class/thermal/thermal_zone*` `cpu-thermal`, e.g. 54.2 °C), `power_w` (VDD_IN from INA3221 hwmon4 `in1_input mV × curr1_input mA / 1e6`, e.g. 6.62 W, matching `tegrastats VDD_IN` ~6.5–7.1 W), `power_mode` / `power_mode_id` from `/var/lib/nvpmodel/status` + `/etc/nvpmodel.conf` (current **MAXN_SUPER**, id 2), `power_modes` supported on this Orin Nano (**15W, 25W, MAXN_SUPER**; no 7W/10W mode in this config), and `power_limit_w` (25 W for MAXN_SUPER / 25W, 15 W for 15W). Power bar scales watts / limit with green/amber/red thresholds (>=70% / >=90%); CPU temp bar scales 0–100 °C with green/amber/red at >=65 / >=80 °C; mode name shown under the Power bar with full supported-mode list in the tooltip. Also returns `stage` and `vad`.
 
-**Tests:** new `test_control.py` — 20/20 PASS (camera presets/reconfigure mock/apply busy/persist; VLM allow-list/busy/mock helper command+env/rollback; restart-bot/reboot/shutdown confirm; mic gain runtime/API validation/persist; voice scan/busy/mock worker failure rollback; download_models includes denis+ruslan; HTTP auth/403/501/409 with TestClient; UI controls present; telemetry keys + live stage status; helper rejects bad verbs). Existing suites pass: `test_memory.py` 36/36, `test_streaming.py` 5/5, `test_presence.py` 29/29, `test_audio_features.py` 6/6, `test_recognition.py`, `test_stt_config.py`, `test_camera.py`, `smoke_test.py` 6/6.
+**Tests:** new `test_control.py` — 21/21 PASS (camera presets/reconfigure mock/apply busy/persist; VLM allow-list/busy/mock helper command+env/rollback; persona API/auth/409/400/202 + UI persona controls; restart-bot/reboot/shutdown confirm; mic gain runtime/API validation/persist; voice scan/busy/mock worker failure rollback; download_models includes denis+ruslan; HTTP auth/403/501/409 with TestClient; UI controls present; telemetry keys + live stage status; helper rejects bad verbs). `test_prompts.py` 15/15 (default/plain load, missing/invalid/missing-key/extra-key fallback, over-budget warning, few-shot shape/no proper names, template format, recall keywords, module persona binding, pack switch persists/busy/unknown, mtime reload). Existing suites pass: `test_memory.py` 36/36, `test_streaming.py` 5/5, `test_presence.py` 29/29, `test_audio_features.py` 6/6, `test_recognition.py`, `test_stt_config.py`, `test_camera.py`, `smoke_test.py` 6/6.
 
 **Live acceptance (Dec 26 2026):** live camera reopened at 4:3 1640×1232@30 → 640×480 (WS frame 640×480, 42 KB, full 4:3 FOV); camera apply 720p → frame 640×360, back to 1232p → frame 640×480, no service restart, persisted; mic gain 10 / 30 / restored (runtime file); TTS voice denis ↔ dmitri live; VLM switch via API qwen → qwen35 (log `model=Qwen3.5-2B-Q4_K_M.gguf`, `VLM_REPEAT_PENALTY=1.0`) → back to qwen (model Qwen3VL-2B, penalty 1.05); restart-bot API returned 202, chat back 200 ~14 s; helper `rm -rf /` rejected with rc 2. Runtime settings final live values: camera `1232p30_4x3_640x480`, tts `ru_RU-dmitri-medium`, mic_gain 26.5 (set via UI slider), vlm `qwen` (qwen3vl active).
 

@@ -474,3 +474,12 @@ Quick reference (full copy: `C:\Users\schra\jetson\CONNECTION.md`):
 ## Controls status columns removed (Dec 26 2026)
 
 - Removed the ctrl-status divs from Camera, VLM and TTS rows (camera/VLM success text no longer printed); rows are now 3 columns (label, select 1fr, Apply) and action buttons flex to fill the column; transient errors show in the Controls header hint for 5 s. Kept the top live Status pill.
+
+## Prompt packs (Dec 26 2026)
+
+- Added prompts/golova.json (exact current persona 440 chars/110 tok, 8 few-shot messages, summary/speaker/memory templates, recall keywords, name/fact regexes) and prompts/golova_plain.json (plain Russian assistant for A/B) + prompts/README.md schema.
+- app/prompts.py: PromptPack loader with exact-key schema_v1 validation, template placeholder checks, regex compile+cache per pack, mtime-keyed get_prompt_pack()/reload_prompt_pack(), list_prompt_packs(); precedence runtime_settings:prompt_pack -> GOLOVA_PROMPT_PACK -> prompts/golova.json -> built-in minimal pack on missing/invalid (warning logged, service stays up). Persona > 480 chars warns but loads.
+- app/memory.py binds HOST_PERSONA_RU/HOST_FEW_SHOT_RU/SUMMARY_SYSTEM_PROMPT from pack at import (existing imports/tests unchanged); build_prompt/format_events_for_summary/build_summary_prompt/_detect_recall_mode/_fmt_* use active pack. app/presence.py loads name/fact regex lists + VLM fallback prompts from pack (compiled cached). Schema-less greeting/follow-up/description strings remain code.
+- Byte-identical migration verified against /tmp/prompt_before.json: equal_json True sha 03517e44ee215009 (persona, few-shot, summary prompts, event format, recall flags, fresh/returning/recall prompts, speaker fallback, extraction prompts). get_prompt_pack: golova 440 8 (378/94 in old acceptance note predates name rule).
+- Control plane: GET /api/persona/packs, POST /api/persona/switch {"pack": ...}; validates allow-listed pack, 409 busy, 400 unknown/path-like, writes runtime_settings.json:prompt_pack=prompts/<pack>.json, spawns detached golova-control restart-bot (voice service only, not VLM), 202. runtime_settings gains prompt_pack key. UI Controls adds Persona dropdown + Apply with confirm modal/restart overlay.
+- Live verified: log [prompts] loaded pack=golova ...; switched golova -> golova_plain (202, active golova_plain, runtime prompt_pack prompts/golova_plain.json) and back to golova (active golova, runtime prompt_pack prompts/golova.json); chat/vlm 200. Tests: test_prompts 15/15, test_control 21/21, test_memory 36/36, test_presence 29/29.
