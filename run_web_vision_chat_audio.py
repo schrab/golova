@@ -61,7 +61,9 @@ from app.audio import find_alsa_device
 from app.camera import Camera
 from app.config import VADConfig
 from app.llm import LLM
+from app.control import ControlPlane, detect_active_vlm_profile
 from app.memory import HOST_FEW_SHOT_RU, MemoryStore, SummaryWorker, _detect_recall_mode, few_shot_enabled
+from app.runtime_settings import RuntimeSettings
 from app.pipeline import (
     PipelineState, PipelineStateMachine, TurnControl, SAMPLE_RATE, MicRecorder,
     ThinkingFiller, audio_debug, ensure_thinking_filler, find_pa_source,
@@ -109,10 +111,13 @@ def is_meaningful(text: str, lang: str = "en") -> bool:
 
 def frame_broadcast(cam, broadcaster, fps=10.0):
     interval = 1.0 / fps
-    while cam.health_check():
-        b64 = cam.read_live()
-        if b64:
-            broadcaster.send({"type": "frame", "data": b64})
+    # Never exit on a transient camera-unhealthy window: reconfigure() briefly
+    # stops/restarts the capture thread and health_check() is False meanwhile.
+    while True:
+        if cam.health_check():
+            b64 = cam.read_live()
+            if b64:
+                broadcaster.send({"type": "frame", "data": b64})
         time.sleep(interval)
 
 
@@ -917,6 +922,15 @@ def main():
                     help="faster-whisper model id (overrides STT_MODEL)")
     args = ap.parse_args()
 
+    # Runtime UI settings (precedence: runtime_settings.json -> env -> defaults)
+    runtime_settings = RuntimeSettings()
+    active_vlm = detect_active_vlm_profile()
+    if active_vlm and runtime_settings.get("vlm_profile") != active_vlm:
+        try:
+            runtime_settings.set("vlm_profile", active_vlm)
+        except Exception as exc:
+            print(f"[settings] vlm_profile sync failed: {exc}", flush=True)
+
     assistant_lang = (os.getenv("ASSISTANT_LANG", "en").strip().lower() or "en")
     ru_mode = assistant_lang.startswith("ru")
     # Direct Russian VLM mode (VLM_DIRECT_RU=1): multilingual VLM (Qwen3-VL-2B)
@@ -934,15 +948,12 @@ def main():
         filler_volume = max(0.35, min(0.45, float(os.getenv("THINKING_FILLER_VOLUME", "0.4"))))
     except ValueError:
         filler_volume = 0.4
-    # INMP441 I2S mic is quiet (~0.0002-0.0003 rms raw): default 30x with tanh soft limiter
-    # (20x left normal-distance onsets marginal; measured post-gain peaks <=0.03 at 20x).
-    # parecord --channels=1 downmixes stereo platform-sound (L+R)/2 (-6 dB); left channel only,
-    # so effective left-channel gain is MIC_GAIN * 0.5 (~15x at 30). USB webcam mic can set MIC_GAIN=3.0.
+    # Runtime settings override env/defaults (UI mic gain slider, voice, camera preset).
     try:
-        mic_gain = max(1.0, float(os.getenv("MIC_GAIN", "30.0")))
-    except ValueError:
+        mic_gain = max(1.0, float(runtime_settings.get("mic_gain")))
+    except Exception:
         mic_gain = 30.0
-    piper_voice = os.getenv("PIPER_VOICE", "ru_RU-dmitri-medium")
+    piper_voice = str(runtime_settings.get("tts_voice") or "ru_RU-dmitri-medium")
     mic_source_env = (os.getenv("MIC_SOURCE", "") or "").strip()
     tts_sink_env = (os.getenv("TTS_SINK", "") or "").strip()
     print(
@@ -962,7 +973,10 @@ def main():
     card, dev, mic_hint = mic_input
     hw = f"hw:{card},{dev}"
     print(f"Mic input: {hw} ({mic_hint})", flush=True)
-    mic = MicRecorder(console, chunk_ms=32, gain=mic_gain)
+    mic = MicRecorder(
+        console, chunk_ms=32, gain=mic_gain,
+        gain_getter=lambda: runtime_settings.get("mic_gain"),
+    )
     if not mic.start(
         hw,
         mic_hint=mic_hint,
@@ -992,7 +1006,15 @@ def main():
     silero_model = load_silero(console)
 
     # ── Camera setup ───────────────────────────────────────────
-    cam = Camera(device=0, width=640, height=360, jpeg_quality=70)
+    cam = Camera(
+        device=0, width=640, height=480, jpeg_quality=70,
+        preset=runtime_settings.get("camera_preset"),
+    )
+    print(
+        f"[camera] preset={runtime_settings.get('camera_preset')} "
+        f"capture={cam._sensor_width}x{cam._sensor_height}@{cam._sensor_fps} -> {cam.width}x{cam.height}",
+        flush=True,
+    )
     if not cam.start():
         print("Camera failed")
         sys.exit(1)
@@ -1036,7 +1058,12 @@ def main():
     # ── Optional Piper TTS worker ──────────────────────────────
     tts = None
     if enable_tts:
-        from app.piper_tts_client import PiperTTS
+        from app.piper_tts_client import PiperTTS, voice_available, DEFAULT_VOICE
+        if not voice_available(piper_voice):
+            env_voice = os.getenv("PIPER_VOICE", "") or DEFAULT_VOICE
+            fallback_voice = env_voice if voice_available(env_voice) else DEFAULT_VOICE
+            print(f"[tts] voice {piper_voice!r} unavailable; falling back to {fallback_voice!r}", flush=True)
+            piper_voice = fallback_voice
         tts = PiperTTS(voice=piper_voice)
         if tts.load():
             console.print(
@@ -1127,7 +1154,8 @@ def main():
         vad_state = "speaking" if mic.speech_active.is_set() else "idle"
         stt_label = f"faster-whisper {stt_model} / {stt.device} / {stt.compute_type}"
         vlm_label = llm.model or "unknown"
-        tts_label = f"Piper {piper_voice}" if tts else "off"
+        current_voice = getattr(tts, "voice", None) or runtime_settings.get("tts_voice") or piper_voice
+        tts_label = f"Piper {current_voice}" if tts else "off"
         vad_label = f"Silero VAD {vad_state}"
         return {
             "type": "info",
@@ -1150,13 +1178,15 @@ def main():
                 "stt_device": stt.device,
                 "stt_compute_type": stt.compute_type,
                 "tts": bool(tts),
-                "piper_voice": piper_voice if tts else None,
+                "piper_voice": current_voice if tts else None,
+                "camera_preset": runtime_settings.get("camera_preset"),
+                "vlm_profile": detect_active_vlm_profile() or runtime_settings.get("vlm_profile"),
                 "memory": bool(memory),
                 "memory_db": memory.db_path if memory else None,
                 "presence": bool(presence),
                 "presence_models": presence_models,
                 "aec_enabled": enable_aec,
-                "mic_gain": mic_gain,
+                "mic_gain": float(runtime_settings.get("mic_gain")),
                 "mic_source": mic_source_env or mic_hint,
                 "tts_sink": (tts.sink if tts else None) or tts_sink_env or None,
                 "thinking_filler": bool(filler),
@@ -1166,7 +1196,14 @@ def main():
         }
 
     broadcaster.set_info_provider(build_info_payload)
-    start_web_server(broadcaster, host="0.0.0.0", port=args.port)
+    control = ControlPlane(
+        broadcaster=broadcaster,
+        settings=runtime_settings,
+        camera=cam,
+        tts=tts,
+        state_machine=state_machine,
+    )
+    start_web_server(broadcaster, host="0.0.0.0", port=args.port, control=control)
     time.sleep(0.5)
     broadcaster.send(build_info_payload())
 
@@ -1233,6 +1270,7 @@ def main():
                     on_speech_start=_on_speech_start,
                     on_utterance_rejected=_on_utterance_rejected,
                     is_muted=lambda: not broadcaster.ptt_active,
+                    gain_getter=lambda: runtime_settings.get("mic_gain"),
                 ):
                     segment_q.put(segment)
                 break  # generator finished (mic stopped) -> exit cleanly

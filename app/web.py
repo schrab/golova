@@ -42,7 +42,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 STATIC_DIR = Path(__file__).parent.parent / "static"
@@ -321,7 +321,7 @@ class Broadcaster:
                     pass
 
 
-def create_app(broadcaster: Broadcaster) -> FastAPI:
+def create_app(broadcaster: Broadcaster, control: Optional[object] = None) -> FastAPI:
     app = FastAPI(title="Golova")
 
     @app.on_event("startup")
@@ -410,6 +410,171 @@ def create_app(broadcaster: Broadcaster) -> FastAPI:
         finally:
             broadcaster.unregister(q)
 
+
+    # ── Control-plane HTTP API (allow-listed actions only) ─────────────
+    import hmac as _hmac
+    from app.control import ControlError
+
+    def _api_error(status: int, message: str, **extra):
+        body = {"ok": False, "error": str(message)}
+        for k, v in extra.items():
+            if k not in ("ok", "error") and v is not None:
+                body[k] = v
+        return JSONResponse(status_code=status, content=body)
+
+    def _auth_ok(request: Request) -> bool:
+        expected = (os.getenv("GOLOVA_CONTROL_TOKEN", "") or "").strip()
+        if not expected:
+            return True
+        got = request.headers.get("x-control-token", "") or ""
+        return _hmac.compare_digest(got, expected)
+
+    async def _json_body(request: Request) -> dict:
+        try:
+            data = await request.json()
+        except Exception:
+            raise ControlError(400, "malformed JSON body")
+        if not isinstance(data, dict):
+            raise ControlError(400, "JSON object body required")
+        return data
+
+    def _no_control():
+        return _api_error(501, "control plane not configured")
+
+    @app.get("/api/control/state")
+    async def api_control_state():
+        if control is None:
+            return _no_control()
+        try:
+            return JSONResponse(await asyncio.to_thread(control.control_state))
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.get("/api/camera/presets")
+    async def api_camera_presets():
+        if control is None:
+            return _no_control()
+        try:
+            return JSONResponse(await asyncio.to_thread(control.camera_presets_payload))
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.post("/api/camera/apply")
+    async def api_camera_apply(request: Request):
+        if not _auth_ok(request):
+            return _api_error(403, "invalid or missing control token")
+        if control is None:
+            return _no_control()
+        try:
+            data = await _json_body(request)
+            result = await asyncio.to_thread(control.apply_camera, data.get("preset"))
+            return JSONResponse(status_code=200, content=result)
+        except ControlError as exc:
+            return _api_error(exc.status_code, exc.message, **exc.extra)
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.get("/api/vlm/profiles")
+    async def api_vlm_profiles():
+        if control is None:
+            return _no_control()
+        try:
+            return JSONResponse(await asyncio.to_thread(control.vlm_profiles_payload))
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.post("/api/vlm/switch")
+    async def api_vlm_switch(request: Request):
+        if not _auth_ok(request):
+            return _api_error(403, "invalid or missing control token")
+        if control is None:
+            return _no_control()
+        try:
+            data = await _json_body(request)
+            result = await asyncio.to_thread(control.switch_vlm, data.get("profile"))
+            return JSONResponse(status_code=202, content=result)
+        except ControlError as exc:
+            return _api_error(exc.status_code, exc.message, **exc.extra)
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.post("/api/control/restart-bot")
+    async def api_restart_bot(request: Request):
+        if not _auth_ok(request):
+            return _api_error(403, "invalid or missing control token")
+        if control is None:
+            return _no_control()
+        try:
+            result = await asyncio.to_thread(control.restart_bot)
+            return JSONResponse(status_code=202, content=result)
+        except ControlError as exc:
+            return _api_error(exc.status_code, exc.message, **exc.extra)
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.post("/api/control/reboot")
+    async def api_reboot(request: Request):
+        if not _auth_ok(request):
+            return _api_error(403, "invalid or missing control token")
+        if control is None:
+            return _no_control()
+        try:
+            data = await _json_body(request)
+            result = await asyncio.to_thread(control.reboot, data.get("confirm"))
+            return JSONResponse(status_code=202, content=result)
+        except ControlError as exc:
+            return _api_error(exc.status_code, exc.message, **exc.extra)
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.get("/api/audio/settings")
+    async def api_audio_settings():
+        if control is None:
+            return _no_control()
+        try:
+            return JSONResponse(await asyncio.to_thread(control.audio_settings_payload))
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.post("/api/audio/mic-gain")
+    async def api_mic_gain(request: Request):
+        if not _auth_ok(request):
+            return _api_error(403, "invalid or missing control token")
+        if control is None:
+            return _no_control()
+        try:
+            data = await _json_body(request)
+            result = await asyncio.to_thread(control.set_mic_gain, data.get("gain"))
+            return JSONResponse(status_code=200, content=result)
+        except ControlError as exc:
+            return _api_error(exc.status_code, exc.message, **exc.extra)
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.get("/api/tts/voices")
+    async def api_tts_voices():
+        if control is None:
+            return _no_control()
+        try:
+            return JSONResponse(await asyncio.to_thread(control.tts_voices_payload))
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
+    @app.post("/api/tts/voice")
+    async def api_tts_voice(request: Request):
+        if not _auth_ok(request):
+            return _api_error(403, "invalid or missing control token")
+        if control is None:
+            return _no_control()
+        try:
+            data = await _json_body(request)
+            result = await asyncio.to_thread(control.set_tts_voice, data.get("voice"))
+            return JSONResponse(status_code=200, content=result)
+        except ControlError as exc:
+            return _api_error(exc.status_code, exc.message, **exc.extra)
+        except Exception as exc:
+            return _api_error(500, str(exc))
+
     return app
 
 
@@ -417,11 +582,12 @@ def start_web_server(
     broadcaster: Broadcaster,
     host: str = "0.0.0.0",
     port: int = 8090,
+    control: Optional[object] = None,
 ) -> threading.Thread:
     """Start uvicorn in a daemon thread.  Returns immediately."""
     import uvicorn
 
-    app = create_app(broadcaster)
+    app = create_app(broadcaster, control=control)
 
     def _run():
         uvicorn.run(app, host=host, port=port, log_level="warning")

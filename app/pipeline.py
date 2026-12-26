@@ -63,7 +63,17 @@ def audio_debug(msg: str) -> None:
         print(f"[audio] {time.monotonic():.3f} {msg}", flush=True)
 
 
-def apply_mic_gain(raw: bytes, gain: float) -> bytes:
+def _resolve_gain(gain) -> float:
+    if isinstance(gain, (int, float)):
+        return float(gain)
+    if hasattr(gain, "mic_gain"):
+        return float(gain.mic_gain)
+    if hasattr(gain, "get"):
+        return float(gain.get("mic_gain"))
+    return float(gain)
+
+
+def apply_mic_gain(raw: bytes, gain) -> bytes:
     """Raise quiet mic audio with a tanh soft limiter (constant gain cancels in voice fbank CMN).
 
     I2S path gain math: parecord requests --channels=1 from the stereo platform-sound
@@ -71,10 +81,11 @@ def apply_mic_gain(raw: bytes, gain: float) -> bytes:
     (left channel, ch1 is zero), so MIC_GAIN=10 gives ~5x effective gain on ch0.
     Raw INMP441 speech ~0.0002-0.0003 rms -> ~0.004-0.006 rms at MIC_GAIN=20, peaks well below full scale (tanh soft limiter).
     """
-    if not raw or gain <= 1.0001:
+    gain_f = _resolve_gain(gain)
+    if not raw or gain_f <= 1.0001:
         return raw
     x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    y = np.tanh(x * float(gain))
+    y = np.tanh(x * gain_f)
     return np.clip(y * 32768.0, -32768.0, 32767.0).astype(np.int16).tobytes()
 SILERO_CHUNK_SAMPLES = 512  # Silero VAD requires exactly 512 samples (32ms) at 16kHz
 CHANNELS = 1  # parecord --channels=1 on stereo source -> PipeWire (L+R)/2 downmix (-6 dB)
@@ -718,10 +729,12 @@ class SpeechSegment:
 class MicRecorder:
     """Manages mic recording via parecord/arecord with a background reader thread."""
 
-    def __init__(self, console: Console, chunk_ms: int = 30, gain: float = 1.0):
+    def __init__(self, console: Console, chunk_ms: int = 30, gain: float = 1.0,
+                 gain_getter: Optional[Callable[[], float]] = None):
         self.console = console
         self.chunk_ms = chunk_ms
         self.gain = max(1.0, float(gain))
+        self._gain_getter = gain_getter
         self.chunk_samples = int(SAMPLE_RATE * chunk_ms / 1000)
         self.chunk_bytes = self.chunk_samples * CHANNELS * 2
         self.audio_q: queue.Queue[bytes] = queue.Queue()
@@ -751,6 +764,15 @@ class MicRecorder:
         self.pa_sink: Optional[str] = None
         self.speaker_selector: Optional[SpeakerSelector] = None
         self.aec: Optional[PulseAudioAEC] = None
+
+    def current_gain(self) -> float:
+        """Live mic gain from RuntimeSettings (fallback: initial gain)."""
+        if self._gain_getter is not None:
+            try:
+                return max(1.0, float(self._gain_getter()))
+            except Exception:
+                pass
+        return max(1.0, float(self.gain))
 
     def start(
         self,
@@ -1001,7 +1023,7 @@ class MicRecorder:
             except queue.Empty:
                 break
         if test_chunks:
-            rms = chunk_rms(b"".join(test_chunks))
+            rms = chunk_rms(apply_mic_gain(b"".join(test_chunks), self.current_gain()))
             if rms > 0.003:
                 self.console.print("  Mic: [green]✓ live[/green]")
             else:
@@ -1191,8 +1213,10 @@ class MicRecorder:
                 if proc is self._proc and self.listening.is_set():
                     if self._waiting_first_chunk:
                         self._waiting_first_chunk = False
-                        audio_debug(f"mic first_chunk_after_resume gain={self.gain:.1f} (stream continuous)")
-                    self.audio_q.put(apply_mic_gain(raw, self.gain))
+                        audio_debug(f"mic first_chunk_after_resume gain={self.current_gain():.1f} (stream continuous)")
+                    # Queue raw chunks; vad_loop normalizes VAD independently and
+                    # applies the live STT gain to the utterance buffer only.
+                    self.audio_q.put(raw)
                 elif proc is self._proc:
                     self._dropped_chunks += 1
                 else:
@@ -1262,6 +1286,8 @@ def vad_loop(
     on_speech_start: Optional[Callable[[], None]] = None,
     on_utterance_rejected: Optional[Callable[[float, float], None]] = None,
     is_muted: Optional[Callable[[], bool]] = None,
+    gain_getter: Optional[Callable[[], float]] = None,
+    vad_gain: Optional[float] = None,
 ) -> Iterator[SpeechSegment]:
     """Yields SpeechSegment each time a complete utterance is detected.
 
@@ -1290,8 +1316,18 @@ def vad_loop(
     # Dec 25 2026). Gate at 1.5x the tracked envelope before Silero.
     noise_floor = rms_silence_floor
 
+    # VAD always sees a fixed normalization (default 30x, independent of the
+    # live STT mic_gain slider); changing UI mic gain cannot retune VAD/energy
+    # thresholds. STT audio uses the runtime gain (5..30).
+    try:
+        vad_gain_val = float(vad_gain) if vad_gain is not None else float(os.getenv("MIC_VAD_GAIN", "30.0"))
+    except (TypeError, ValueError):
+        vad_gain_val = 30.0
+    stt_gain_getter = gain_getter or (lambda: mic.current_gain())
+
     lookback: deque[bytes] = deque(maxlen=lookback_chunks)
     speech_raw: list[bytes] = []
+    speech_stt: list[bytes] = []
     is_speaking = False
     silence_count = 0
     speech_start_t: float = 0.0
@@ -1314,6 +1350,7 @@ def vad_loop(
                 if is_speaking:
                     is_speaking = False
                     speech_raw = []
+                    speech_stt = []
                     silence_count = 0
                     lookback.clear()
                     mic.mark_speech(False)
@@ -1323,7 +1360,8 @@ def vad_loop(
                         pass
                 continue
 
-        rms = chunk_rms(raw)
+        vad_raw = apply_mic_gain(raw, vad_gain_val)
+        rms = chunk_rms(vad_raw)
         # Hysteresis: STARTING a segment uses the adaptive gate (1.25x the
         # tracked noise envelope) to block noise false-starts; CONTINUING a
         # segment uses the low base floor so quiet mid-sentence words are
@@ -1349,7 +1387,7 @@ def vad_loop(
                 # quiet chunk: fold into the adaptive noise envelope
                 noise_floor = 0.98 * noise_floor + 0.02 * max(rms, rms_silence_floor)
         else:
-            is_speech = silero(raw) > silero_thresh
+            is_speech = silero(vad_raw) > silero_thresh
             if not is_speech and not is_speaking:
                 # above the floor but Silero says not speech: it is noise
                 noise_floor = 0.9 * noise_floor + 0.1 * rms
@@ -1360,6 +1398,11 @@ def vad_loop(
                 is_speaking = True
                 speech_start_t = time.monotonic()
                 speech_raw = list(lookback)
+                try:
+                    g0 = float(stt_gain_getter())
+                except Exception:
+                    g0 = float(mic.current_gain())
+                speech_stt = [apply_mic_gain(c, g0) for c in lookback]
                 mic.mark_speech(True)
                 audio_debug(f"vad speech_start lookback_chunks={len(lookback)} rms={rms:.4f}")
                 if on_speech_start is not None:
@@ -1370,11 +1413,21 @@ def vad_loop(
                 sys.stdout.write("  🎤 Listening...\r")
                 sys.stdout.flush()
             speech_raw.append(raw)
+            try:
+                g_now = float(stt_gain_getter())
+            except Exception:
+                g_now = float(mic.current_gain())
+            speech_stt.append(apply_mic_gain(raw, g_now))
             if len(speech_raw) < max_chunks:
                 continue
         else:
             if is_speaking:
                 speech_raw.append(raw)
+                try:
+                    g_sil = float(stt_gain_getter())
+                except Exception:
+                    g_sil = float(mic.current_gain())
+                speech_stt.append(apply_mic_gain(raw, g_sil))
                 silence_count += 1
                 if silence_count < silence_chunks:
                     continue
@@ -1385,7 +1438,9 @@ def vad_loop(
         is_speaking = False
         mic.mark_speech(False)
         captured = speech_raw
+        captured_stt = speech_stt
         speech_raw = []
+        speech_stt = []
         silence_count = 0
         lookback.clear()
         speech_end_t = time.monotonic()
@@ -1393,7 +1448,10 @@ def vad_loop(
         silero.reset()
 
         dur_s = len(captured) * chunk_ms / 1000
-        cap_rms = chunk_rms(b"".join(captured))
+        raw_audio = b"".join(captured)
+        cap_rms = chunk_rms(apply_mic_gain(raw_audio, vad_gain_val))
+        stt_audio = b"".join(captured_stt)
+        stt_rms = chunk_rms(stt_audio)
         audio_debug(
             f"vad speech_end dur={dur_s:.2f}s rms={cap_rms:.4f} chunks={len(captured)} "
             f"max_rms={max((chunk_rms(c) for c in captured), default=0.0):.4f}"
@@ -1412,14 +1470,13 @@ def vad_loop(
                     audio_debug(f"on_utterance_rejected error: {exc}")
             continue
 
-        raw_audio = b"".join(captured)
-        audio_np = np.frombuffer(raw_audio, dtype=np.int16).astype(np.float32) / 32768.0
+        audio_np = np.frombuffer(stt_audio, dtype=np.int16).astype(np.float32) / 32768.0
 
         yield SpeechSegment(
             audio=audio_np,
             raw_chunks=captured,
             duration=dur_s,
-            rms=cap_rms,
+            rms=stt_rms,
             start_time=speech_start_t,
             end_time=speech_end_t,
         )

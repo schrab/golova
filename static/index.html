@@ -117,6 +117,38 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 .platform-stat{grid-column:1/-1}
 .platform-stat .resource-top{margin-bottom:0;height:17px}
 
+/* Controls panel */
+.ctrl-panel{flex-shrink:0}
+.ctrl-body{padding:8px 10px;display:flex;flex-direction:column;gap:7px}
+.ctrl-row{display:grid;grid-template-columns:74px minmax(0,1fr) auto;align-items:center;gap:8px;font-size:.82rem}
+.ctrl-row label{color:var(--dim);white-space:nowrap}
+.ctrl-row .speaker-select{padding:5px 8px;font-size:.82rem}
+.ctrl-row select:disabled,.ctrl-btn:disabled{opacity:.55;cursor:not-allowed}
+.ctrl-btn{height:28px;padding:0 10px;border:1px solid var(--border);border-radius:6px;background:#21262d;color:var(--text);cursor:pointer;font:inherit;font-size:.8rem}
+.ctrl-btn:hover:not(:disabled){border-color:#58a6ff;background:#30363d}
+.ctrl-btn.danger{color:#ffb4ac;border-color:#5a2424}
+.ctrl-btn.danger:hover:not(:disabled){background:#3a2024;border-color:var(--danger)}
+.ctrl-status{grid-column:2/4;font-size:.75rem;color:var(--dim);overflow-wrap:anywhere}
+.ctrl-status.err{color:var(--danger)}
+.ctrl-actions{display:flex;gap:8px;flex-wrap:wrap;padding-top:2px}
+.mic-route{display:grid;grid-template-columns:auto minmax(90px,1fr) 58px;align-items:center;gap:10px;padding:0 16px 13px;font-size:.9rem}
+.mic-route label{color:var(--dim);white-space:nowrap}
+.mic-warn{grid-column:2/4;font-size:.75rem;color:var(--warn);display:none}
+.mic-err{grid-column:2/4;font-size:.75rem;color:var(--danger);display:none}
+.modal-backdrop{position:fixed;inset:0;background:rgba(1,4,9,.72);display:none;align-items:center;justify-content:center;z-index:1000;padding:16px}
+.modal-backdrop.open{display:flex}
+.modal{background:var(--card);border:1px solid var(--border);border-radius:10px;max-width:420px;width:100%;padding:16px;box-shadow:0 12px 40px rgba(0,0,0,.5)}
+.modal h3{font-size:1rem;margin-bottom:8px}
+.modal p{font-size:.88rem;color:var(--dim);line-height:1.45;margin-bottom:10px}
+.modal input[type=text]{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:8px 10px;font:inherit;margin-bottom:10px}
+.modal-actions{display:flex;justify-content:flex-end;gap:8px}
+.overlay{position:fixed;inset:0;background:rgba(1,4,9,.85);display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;z-index:1100;text-align:center;padding:20px}
+.overlay.open{display:flex}
+.overlay .spinner{width:34px;height:34px;border:3px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.overlay .ov-title{font-size:1.05rem;font-weight:600}
+.overlay .ov-msg{font-size:.85rem;color:var(--dim);max-width:420px}
+
 /* Conversation */
 .conv-panel{flex:1;display:flex;flex-direction:column;overflow:hidden}
 .messages{flex:1;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px}
@@ -226,6 +258,13 @@ body.resizing iframe,body.resizing img{pointer-events:none}
         <output class="volume-value" id="volumeValue" for="speakerVolume">--%</output>
         <button class="volume-btn" id="volumeUp" type="button" aria-label="Increase speaker volume" disabled>+</button>
       </div>
+      <div class="mic-route">
+        <label for="micGain">Mic gain</label>
+        <input class="volume-slider" id="micGain" type="range" min="5" max="30" step="0.5" value="30" aria-label="Mic gain" disabled>
+        <output class="volume-value" id="micGainValue" for="micGain">&times;--</output>
+        <span class="mic-warn" id="micGainWarn">High gain may cause echo/feedback.</span>
+        <span class="mic-err" id="micGainErr"></span>
+      </div>
     </div>
 
     <div class="panel sys-panel">
@@ -236,6 +275,34 @@ body.resizing iframe,body.resizing img{pointer-events:none}
         <span class="label">VLM</span><span class="val" id="modelVLM">--</span>
         <span class="label">TTS</span><span class="val" id="modelTTS">--</span>
         <span class="label">VAD</span><span class="val" id="modelVAD">--</span>
+      </div>
+    </div>
+
+    <div class="panel ctrl-panel">
+      <div class="panel-hdr"><span>Controls</span><span style="font-size:.75rem;font-weight:400" id="ctrlHint"></span></div>
+      <div class="ctrl-body">
+        <div class="ctrl-row">
+          <label for="cameraPreset">Camera</label>
+          <select class="speaker-select" id="cameraPreset" disabled><option>Loading...</option></select>
+          <button class="ctrl-btn" id="cameraApply" type="button" disabled>Apply</button>
+          <div class="ctrl-status" id="cameraStatus"></div>
+        </div>
+        <div class="ctrl-row">
+          <label for="vlmProfile">VLM</label>
+          <select class="speaker-select" id="vlmProfile" disabled><option>Loading...</option></select>
+          <button class="ctrl-btn" id="vlmApply" type="button" disabled>Apply</button>
+          <div class="ctrl-status" id="vlmStatus"></div>
+        </div>
+        <div class="ctrl-row">
+          <label for="ttsVoice">TTS voice</label>
+          <select class="speaker-select" id="ttsVoice" disabled><option>Loading...</option></select>
+          <button class="ctrl-btn" id="ttsApply" type="button" disabled>Apply</button>
+          <div class="ctrl-status" id="ttsStatus"></div>
+        </div>
+        <div class="ctrl-actions">
+          <button class="ctrl-btn" id="restartBot" type="button" disabled>Restart bot</button>
+          <button class="ctrl-btn danger" id="restartJetson" type="button" disabled>Restart Jetson</button>
+        </div>
       </div>
     </div>
 
@@ -252,6 +319,24 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       </div>
     </div>
   </div>
+</div>
+
+<div class="modal-backdrop" id="confirmModal" role="dialog" aria-modal="true">
+  <div class="modal">
+    <h3 id="modalTitle">Confirm</h3>
+    <p id="modalMsg"></p>
+    <input type="text" id="modalInput" autocomplete="off" style="display:none">
+    <div class="modal-actions">
+      <button class="ctrl-btn" id="modalCancel" type="button">Cancel</button>
+      <button class="ctrl-btn danger" id="modalOk" type="button">Confirm</button>
+    </div>
+  </div>
+</div>
+<div class="overlay" id="restartOverlay" role="alertdialog" aria-modal="true">
+  <div class="spinner" id="restartSpinner"></div>
+  <div class="ov-title" id="overlayTitle">Restarting…</div>
+  <div class="ov-msg" id="overlayMsg"></div>
+  <button class="ctrl-btn" id="overlayReconnect" type="button" style="display:none">Reconnect</button>
 </div>
 
 <script>
@@ -457,6 +542,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 
   function onInfo(msg){
     if(msg.models) updateModels(msg.models);
+    scheduleLoadControls();
     const sys = msg.system || {};
     if(sys.stt) $('modelSTT').textContent = sys.stt;
     if(sys.vlm) $('modelVLM').textContent = sys.vlm;
@@ -576,6 +662,360 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   $('volumeDown').addEventListener('click', ()=>setVolumeFromUi(Number($('speakerVolume').value)-5, true));
   $('volumeUp').addEventListener('click', ()=>setVolumeFromUi(Number($('speakerVolume').value)+5, true));
 
+
+  /* ── Control plane: camera / VLM / TTS / mic gain / restart ── */
+  let controlToken = localStorage.getItem('golova-control-token') || '';
+  let controlCurrent = {camera: null, vlm: null, tts: null};
+  let controlLoaded = false;
+  let controlBusy = false;
+  let micGainLast = null;
+  let micGainTimer = null;
+  let controlRefreshTimer = null;
+
+  function apiHeaders(extra){
+    const h = Object.assign({}, extra || {});
+    if(controlToken) h['X-Control-Token'] = controlToken;
+    return h;
+  }
+  async function apiRequest(path, opts){
+    opts = opts || {};
+    const run = () => fetch(path, Object.assign({cache:'no-store'}, opts, {
+      headers: apiHeaders(Object.assign({'Content-Type':'application/json'}, opts.headers || {}))
+    }));
+    let r = await run();
+    if(r.status === 403){
+      const tok = window.prompt('Control token required (GOLOVA_CONTROL_TOKEN):', controlToken || '');
+      if(tok === null || !tok.trim()) return {status:403, data:{ok:false, error:'control token required'}};
+      controlToken = tok.trim();
+      localStorage.setItem('golova-control-token', controlToken);
+      r = await run();
+    }
+    let data = null;
+    try{ data = await r.json(); }catch(e){ data = {ok:false, error:'invalid server response'}; }
+    return {status:r.status, data:data};
+  }
+  function setStatus(id, text, isErr){
+    const el = $(id); if(!el) return;
+    el.textContent = text || '';
+    el.className = 'ctrl-status' + (isErr ? ' err' : '');
+  }
+  function setControlsBusy(busy){
+    controlBusy = Boolean(busy);
+    $('cameraPreset').disabled = controlBusy || !controlLoaded;
+    $('vlmProfile').disabled = controlBusy || !controlLoaded;
+    $('ttsVoice').disabled = controlBusy || !controlLoaded;
+    $('micGain').disabled = controlBusy || !controlLoaded;
+    $('restartBot').disabled = controlBusy || !controlLoaded;
+    $('restartJetson').disabled = controlBusy || !controlLoaded;
+    updateApplyButtons();
+  }
+  function updateApplyButtons(){
+    const ready = controlLoaded && !controlBusy;
+    $('cameraApply').disabled = !ready || !$('cameraPreset').value || $('cameraPreset').value === controlCurrent.camera;
+    $('vlmApply').disabled = !ready || !$('vlmProfile').value || $('vlmProfile').value === controlCurrent.vlm;
+    $('ttsApply').disabled = !ready || !$('ttsVoice').value || $('ttsVoice').value === controlCurrent.tts;
+  }
+  function fillSelect(select, items, current){
+    select.replaceChildren();
+    for(const item of items){
+      const opt = document.createElement('option');
+      opt.value = item.id;
+      opt.textContent = item.label || item.id;
+      if(item.disabled) opt.disabled = true;
+      opt.selected = item.id === current;
+      select.appendChild(opt);
+    }
+    if(current && select.value !== current && items.length){
+      select.value = items.some(x => x.id === current && !x.disabled) ? current : (items.find(x => !x.disabled) || items[0]).id;
+    }
+  }
+  function setMicGainUi(value){
+    const el = $('micGain');
+    const min = Number(el.min) || 5, max = Number(el.max) || 30;
+    const v = Math.max(min, Math.min(max, Number(value)));
+    if(!Number.isFinite(v)) return;
+    el.value = v.toFixed(1);
+    $('micGainValue').textContent = '\u00d7' + v.toFixed(1);
+    $('micGainWarn').style.display = v > 25 ? 'block' : 'none';
+  }
+  async function loadControls(){
+    if(controlBusy) return;
+    try{
+      const [stateR, camR, vlmR, ttsR, audR] = await Promise.all([
+        apiRequest('/api/control/state'), apiRequest('/api/camera/presets'),
+        apiRequest('/api/vlm/profiles'), apiRequest('/api/tts/voices'), apiRequest('/api/audio/settings')
+      ]);
+      if(stateR.status !== 200){ setControlsBusy(false); return; }
+      const st = stateR.data || {};
+      const cam = camR.status === 200 ? camR.data : (st.camera || {});
+      controlCurrent.camera = cam.current || (st.camera && st.camera.preset) || null;
+      const cams = (cam.presets || (st.camera && st.camera.presets) || []).map(p => ({id:p.id, label:p.label, disabled:false}));
+      fillSelect($('cameraPreset'), cams, controlCurrent.camera);
+      if(!$('cameraStatus').classList.contains('err') && !$('cameraStatus').textContent)
+        setStatus('cameraStatus', (cams.find(c=>c.id===controlCurrent.camera)||{}).label || '');
+
+      const vlm = vlmR.status === 200 ? vlmR.data : (st.vlm || {});
+      controlCurrent.vlm = vlm.active || (st.vlm && st.vlm.profile) || null;
+      const vlms = (vlm.profiles || (st.vlm && st.vlm.profiles) || []).map(p => ({id:p.id, label:(p.label || p.id) + (p.model_name ? ' — ' + p.model_name : ''), disabled:false}));
+      fillSelect($('vlmProfile'), vlms, controlCurrent.vlm);
+      if(!$('vlmStatus').classList.contains('err') && !$('vlmStatus').textContent)
+        setStatus('vlmStatus', (vlms.find(v=>v.id===controlCurrent.vlm)||{}).label || '');
+
+      const tts = ttsR.status === 200 ? ttsR.data : (st.tts || {});
+      controlCurrent.tts = tts.active || (st.tts && st.tts.voice) || null;
+      const voices = (tts.voices || (st.tts && st.tts.voices) || []).map(v => ({id:v.id, label:(v.label || v.id) + (v.available === false ? ' (unavailable)' : ''), disabled:v.available === false}));
+      fillSelect($('ttsVoice'), voices, controlCurrent.tts);
+      if(!$('ttsStatus').classList.contains('err') && !$('ttsStatus').textContent)
+        setStatus('ttsStatus', (voices.find(v=>v.id===controlCurrent.tts)||{}).label || '');
+
+      const aud = audR.status === 200 ? audR.data : (st.audio || {});
+      if(audR.status === 200 && Number.isFinite(aud.mic_gain)){
+        $('micGain').min = aud.min; $('micGain').max = aud.max; $('micGain').step = aud.step;
+        if(document.activeElement !== $('micGain') || micGainLast === null){
+          micGainLast = aud.mic_gain;
+          setMicGainUi(aud.mic_gain);
+        }
+      }
+      controlLoaded = true;
+      $('ctrlHint').textContent = st.capabilities && st.capabilities.control_token_required ? 'token required' : '';
+      setControlsBusy(false);
+    }catch(e){
+      setControlsBusy(false);
+    }
+  }
+  function scheduleLoadControls(){
+    if(controlRefreshTimer) clearTimeout(controlRefreshTimer);
+    controlRefreshTimer = setTimeout(loadControls, 200);
+  }
+  function confirmModal(opts){
+    return new Promise(resolve => {
+      const modal = $('confirmModal'), input = $('modalInput'), ok = $('modalOk'), cancel = $('modalCancel');
+      $('modalTitle').textContent = opts.title || 'Confirm';
+      $('modalMsg').textContent = opts.message || '';
+      ok.textContent = opts.confirmLabel || 'Confirm';
+      ok.className = 'ctrl-btn danger';
+      if(opts.requireText){
+        input.style.display = 'block'; input.value = ''; input.placeholder = 'Type ' + opts.requireText + ' to confirm';
+        ok.disabled = true;
+      } else { input.style.display = 'none'; ok.disabled = false; }
+      modal.classList.add('open');
+      let settled = false;
+      const finish = v => {
+        if(settled) return; settled = true;
+        modal.classList.remove('open');
+        input.oninput = null; ok.onclick = null; cancel.onclick = null; modal.onclick = null;
+        resolve(v);
+      };
+      input.oninput = () => { ok.disabled = opts.requireText ? input.value.trim() !== opts.requireText : false; };
+      ok.onclick = () => { if(opts.requireText && input.value.trim() !== opts.requireText) return; finish(true); };
+      cancel.onclick = () => finish(false);
+      modal.onclick = e => { if(e.target === modal) finish(false); };
+      setTimeout(() => { (opts.requireText ? input : ok).focus(); }, 0);
+    });
+  }
+  function showOverlay(title, msg){
+    $('overlayTitle').textContent = title || 'Restarting…';
+    $('overlayMsg').textContent = msg || '';
+    $('restartSpinner').style.display = 'block';
+    $('overlayReconnect').style.display = 'none';
+    $('restartOverlay').classList.add('open');
+  }
+  function pollForServer(opts){
+    return new Promise(resolve => {
+      showOverlay(opts.title || 'Restarting…', opts.message || '');
+      const started = Date.now();
+      const timeoutMs = opts.timeoutMs || 90000;
+      let sawDown = false;
+      const tick = async () => {
+        let up = false;
+        try{
+          const r = await fetch('/', {cache:'no-store'});
+          up = Boolean(r.ok);
+        }catch(e){ up = false; }
+        if(!up) sawDown = true;
+        if(up && sawDown){
+          if(opts.reconnectButton){
+            $('overlayTitle').textContent = 'Jetson is back';
+            $('overlayMsg').textContent = 'Click Reconnect to reload the interface.';
+            $('restartSpinner').style.display = 'none';
+            const btn = $('overlayReconnect');
+            btn.style.display = 'inline-block';
+            btn.onclick = () => location.reload();
+            resolve(true);
+          } else {
+            location.reload();
+            resolve(true);
+          }
+          return;
+        }
+        if(Date.now() - started > timeoutMs){
+          $('overlayTitle').textContent = opts.reconnectButton ? 'Jetson still unavailable' : 'Restart timed out';
+          $('overlayMsg').textContent = 'Check the Jetson (chat :8092 / VLM :8090) and reload.';
+          $('restartSpinner').style.display = 'none';
+          const btn = $('overlayReconnect');
+          btn.style.display = 'inline-block';
+          btn.onclick = () => location.reload();
+          resolve(false);
+          return;
+        }
+        setTimeout(tick, 2000);
+      };
+      setTimeout(tick, 2000);
+    });
+  }
+  async function applyCamera(){
+    if(controlBusy || !controlLoaded) return;
+    const preset = $('cameraPreset').value;
+    if(!preset || preset === controlCurrent.camera) return;
+    setControlsBusy(true);
+    setStatus('cameraStatus', 'Applying camera…', false);
+    try{
+      const r = await apiRequest('/api/camera/apply', {method:'POST', body:JSON.stringify({preset})});
+      if(r.status === 200){
+        const msg = r.data.message || 'Camera updated';
+        await loadControls();
+        setStatus('cameraStatus', msg, false);
+      } else if(r.status === 409){
+        setStatus('cameraStatus', 'Finish the current turn first', true);
+      } else {
+        setStatus('cameraStatus', r.data.error || 'Camera change failed', true);
+      }
+    }catch(e){ setStatus('cameraStatus', 'Camera change failed', true); }
+    setControlsBusy(false);
+  }
+  async function applyVlm(){
+    if(controlBusy || !controlLoaded) return;
+    const profile = $('vlmProfile').value;
+    if(!profile || profile === controlCurrent.vlm) return;
+    const ok = await confirmModal({
+      title:'Switch VLM model?',
+      message:'Switching restarts the voice service; current turn will be interrupted.',
+      confirmLabel:'Switch model'
+    });
+    if(!ok) return;
+    setControlsBusy(true);
+    setStatus('vlmStatus', 'Switching model…', false);
+    let startPolling = false;
+    try{
+      const r = await apiRequest('/api/vlm/switch', {method:'POST', body:JSON.stringify({profile})});
+      if(r.status === 202 || r.status === 200){
+        startPolling = true;
+      } else if(r.status === 409){
+        setStatus('vlmStatus', 'Finish the current turn first', true);
+      } else {
+        setStatus('vlmStatus', r.data.error || 'VLM switch failed', true);
+      }
+    }catch(e){ startPolling = true; }
+    if(startPolling){
+      pollForServer({title:'Switching model…', message:'Waiting for the voice service to restart…', timeoutMs:90000, reconnectButton:false});
+    } else {
+      setControlsBusy(false);
+    }
+  }
+  async function applyTts(){
+    if(controlBusy || !controlLoaded) return;
+    const voice = $('ttsVoice').value;
+    if(!voice || voice === controlCurrent.tts) return;
+    setControlsBusy(true);
+    setStatus('ttsStatus', 'Switching voice…', false);
+    try{
+      const r = await apiRequest('/api/tts/voice', {method:'POST', body:JSON.stringify({voice})});
+      if(r.status === 200){
+        const msg = r.data.message || 'Voice updated';
+        await loadControls();
+        setStatus('ttsStatus', msg, false);
+      } else if(r.status === 409){
+        setStatus('ttsStatus', 'Wait for the current answer to finish.', true);
+      } else {
+        setStatus('ttsStatus', r.data.error || 'Voice switch failed', true);
+      }
+    }catch(e){ setStatus('ttsStatus', 'Voice switch failed', true); }
+    setControlsBusy(false);
+  }
+  async function restartBot(){
+    if(controlBusy || !controlLoaded) return;
+    const ok = await confirmModal({
+      title:'Restart the voice service?',
+      message:'Restart the voice service? Current conversation will be interrupted.',
+      confirmLabel:'Restart bot'
+    });
+    if(!ok) return;
+    setControlsBusy(true);
+    let startPolling = false;
+    try{
+      const r = await apiRequest('/api/control/restart-bot', {method:'POST', body:'{}'});
+      if(r.status === 202 || r.status === 200){
+        startPolling = true;
+      } else {
+        setControlsBusy(false);
+        alert(r.data.error || 'Restart failed');
+      }
+    }catch(e){ startPolling = true; }
+    if(startPolling){
+      pollForServer({title:'Restarting…', message:'Waiting for the voice service…', timeoutMs:90000, reconnectButton:false});
+    }
+  }
+  async function restartJetson(){
+    if(controlBusy || !controlLoaded) return;
+    const ok = await confirmModal({
+      title:'Restart Jetson?',
+      message:'This will disconnect the Jetson for 1–2 minutes. Type REBOOT to confirm.',
+      requireText:'REBOOT',
+      confirmLabel:'Reboot Jetson'
+    });
+    if(!ok) return;
+    setControlsBusy(true);
+    let startPolling = false;
+    try{
+      const r = await apiRequest('/api/control/reboot', {method:'POST', body:JSON.stringify({confirm:'REBOOT'})});
+      if(r.status === 202 || r.status === 200){
+        startPolling = true;
+      } else {
+        setControlsBusy(false);
+        alert(r.data.error || 'Reboot failed');
+      }
+    }catch(e){ startPolling = true; }
+    if(startPolling){
+      pollForServer({title:'Jetson is rebooting…', message:'This may take 1–2 minutes.', timeoutMs:180000, reconnectButton:true});
+    }
+  }
+  async function sendMicGain(value){
+    if(controlBusy || !controlLoaded) return;
+    const prev = micGainLast;
+    $('micGainErr').style.display = 'none';
+    try{
+      const r = await apiRequest('/api/audio/mic-gain', {method:'POST', body:JSON.stringify({gain:Number(value)})});
+      if(r.status === 200 && Number.isFinite(r.data.mic_gain)){
+        micGainLast = r.data.mic_gain;
+        setMicGainUi(micGainLast);
+      } else {
+        if(prev !== null) setMicGainUi(prev);
+        $('micGainErr').textContent = r.data.error || 'Mic gain update failed';
+        $('micGainErr').style.display = 'block';
+      }
+    }catch(e){
+      if(prev !== null) setMicGainUi(prev);
+      $('micGainErr').textContent = 'Mic gain update failed';
+      $('micGainErr').style.display = 'block';
+    }
+  }
+
+  $('cameraPreset').addEventListener('change', updateApplyButtons);
+  $('vlmProfile').addEventListener('change', updateApplyButtons);
+  $('ttsVoice').addEventListener('change', updateApplyButtons);
+  $('cameraApply').addEventListener('click', applyCamera);
+  $('vlmApply').addEventListener('click', applyVlm);
+  $('ttsApply').addEventListener('click', applyTts);
+  $('restartBot').addEventListener('click', restartBot);
+  $('restartJetson').addEventListener('click', restartJetson);
+  $('micGain').addEventListener('input', function(){
+    const v = Number(this.value);
+    setMicGainUi(v);
+    $('micGainErr').style.display = 'none';
+    if(micGainTimer) clearTimeout(micGainTimer);
+    micGainTimer = setTimeout(() => { micGainTimer = null; sendMicGain(Number($('micGain').value)); }, 300);
+  });
+
   /* ── Resizable camera/control split ── */
   const splitKey='golova-layout-split';
   const splitter=$('layoutSplitter'), leftPane=document.querySelector('.left'), main=document.querySelector('.main');
@@ -640,6 +1080,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   renderPipelineStatus();
   connect();
   pollStats();
+  loadControls();
   statsTimer=setInterval(pollStats, 2000);
 })();
 </script>

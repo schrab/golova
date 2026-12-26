@@ -87,7 +87,7 @@ golova/
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
 │   ├── test_camera.py              # offline Camera CSI/GStreamer + aspect tests (5 cases)
-│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (25 cases)
+│   ├── test_presence.py            # offline presence/variants/follow-up/facts/name tests (28 cases)
 │   └── test_memory.py              # offline memory tests (36 cases, temp DBs)
 ├── deploy/qwen3vl-2b.service       # systemd unit for llama-server :8090 (default VLM, Qwen3-VL-2B)
 ├── deploy/qwen35-2b.service        # systemd unit for the Qwen3.5-2B A/B alternative (disabled by default)
@@ -103,7 +103,7 @@ Models and large binaries are **not** committed (see `.gitignore`):
 - VLM GGUF/mmproj: `~/models/Qwen3-VL-2B-GGUF/` (Qwen3VL-2B-Instruct-Q4_K_M.gguf 1.11 GB + mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf 0.45 GB; default)
 - VLM GGUF/mmproj (revert): `~/models/Cosmos-Reason2-2B-GGUF/` (1.28 GB + 0.82 GB)
 - CT2 en->ru: `~/models/ct2/opus-mt-en-ru/` (82 MB, fetched by `scripts/download_models.py`)
-- Piper voice: `voices/ru_RU-dmitri-medium.onnx` (63 MB, fetched by `scripts/download_models.py`)
+- Piper voices: `voices/ru_RU-dmitri-medium.onnx` (63 MB) and `voices/ru_RU-denis-medium.onnx` (63.3 MB) (+ `.onnx.json` configs), fetched by `scripts/download_models.py`
 - Whisper `small`: auto-downloaded by faster-whisper to `~/.cache/huggingface/` on first use
 - A2 ONNX models in `<repo>/models/` (gitignored, `scripts/download_models.py`):
   - `models/face/version-RFB-320.onnx` (UltraFace RFB-320 detector, 1.1 MB)
@@ -115,7 +115,7 @@ Models and large binaries are **not** committed (see `.gitignore`):
 ## Camera (IMX219 CSI / GStreamer)
 
 The audio chat uses CSI capture by default (`app/camera.py`, `CAMERA_SOURCE=auto` tries CSI before
-USB/V4L2). Capture pipeline:
+USB/V4L2). **Default since Dec 26 2026 is the recommended 4:3 preset** `1232p30_4x3_640x480` (sensor mode 3, 1640×1232@30 → 640×480) selectable live in the Web UI Controls panel; the older 16:9 default (mode 2, 1920×1080@30 → 640×360) and other presets are listed below. Historical 16:9 capture pipeline:
 
 ```
 nvarguscamerasrc sensor-id=0 ! video/x-raw(memory:NVMM), width=1920, height=1080, framerate=30/1 !
@@ -184,7 +184,7 @@ bash scripts/setup_cuda_stt.sh        # verify only: bash scripts/setup_cuda_stt
 - Models:
 
 ```bash
-python3 scripts/download_models.py     # CT2 opus-mt-en-ru + Piper voice + A2 face/voice ONNX models
+python3 scripts/download_models.py     # CT2 opus-mt-en-ru + Piper dmitri+denis voices + A2 face/voice ONNX models
 # Whisper model downloads automatically on first start.
 # VLM GGUF + mmproj must be placed in ~/models/Cosmos-Reason2-2B-GGUF/ (see docs).
 ```
@@ -281,9 +281,10 @@ sudo systemctl stop golova-audio    # stays down until start/next boot
 | `MIC_PA_HINT` | unset | optional PipeWire source hint paired with `MIC_HINT` when the ALSA name differs from the PipeWire source name |
 | `CAMERA_SOURCE` | `auto` | `auto` tries CSI GStreamer then USB/V4L2; `csi`/`gst`/`imx219` forces CSI; `usb`/`v4l2` reverts to USB webcam |
 | `CAMERA_SENSOR_ID` | `0` | Argus camera index (`0` for the single IMX219 exposed by IMX219-A/C overlay, even when wired to physical CAM1) |
-| `CAMERA_CAPTURE_WIDTH` / `CAMERA_CAPTURE_HEIGHT` | `1920` / `1080` | CSI sensor capture size (mode 2 @30 fps; 16:9 full view; VIC scales to 640×360) |
-| `CAMERA_SENSOR_FPS` | `30` | CSI capture framerate (1920×1080 mode is 30 fps; 1280×720 mode is 60 fps) |
-| `CAMERA_SENSOR_MODE` | unset | optional `nvarguscamerasrc sensor_mode=` override (e.g. `4` for 1280×720@60) |
+| `CAMERA_SENSOR_MODE` | `3` | `nvarguscamerasrc sensor_mode=` (3 = 1640×1232@30 recommended; runtime preset `1232p30_4x3_640x480` overrides) |
+| `CAMERA_CAPTURE_WIDTH` / `CAMERA_CAPTURE_HEIGHT` | `1640` / `1232` | CSI sensor capture size (mode 3 4:3 @30 fps; VIC scales to 640×480) |
+| `CAMERA_SENSOR_FPS` | `30` | CSI capture framerate |
+| `CAMERA_OUTPUT_WIDTH` / `CAMERA_OUTPUT_HEIGHT` | `640` / `480` | VIC output size for the recommended 4:3 preset (all presets keep output width 640) |
 | `CAMERA_PIPELINE` | unset | optional full GStreamer pipeline override (must end in `appsink drop=true max-buffers=1`) |
 | `FACE_MATCH_THRESHOLD` | `0.42` | cosine threshold for matching a face embedding (lowered from 0.5 → 0.45 → 0.42 after real C525 same-person matches scored 0.485 and 0.448); embeddings are camera-dependent — after the C525→IMX219 swap the same person scored 0.3468, so re-enroll via `--clear-face` + merge instead of lowering the threshold |
 | `MIN_FACE_WIDTH_RATIO` | `0.08` | minimum face bbox width / frame width for a presence trigger/greeting |
@@ -339,7 +340,8 @@ python3 scripts/test_camera.py               # Camera CSI/GStreamer pipeline, as
 python3 scripts/test_streaming.py            # streaming translation/TTS pipeline (offline)
 python3 scripts/test_recognition.py          # ONNX face detector/embedder + voice embedder (5 cases)
 python3 scripts/test_presence.py             # presence / variants / follow-up / facts / names (25 cases)
-python3 scripts/test_memory.py               # 19 offline memory/persons/facts/filter/merge/mic-gain tests
+python3 scripts/test_memory.py               # 36 offline memory/persons/facts/persona/few-shot/recall-gating/mic-gain tests
+python3 scripts/test_control.py              # 19 control-plane/UI/camera-preset/VLM/TTS/mic-gain/API tests
 STT_DEVICE=cpu  python3 scripts/smoke_test.py
 STT_DEVICE=cuda python3 scripts/smoke_test.py
 ```
@@ -549,6 +551,70 @@ summary + up to 3 earlier events + full speaker context + up to 3 facts ≤25 to
 history is never replayed. WAL is bounded with `wal_autocheckpoint=1000`, `journal_size_limit=4 MB`, and
 `PRAGMA wal_checkpoint(TRUNCATE)` on startup, `close()`, and each hourly summary tick (live WAL 222 KB → 0 B
 after restart). Set `MEMORY_DB=0` to disable.
+
+## Web UI control plane (Dec 26 2026)
+
+Runtime settings (atomic JSON, precedence **runtime file → environment → built-in defaults**, gitignored):
+`~/golova/runtime_settings.json` — created on startup; keys `camera_preset`, `vlm_profile` (canonical `qwen` | `qwen35` | `cosmos`; aliases like `qwen3vl` normalize to `qwen`), `tts_voice`, `mic_gain`. Managed by `app/runtime_settings.py` (`RuntimeSettings.get/set/snapshot`, tmp + `os.replace` under a lock; invalid/missing values fall back, never crash). `GOLOVA_RUNTIME_SETTINGS` overrides the path (tests).
+```json
+{
+  "camera_preset": "1232p30_4x3_640x480",
+ "vlm_profile": "qwen",
+ "tts_voice": "ru_RU-dmitri-medium",
+ "mic_gain": 20.0
+}
+```
+
+Allow-listed root helper (the web service runs as `enochroot`; no sudo password in the service and no arbitrary commands):
+```bash
+sudo install -o root -g root -m 755 deploy/golova-control /usr/local/bin/golova-control
+sudo install -o root -g root -m 440 deploy/golova-control.sudoers /etc/sudoers.d/golova-control
+sudo visudo -cf /etc/sudoers.d/golova-control
+```
+Verbs: `restart-bot` | `restart-vlm <qwen|qwen35|cosmos>` | `reboot`; unknown verbs/extra args exit 2 and are logged to `/var/log/golova-control.log`. Actions are scheduled with `systemd-run` so they survive the `golova-audio` restart; `restart-vlm` runs `scripts/switch_vlm.sh`, waits for `:8090/health` + `:8092`, rolls back once to the previous profile if unhealthy. The web calls `sudo -n /usr/local/bin/golova-control ...` via `subprocess.Popen` (`start_new_session=True`); missing helper → `501 control helper not installed`. `GOLOVA_CONTROL_DRY_RUN=1` disables execution for tests.
+
+**HTTP API (`app/web.py`; JSON, no WS schema changes):**
+
+| Method | Path | Body | Success / notes |
+|---|---|---|---|
+| GET | `/api/control/state` | — | runtime settings, capabilities, active camera/VLM/voice, pipeline state |
+| GET | `/api/camera/presets` | — | presets + `current` |
+| POST | `/api/camera/apply` | `{"preset": "..."}` | 200; 400 unknown; 409 not IDLE; 500 reconfigure failed (old mode restored) |
+| GET | `/api/vlm/profiles` | — | `{id,label,active,model_name}` for qwen/qwen35/cosmos (active from systemd unit, not JSON) |
+| POST | `/api/vlm/switch` | `{"profile": "qwen35"}` | 202 + detached helper; 400 unknown; 409 busy; 501/500 helper |
+| POST | `/api/control/restart-bot` | `{}` | 202 detached `restart-bot` |
+| POST | `/api/control/reboot` | `{"confirm":"REBOOT"}` exactly | 400 otherwise; 202 detached reboot |
+| GET | `/api/audio/settings` | — | `mic_gain`, min 5.0, max 30.0, step 0.5, VAD info |
+| POST | `/api/audio/mic-gain` | `{"gain": 22.5}` | 200; 400 non-numeric/out of range/NaN; no busy guard |
+| GET | `/api/tts/voices` | — | scanned voices @@BT@{id,label,available,active}` + active |
+| POST | `/api/tts/voice` | `{"voice": "ru_RU-denis-medium"}` | 200; 400 unknown/unavailable; 409 not IDLE; 500 worker failure (old voice restored) |
+
+All POSTs under `/api/` require `X-Control-Token: <value>` when `GOLOVA_CONTROL_TOKEN` is set (default empty = disabled; mismatch → 403). UI stores it in `localStorage` (key `golova-control-token`) or prompts on 403. **Never expose port 8092 to the public internet** — the UI is LAN-only and has no login; the allow-listed helper is the primary defense.
+
+**Camera presets (IMX219, output width always 640):**
+
+| Preset id | Sensor mode | Capture | FPS | Output | Notes |
+|---|---:|---|---:|---|---|
+| `1080p30_16x9_640x360` | 2 | 1920×1080 | 30 | 640×360 | previous default, 16:9 |
+| `1232p30_4x3_640x480` | 3 | 1640×1232 | 30 | 640×480 | **new recommended default** — full 4:3 FOV |
+| `720p30_16x9_640x360` | 4 | 1280×720 | 30 | 640×360 | lighter CSI load |
+| `2464p21_4x3_640x480` | 0 | 3280×2464 | 21 | 640×480 | full sensor, slower |
+
+`Camera.reconfigure(sensor_mode, capture_w, capture_h, sensor_fps, out_w, out_h)` acquires a lock, bumps a capture generation, stops/releases the old pipeline, clears ring/latest/jpeg, rebuilds the CSI GStreamer pipeline and waits up to 5 s for a first frame; on failure it restores old fields and reopens the old mode. No service restart; the frame-broadcast loop tolerates the transient unhealthy window (fixed: it used to exit when `health_check()` went false during reconfigure). Launcher defaults are now `CAMERA_SENSOR_MODE=3`, capture 1640×1232@30, output 640×480; presets are also selectable live. `scripts/test_control.py` mocks `cv2.VideoCapture` for success/failure restore.
+
+**VLM switch:** `GET /api/vlm/profiles` lists qwen/qwen35/cosmos; active detection runs `systemctl is-active` for `qwen3vl-2b` / `qwen35-2b` / `cosmos-llama`. `POST /api/vlm/switch` rejects unknown profiles (400) and non-IDLE (409), updates `VLM_REPEAT_PENALTY` drop-in via `switch_vlm.sh` (qwen/qwen3vl/cosmos 1.05; qwen35 1.0), and returns 202 after spawning the detached helper. UI shows “Switching model…” over a confirmation modal and polls `/` until it observes a down period then HTTP 200, then reloads. Live verified `qwen → qwen35 → qwen` via the API/helper (final default qwen3vl active again).
+
+**Restart bot / Jetson:** `restart-bot` restarts only `golova-audio`; `reboot` requires exact `confirm:"REBOOT"`; both return 202 immediately, UI shows a modal (reboot requires typing REBOOT), then overlay “Restarting…” / “Jetson is rebooting…” polls every 2 s (90 s / 180 s timeout, then “Check the Jetson”; reboot shows Reconnect when `/` returns). Live restart-bot verified (chat back 200, VLM unaffected); reboot handler/helper/unit-tested, not actually rebooted during deployment.
+
+**Mic gain (5.0–30.0, step 0.5):** `apply_mic_gain(raw, gain)` accepts a number or a RuntimeSettings-like object; `MicRecorder` queues **raw** chunks and `vad_loop` normalizes VAD with a fixed `MIC_VAD_GAIN` (default 30×) while applying the live runtime gain only to the STT utterance buffer (per chunk, `speech_stt`). Changing the slider therefore cannot retune Silero/energy VAD or cause false barge-in; new gain applies to the next chunk. Range violations/NaN/strings → 400; UI slider updates label `×20.0` locally, debounces 300 ms, reverts on error and shows “High gain may cause echo/feedback.” above 25. Persists in runtime_settings.json; no capture restart.
+
+**Piper voices:** `scripts/download_models.py` now fetches both `ru_RU-dmitri-medium` (v1.0.0 path) and `ru_RU-denis-medium` (`https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx` + `.onnx.json`, ~63.3 MB onnx); failures log and keep existing voices. `voices/ru_RU-denis-medium.onnx.json` is committed like dmitri's, `.onnx` stays gitignored. `scan_voices()` lists every `*.onnx` with matching `.onnx.json` (missing config → `available:false`, UI disables it); labels Dmitri/Denis (medium, male). `PiperTTS.set_voice(voice)` validates files, stops old worker, starts the new worker, warms up with a tiny synthesis and restores the old voice on failure; no service restart. Active voice from RuntimeSettings, default remains `ru_RU-dmitri-medium`. Live verified Dmitri → Denis → Dmitri (worker log `Piper TTS loaded - voice: ru_RU-denis-medium`). Thinking filler cache remains tied to the startup voice (unchanged).
+
+**UI:** right column now has a **Controls** panel below System and above Conversation: Camera / VLM / TTS voice dropdowns with Apply + status, Restart bot / Restart Jetson buttons; the mic-gain slider sits next to the speaker Volume slider with a live `×N.N` label, warning above 25 and inline error; all controls disable while an action is in flight; 409 shows “Finish the current turn first” / “Wait for the current answer to finish.”; confirmation modal + polling overlay + 403 token prompt. The UI loads `/api/control/state`, `/api/camera/presets`, `/api/vlm/profiles`, `/api/tts/voices`, `/api/audio/settings` and refreshes on `info` broadcasts.
+
+**Tests:** new `scripts/test_control.py` — 19/19 PASS (camera presets/reconfigure mock/apply busy/persist; VLM allow-list/busy/mock helper command+env/rollback; restart-bot/reboot confirm; mic gain runtime/API validation/persist; voice scan/busy/mock worker failure rollback; download_models includes denis; HTTP auth/403/501/409 with TestClient; UI controls present; helper rejects bad verbs). Existing suites pass: `test_memory.py` 36/36, `test_streaming.py` 5/5, `test_presence.py` 28/28, `test_audio_features.py` 6/6, `test_recognition.py`, `test_stt_config.py`, `test_camera.py`, `smoke_test.py` 6/6.
+
+**Live acceptance (Dec 26 2026):** live camera reopened at 4:3 1640×1232@30 → 640×480 (WS frame 640×480, 42 KB, full 4:3 FOV); camera apply 720p → frame 640×360, back to 1232p → frame 640×480, no service restart, persisted; mic gain 10 / 30 / restored (runtime file); TTS voice denis ↔ dmitri live; VLM switch via API qwen → qwen35 (log `model=Qwen3.5-2B-Q4_K_M.gguf`, `VLM_REPEAT_PENALTY=1.0`) → back to qwen (model Qwen3VL-2B, penalty 1.05); restart-bot API returned 202, chat back 200 ~14 s; helper `rm -rf /` rejected with rc 2. Runtime settings final live values: camera `1232p30_4x3_640x480`, tts `ru_RU-dmitri-medium`, mic_gain 26.5 (set via UI slider), vlm `qwen` (qwen3vl active).
 
 ## Notes
 

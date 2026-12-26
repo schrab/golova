@@ -3,7 +3,7 @@
 
 Downloads:
 - CTranslate2 opus-mt-en-ru int8 -> ~/models/ct2/opus-mt-en-ru (or $CT2_EN_RU_DIR)
-- Piper voice (default ru_RU-dmitri-medium) -> <repo>/voices/<voice>.onnx(.json)
+- Piper voices (ru_RU-dmitri-medium default + ru_RU-denis-medium) -> <repo>/voices/<voice>.onnx(.json)
 - A2 face models -> <repo>/models/face/:
     version-RFB-320.onnx  (UltraFace RFB-320 face detector, HF Arm/ultraface-rfb-320-onnx-raspberry)
     w600k_mbf.onnx        (InsightFace MobileFaceNet embedder, from deepinsight/insightface buffalo_sc.zip)
@@ -29,6 +29,12 @@ CT2_REPO = "sankity/opus-mt-en-ru-ct2-int8"
 CT2_DIR = Path(os.path.expanduser(os.environ.get("CT2_EN_RU_DIR", "~/models/ct2/opus-mt-en-ru")))
 VOICE = os.environ.get("PIPER_VOICE", "ru_RU-dmitri-medium")
 PIPER_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
+PIPER_MAIN = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
+PIPER_VOICES = ["ru_RU-dmitri-medium", "ru_RU-denis-medium"]
+PIPER_VOICE_URLS = {
+    "ru_RU-dmitri-medium": PIPER_BASE + "/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium",
+    "ru_RU-denis-medium": PIPER_MAIN + "/ru/ru_RU/denis/medium/ru_RU-denis-medium",
+}
 
 ULTRAFACE_URL = (
     "https://huggingface.co/Arm/ultraface-rfb-320-onnx-raspberry/resolve/main/"
@@ -64,20 +70,47 @@ def download_ct2():
     print(f"Downloaded CT2 en->ru model ({CT2_REPO}) to {CT2_DIR}")
 
 
-def download_voice():
-    voices_dir = REPO / "voices"
-    voices_dir.mkdir(exist_ok=True)
-    locale, name, quality = VOICE.split("-", 2)
-    lang = locale.split("_")[0]
-    base = f"{PIPER_BASE}/{lang}/{locale}/{name}/{quality}/{VOICE}"
-    for ext in (".onnx", ".onnx.json"):
-        dst = voices_dir / f"{VOICE}{ext}"
-        if dst.exists() and dst.stat().st_size > 0:
-            print(f"Voice file already present: {dst}")
-            continue
-        print(f"Downloading {base}{ext}")
-        urllib.request.urlretrieve(base + ext, dst)
-        print(f"  saved {dst} ({dst.stat().st_size} bytes)")
+def download_voice(voice=None, voices_dir=None, fetch=None):
+    """Fetch configured Piper voices (dmitri + denis by default).
+
+    Missing/failed downloads are logged and skipped so an existing voice keeps
+    working; .onnx stays gitignored while .onnx.json is committed like dmitri's.
+    """
+    target_dir = Path(voices_dir) if voices_dir is not None else (REPO / "voices")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    voices = [voice] if voice else list(PIPER_VOICES)
+    env_voice = (os.environ.get("PIPER_VOICE", "") or "").strip()
+    if not voice and env_voice and env_voice not in voices:
+        voices.append(env_voice)
+    do_fetch = fetch or urllib.request.urlretrieve
+    ok = True
+    for vid in voices:
+        base = PIPER_VOICE_URLS.get(vid)
+        if not base:
+            try:
+                locale, name, quality = vid.split("-", 2)
+                lang = locale.split("_")[0]
+                base = f"{PIPER_BASE}/{lang}/{locale}/{name}/{quality}/{vid}"
+            except ValueError:
+                print(f"Voice {vid!r}: invalid voice id; skipping", flush=True)
+                ok = False
+                continue
+        for ext in (".onnx", ".onnx.json"):
+            dst = target_dir / f"{vid}{ext}"
+            if dst.exists() and dst.stat().st_size > 0:
+                print(f"Voice file already present: {dst}")
+                continue
+            url = base + ext
+            print(f"Downloading {url}", flush=True)
+            try:
+                do_fetch(url, dst)
+                if not dst.exists() or dst.stat().st_size <= 0:
+                    raise RuntimeError("empty downloaded file")
+                print(f"  saved {dst} ({dst.stat().st_size} bytes)", flush=True)
+            except Exception as exc:
+                print(f"Voice download failed for {vid}{ext}: {exc}; keeping existing voices", flush=True)
+                ok = False
+    return ok
 
 
 def download_face_models():

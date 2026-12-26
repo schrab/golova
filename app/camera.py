@@ -37,6 +37,63 @@ import numpy as np
 CSI_SOURCE_ALIASES = ("csi", "gst", "gstreamer", "imx219")
 USB_SOURCE_ALIASES = ("usb", "v4l2", "webcam")
 
+# IMX219 sensor modes matched to output aspect ratio (output width stays 640
+# so face-width ratio thresholds remain valid). Order is UI order.
+CAMERA_PRESETS = {
+    "1080p30_16x9_640x360": {
+        "label": "16:9 — 1920×1080@30 → 640×360",
+        "sensor_mode": 2, "capture_w": 1920, "capture_h": 1080,
+        "sensor_fps": 30, "out_w": 640, "out_h": 360, "recommended": False,
+    },
+    "1232p30_4x3_640x480": {
+        "label": "4:3 — 1640×1232@30 → 640×480 (recommended)",
+        "sensor_mode": 3, "capture_w": 1640, "capture_h": 1232,
+        "sensor_fps": 30, "out_w": 640, "out_h": 480, "recommended": True,
+    },
+    "720p30_16x9_640x360": {
+        "label": "16:9 — 1280×720@30 → 640×360",
+        "sensor_mode": 4, "capture_w": 1280, "capture_h": 720,
+        "sensor_fps": 30, "out_w": 640, "out_h": 360, "recommended": False,
+    },
+    "2464p21_4x3_640x480": {
+        "label": "4:3 — 3280×2464@21 → 640×480 (full sensor, slower)",
+        "sensor_mode": 0, "capture_w": 3280, "capture_h": 2464,
+        "sensor_fps": 21, "out_w": 640, "out_h": 480, "recommended": False,
+    },
+}
+CAMERA_PRESET_ORDER = tuple(CAMERA_PRESETS.keys())
+
+
+def camera_preset_from_env() -> str:
+    """Resolve a camera preset from env fields (CAMERA_PRESET or legacy capture env)."""
+    explicit = (os.getenv("CAMERA_PRESET", "") or "").strip()
+    if explicit in CAMERA_PRESETS:
+        return explicit
+    try:
+        w = _env_int("CAMERA_CAPTURE_WIDTH", 1920)
+        h = _env_int("CAMERA_CAPTURE_HEIGHT", 1080)
+        fps = _env_int("CAMERA_SENSOR_FPS", 30)
+        mode_raw = (os.getenv("CAMERA_SENSOR_MODE", "") or "").strip()
+        out_w = _env_int("CAMERA_OUTPUT_WIDTH", 0)
+        out_h = _env_int("CAMERA_OUTPUT_HEIGHT", 0)
+    except Exception:
+        return "1232p30_4x3_640x480"
+    for pid, p in CAMERA_PRESETS.items():
+        if p["capture_w"] != w or p["capture_h"] != h or p["sensor_fps"] != fps:
+            continue
+        if mode_raw:
+            try:
+                if int(mode_raw) != p["sensor_mode"]:
+                    continue
+            except ValueError:
+                pass
+        if out_w and out_w != p["out_w"]:
+            continue
+        if out_h and out_h != p["out_h"]:
+            continue
+        return pid
+    return "1232p30_4x3_640x480"
+
 
 def csi_plugin_available() -> bool:
     """True when the NVIDIA Argus GStreamer source plugin is installed."""
@@ -133,6 +190,7 @@ class Camera:
         height: int = 360,
         jpeg_quality: int = 80,
         capture_fps: float = 10.0,
+        preset: Optional[str] = None,
     ):
         self.device = device
         self.width = width
@@ -148,6 +206,11 @@ class Camera:
         self._sensor_height = _env_int("CAMERA_CAPTURE_HEIGHT", 1080)
         self._sensor_fps = _env_int("CAMERA_SENSOR_FPS", 30)
         self._pipeline_override = (os.getenv("CAMERA_PIPELINE", "") or "").strip() or None
+        if preset and preset in CAMERA_PRESETS:
+            self._apply_preset_fields(CAMERA_PRESETS[preset])
+        self.preset_id: Optional[str] = preset if preset in CAMERA_PRESETS else None
+        self.last_error: str = ""
+        self._reconfig_lock = threading.RLock()
         self.backend: Optional[str] = None
         self._native_size: Optional[tuple[int, int]] = None
         self._cap: Optional[cv2.VideoCapture] = None
@@ -167,7 +230,16 @@ class Camera:
         self._lock = threading.Lock()
         self._alive = False
         self._thread: Optional[threading.Thread] = None
+        self._capture_gen: int = 0
         self._actual_fps: float = 0.0
+
+    def _apply_preset_fields(self, p: dict) -> None:
+        self.sensor_mode = str(p["sensor_mode"])
+        self._sensor_width = int(p["capture_w"])
+        self._sensor_height = int(p["capture_h"])
+        self._sensor_fps = int(p["sensor_fps"])
+        self.width = int(p["out_w"])
+        self.height = int(p["out_h"])
 
     def csi_pipeline(self) -> str:
         if self._pipeline_override:
@@ -288,27 +360,30 @@ class Camera:
         """Open the camera and start the background capture thread."""
         if not self.open():
             return False
-        self._alive = True
-        self._thread = threading.Thread(target=self._capture_loop, daemon=True)
-        self._thread.start()
+        self._start_thread()
         return True
 
-    def _capture_loop(self):
+    def _capture_loop(self, gen: Optional[int] = None):
         interval = 1.0 / self.capture_fps
         t_last = 0.0
         n_frames = 0
         t_start = time.monotonic()
-        while self._alive:
+        while self._alive and (gen is None or gen == self._capture_gen):
             now = time.monotonic()
             sleep_for = interval - (now - t_last)
             if sleep_for > 0:
                 time.sleep(sleep_for)
             t_last = time.monotonic()
+            if gen is not None and gen != self._capture_gen:
+                break
 
-            if self._cap is None or not self._cap.isOpened():
+            cap = self._cap
+            if cap is None or not cap.isOpened():
                 break
             with self._cap_lock:
-                ret, frame = self._cap.read()
+                ret, frame = cap.read()
+            if gen is not None and gen != self._capture_gen:
+                break
             if not ret:
                 continue
             if frame.ndim == 3 and frame.shape[2] == 4:
@@ -433,6 +508,105 @@ class Camera:
 
     def health_check(self) -> bool:
         return self._cap is not None and self._cap.isOpened() and self._alive
+
+    def _stop_thread_and_cap(self) -> None:
+        self._alive = False
+        self._capture_gen = getattr(self, "_capture_gen", 0) + 1
+        th = self._thread
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout=3.0)
+        self._thread = None
+        if self._cap is not None:
+            try:
+                self._cap.release()
+            except Exception:
+                pass
+            self._cap = None
+        with self._lock:
+            self._ring.clear()
+            self._latest = None
+            self._latest_jpeg = None
+        self.backend = None
+        self._native_size = None
+        self.camera_specs = None
+        self.camera_K = None
+        self.camera_D = None
+
+    def _start_thread(self) -> None:
+        self._capture_gen = getattr(self, "_capture_gen", 0) + 1
+        gen = self._capture_gen
+        self._alive = True
+        self._thread = threading.Thread(target=self._capture_loop, args=(gen,), daemon=True)
+        self._thread.start()
+
+    def _wait_first_frame(self, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._latest is not None:
+                    return True
+            time.sleep(0.05)
+        return False
+
+    def reconfigure(self, sensor_mode: int, capture_w: int, capture_h: int,
+                    sensor_fps: int, out_w: int, out_h: int) -> bool:
+        """Hot-switch IMX219 sensor mode/resolution and restart the capture thread.
+
+        Returns True after a first frame arrives. On any failure the previous
+        parameters are restored, the old pipeline reopened and False returned.
+        """
+        with self._reconfig_lock:
+            self.last_error = ""
+            old = {
+                "sensor_mode": self.sensor_mode,
+                "_sensor_width": self._sensor_width,
+                "_sensor_height": self._sensor_height,
+                "_sensor_fps": self._sensor_fps,
+                "width": self.width,
+                "height": self.height,
+                "source": self.source,
+                "preset_id": self.preset_id,
+            }
+            old_backend = self.backend
+            self._stop_thread_and_cap()
+            self.sensor_mode = str(int(sensor_mode))
+            self._sensor_width = int(capture_w)
+            self._sensor_height = int(capture_h)
+            self._sensor_fps = int(sensor_fps)
+            self.width = int(out_w)
+            self.height = int(out_h)
+            self.source = "csi"
+            self.preset_id = None
+            ok = False
+            try:
+                ok = self._open_csi()
+            except Exception as exc:
+                self.last_error = f"open failed: {exc}"
+                ok = False
+            if ok:
+                self._start_thread()
+                if self._wait_first_frame(5.0):
+                    return True
+                self.last_error = "camera reopened but no frame arrived within 5s"
+            elif not self.last_error:
+                self.last_error = "failed to open CSI pipeline for requested camera mode"
+            # restore previous mode
+            self._stop_thread_and_cap()
+            self.sensor_mode = old["sensor_mode"]
+            self._sensor_width = old["_sensor_width"]
+            self._sensor_height = old["_sensor_height"]
+            self._sensor_fps = old["_sensor_fps"]
+            self.width = old["width"]
+            self.height = old["height"]
+            self.source = "csi" if old_backend == "gst" else old["source"]
+            self.preset_id = old["preset_id"]
+            try:
+                if self.open():
+                    self._start_thread()
+                    self._wait_first_frame(3.0)
+            except Exception as exc:
+                print(f"[camera] restore after failed reconfigure error: {exc}", flush=True)
+            return False
 
     def close(self):
         self._alive = False

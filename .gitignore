@@ -36,3 +36,7 @@ data/
 Thumbs.db
 
 cache/
+
+# Runtime UI settings (per-device; created by the service)
+runtime_settings.json
+runtime_settings.json.tmp

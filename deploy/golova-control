@@ -1,0 +1,101 @@
+#!/bin/bash
+# Allow-listed root control helper for the Golova Web UI.
+# Installed root:root at /usr/local/bin/golova-control; sudoers allows only:
+#   golova-control restart-bot
+#   golova-control restart-vlm <qwen|qwen35|cosmos>
+#   golova-control reboot
+# Long/self-restarting actions are scheduled via systemd-run so they survive
+# the golova-audio restart and the HTTP handler can return immediately.
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LOG=/var/log/golova-control.log
+REPO=/home/enochroot/golova
+
+log() {
+  printf '%s [%s] %s\n' "$(date -Is)" "${SUDO_USER:-root}" "$*" >> "$LOG" 2>/dev/null || true
+}
+
+usage() {
+  echo "usage: golova-control restart-bot | restart-vlm <qwen|qwen35|cosmos> | reboot" >&2
+  exit 2
+}
+
+touch "$LOG" 2>/dev/null || true
+chmod 644 "$LOG" 2>/dev/null || true
+
+verb="${1:-}"
+case "$verb" in
+  restart-bot)
+    [ "$#" -eq 1 ] || usage
+    log "restart-bot requested"
+    exec /usr/bin/systemd-run --quiet --collect --on-active=1 \
+      --unit="golova-restart-bot-$(date +%s%N)" \
+      /usr/bin/systemctl restart golova-audio
+    ;;
+  reboot)
+    [ "$#" -eq 1 ] || usage
+    log "reboot requested"
+    exec /usr/bin/systemd-run --quiet --collect --on-active=1 \
+      --unit="golova-reboot-$(date +%s%N)" \
+      /usr/bin/systemctl reboot
+    ;;
+  restart-vlm)
+    [ "$#" -eq 2 ] || usage
+    profile="$2"
+    case "$profile" in
+      qwen|qwen35|cosmos) ;;
+      *) echo "unknown VLM profile: $profile" >&2; exit 2 ;;
+    esac
+    log "restart-vlm $profile requested"
+    exec /usr/bin/systemd-run --quiet --collect \
+      --unit="golova-restart-vlm-$(date +%s%N)" \
+      /usr/local/bin/golova-control __run-restart-vlm "$profile"
+    ;;
+  __run-restart-vlm)
+    [ "$#" -eq 2 ] || usage
+    [ "$(id -u)" -eq 0 ] || exit 1
+    profile="$2"
+    case "$profile" in
+      qwen|qwen35|cosmos) ;;
+      *) echo "unknown VLM profile: $profile" >&2; exit 2 ;;
+    esac
+    log "worker: restart-vlm $profile start"
+    prev=""
+    if systemctl is-active --quiet cosmos-llama; then prev="cosmos"
+    elif systemctl is-active --quiet qwen35-2b; then prev="qwen35"
+    elif systemctl is-active --quiet qwen3vl-2b; then prev="qwen"
+    fi
+    log "worker: prev=$prev target=$profile"
+    if ! /bin/bash "$REPO/scripts/switch_vlm.sh" "$profile" >> "$LOG" 2>&1; then
+      log "worker: switch_vlm.sh $profile failed; checking health for rollback"
+      if ! curl -sf http://127.0.0.1:8090/health >/dev/null 2>&1 || ! curl -sf http://127.0.0.1:8092/ >/dev/null 2>&1; then
+        if [ -n "$prev" ] && [ "$prev" != "$profile" ]; then
+          log "worker: rolling back to $prev"
+          /bin/bash "$REPO/scripts/switch_vlm.sh" "$prev" >> "$LOG" 2>&1 || true
+        fi
+      fi
+      exit 1
+    fi
+    healthy=0
+    for i in $(seq 1 30); do
+      if curl -sf http://127.0.0.1:8090/health >/dev/null 2>&1 && curl -sf http://127.0.0.1:8092/ >/dev/null 2>&1; then
+        healthy=1
+        break
+      fi
+      sleep 2
+    done
+    if [ "$healthy" != "1" ]; then
+      log "worker: health check failed; rolling back to ${prev:-none}"
+      if [ -n "$prev" ] && [ "$prev" != "$profile" ]; then
+        /bin/bash "$REPO/scripts/switch_vlm.sh" "$prev" >> "$LOG" 2>&1 || true
+      fi
+      exit 1
+    fi
+    log "worker: restart-vlm $profile OK"
+    exit 0
+    ;;
+  *)
+    log "rejected verb: $verb"
+    usage
+    ;;
+esac

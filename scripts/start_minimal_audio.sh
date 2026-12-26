@@ -55,9 +55,13 @@ export BARGE_IN_ENABLED="${BARGE_IN_ENABLED:-1}"
 # 1920x1080@30 (mode 2) -> VIC scales to 640x360 BGRx; Camera captures at 10 fps.
 export CAMERA_SOURCE="${CAMERA_SOURCE:-auto}"
 export CAMERA_SENSOR_ID="${CAMERA_SENSOR_ID:-0}"
-export CAMERA_CAPTURE_WIDTH="${CAMERA_CAPTURE_WIDTH:-1920}"
-export CAMERA_CAPTURE_HEIGHT="${CAMERA_CAPTURE_HEIGHT:-1080}"
+# Recommended IMX219 mode 3: 4:3 1640x1232@30 -> 640x480 (UI can switch runtime presets)
+export CAMERA_SENSOR_MODE="${CAMERA_SENSOR_MODE:-3}"
+export CAMERA_CAPTURE_WIDTH="${CAMERA_CAPTURE_WIDTH:-1640}"
+export CAMERA_CAPTURE_HEIGHT="${CAMERA_CAPTURE_HEIGHT:-1232}"
 export CAMERA_SENSOR_FPS="${CAMERA_SENSOR_FPS:-30}"
+export CAMERA_OUTPUT_WIDTH="${CAMERA_OUTPUT_WIDTH:-640}"
+export CAMERA_OUTPUT_HEIGHT="${CAMERA_OUTPUT_HEIGHT:-480}"
 # Optional IMX219 tuning: CAMERA_SENSOR_MODE=4 forces nvarguscamerasrc sensor_mode; CAMERA_PIPELINE overrides the full pipeline.
 # A2: face presence trigger + auto-enrollment (ONNX models in ~/golova/models).
 export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
