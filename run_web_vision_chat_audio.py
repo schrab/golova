@@ -62,6 +62,7 @@ from app.audio import find_alsa_device
 from app.camera import Camera
 from app.config import VADConfig
 from app.llm import LLM
+from app.amp_mute import AmpMute, AmpMuteUnavailable
 from app.leds import LedsUnavailable, StatusLed, led_state_for_pipeline_state
 from app.control import ControlPlane, detect_active_vlm_profile
 from app.memory import HOST_FEW_SHOT_RU, MemoryStore, SummaryWorker, _detect_recall_mode, few_shot_enabled
@@ -955,6 +956,96 @@ def process_utterance(
                 pass
 
 
+def play_boot_wav(wav_path=None, sink=None, volume=None, run=subprocess.run) -> bool:
+    """Play the prerecorded boot WAV synchronously via paplay (after amp unmute)."""
+    if os.getenv("ENABLE_BOOT_SOUND", "1").strip() == "0":
+        return False
+    wav = str(
+        wav_path
+        or os.getenv("BOOT_SOUND_FILE")
+        or (Path(__file__).resolve().parent / "assets" / "boot_golova.wav")
+    )
+    if sink is None:
+        sink = os.getenv("TTS_SINK", "") or ""
+    sink = str(sink).strip()
+    if volume is None:
+        volume = os.getenv("BOOT_SOUND_VOLUME", "32768") or "32768"
+    volume = str(volume).strip()
+    if not Path(wav).is_file():
+        print(f"[boot] boot sound skipped (missing {wav})", flush=True)
+        return False
+    cmd = ["paplay"]
+    if sink:
+        cmd.append(f"--device={sink}")
+    if volume:
+        cmd.append(f"--volume={volume}")
+    cmd.append(wav)
+    try:
+        res = run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        ok = getattr(res, "returncode", 0) == 0
+    except Exception as exc:
+        print(f"[boot] boot sound failed: {exc}", flush=True)
+        return False
+    if not ok:
+        print(f"[boot] boot sound failed on {sink or 'default'}", flush=True)
+        return False
+    print(f"[boot] played {wav} on {sink or 'default'} (volume {volume}/65536)", flush=True)
+    return True
+
+
+def mute_amp(amp_mute) -> None:
+    """Drive MAX98357A SD LOW immediately (used on shutdown before other cleanup)."""
+    if amp_mute is not None:
+        try:
+            amp_mute.mute()
+            print("[amp] SD GPIO low — amplifier muted", flush=True)
+        except Exception:
+            pass
+
+
+def complete_startup_audio(amp_mute, leds=None, *, play_wav_fn=None, sleep_fn=time.sleep):
+    """Unmute amp (SD HIGH), settle, play boot WAV, then mark LEDs ready.
+
+    Called once near the end of init after Piper worker, STT warmup, VLM, presence/VAD
+    and web server are up. Any failure leaves the amp muted (pulldown LOW).
+    """
+    order = []
+    if amp_mute is not None:
+        try:
+            amp_mute.unmute()
+            order.append("unmute")
+            print("[amp] SD GPIO high — amplifier enabled", flush=True)
+        except Exception as exc:
+            print(f"[amp] unmute failed: {exc}", flush=True)
+            order.append("unmute_failed")
+    try:
+        settle_ms = float(os.getenv("AMP_UNMUTE_SETTLE_MS", "200"))
+    except Exception:
+        settle_ms = 200.0
+    if settle_ms > 0:
+        sleep_fn(settle_ms / 1000.0)
+    fn = play_wav_fn or play_boot_wav
+    try:
+        fn()
+        order.append("boot_wav")
+    except Exception as exc:
+        print(f"[boot] boot sound error: {exc}", flush=True)
+        order.append("boot_wav_failed")
+    if leds is not None:
+        try:
+            leds.ready()
+            order.append("leds_ready")
+        except Exception:
+            pass
+    print("[boot] ready", flush=True)
+    return order
+
+
 def main():
     ap = argparse.ArgumentParser(description="Web Vision Chat with mic + STT")
     ap.add_argument("--port", type=int, default=8092,
@@ -963,9 +1054,30 @@ def main():
                     help="faster-whisper model id (overrides STT_MODEL)")
     args = ap.parse_args()
 
+    # ── MAX98357A SD mute (hardware amp gate, libgpiod) — very first action ──
+    # SD LOW during all init; unmuted only after audio stack is ready (boot WAV is
+    # played from Python after unmute + 200 ms settle). Pull-down holds SD LOW if
+    # this fails, so a failed init leaves the amp muted.
+    amp_mute = None
+    if os.getenv("ENABLE_AMP_MUTE", "1").strip() != "0":
+        try:
+            amp_mute = AmpMute(
+                chip=os.getenv("AMP_SD_GPIOCHIP", "gpiochip0"),
+                line=int(os.getenv("AMP_SD_LINE", "-1")),
+                active_high=os.getenv("AMP_SD_ACTIVE_HIGH", "1") == "1",
+            )
+            amp_mute.mute()
+            print("[amp] SD GPIO low — amplifier muted", flush=True)
+        except AmpMuteUnavailable as e:
+            print(f"[amp] mute control unavailable: {e} — amp may stay muted via pull-down", flush=True)
+            amp_mute = None
+        except Exception as e:
+            print(f"[amp] mute control unavailable: {e} — amp may stay muted via pull-down", flush=True)
+            amp_mute = None
+
     # ── Shutdown signals + optional WS2812B status LED ring (SPI) ──
-    # Start the LED boot animation as early as possible (after the launcher's
-    # early boot mute/boot WAV) so the green circle fills while STT/TTS load.
+    # Start the LED boot animation as early as possible so the green circle fills
+    # while STT/TTS load; leds.ready() switches BOOT -> IDLE at the ready point.
     stop_requested = threading.Event()
 
     def _handle_stop_signal(signum, frame):
@@ -1325,6 +1437,9 @@ def main():
     time.sleep(0.5)
     broadcaster.send(build_info_payload())
 
+    # ── Audio stack ready: unmute amp, settle, boot WAV, LEDs BOOT -> IDLE ──
+    complete_startup_audio(amp_mute, leds)
+
     # ── Background: frame broadcast ────────────────────────────
     threading.Thread(
         target=frame_broadcast,
@@ -1446,17 +1561,15 @@ def main():
                     if current_turn["turn"] is turn:
                         current_turn["turn"] = None
     finally:
+        # Hardware amp gate first: mute SD LOW before stopping TTS/presence so no
+        # trailing sound can leak; pull-down keeps it muted after release.
+        mute_amp(amp_mute)
         if filler is not None:
             try:
                 filler.stop()
             except Exception:
                 pass
         state_machine.transition(PipelineState.IDLE, force=True)
-        if leds is not None:
-            try:
-                leds.show_shutdown_and_stop()
-            except Exception:
-                pass
         mic.stop()
         vad_thread.join(timeout=2.0)
         if presence is not None:
@@ -1476,6 +1589,16 @@ def main():
         if tts is not None:
             try:
                 tts.unload()
+            except Exception:
+                pass
+        if leds is not None:
+            try:
+                leds.show_shutdown_and_stop()
+            except Exception:
+                pass
+        if amp_mute is not None:
+            try:
+                amp_mute.close()
             except Exception:
                 pass
         cam.close()

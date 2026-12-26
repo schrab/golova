@@ -311,6 +311,23 @@ def test_shutdown_fade(_tmp=None):
         assert FakeSpiDev.instances[-1].closed is True
 
 
+def test_boot_ready_transitions_to_idle(_tmp=None):
+    with fake_spidev():
+        led = StatusLed(0, 0, 8)
+        led.set_state("BOOT")
+        f_boot = led._render_now(time.monotonic())
+        assert led.state == "BOOT"
+        assert f_boot[0] == (0, 255, 0)
+        led.ready()
+        assert led.state == "IDLE"
+        f_idle = led._render_now(time.monotonic())
+        assert led.state == "IDLE"
+        assert f_idle != f_boot
+        for r, g, b in f_idle:
+            assert r >= g >= b, (r, g, b)
+        led.stop()
+
+
 def main():
     tests = [
         ("encode_zero_byte", test_encode_zero_byte),
@@ -330,6 +347,7 @@ def main():
         ("camera_read_strobe_white", test_camera_read_strobe_white),
         ("boot_fill_green_and_auto_idle", test_boot_fill_green_and_auto_idle),
         ("shutdown_fade", test_shutdown_fade),
+        ("boot_ready_transitions_to_idle", test_boot_ready_transitions_to_idle),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_leds_test_") as tmp:

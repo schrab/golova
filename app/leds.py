@@ -355,6 +355,12 @@ class StatusLed(threading.Thread):
                 self._state = state
                 self._state_started = time.monotonic()
 
+    def ready(self) -> None:
+        """Finish the BOOT fill early and switch to IDLE when the service is ready."""
+        if self._state == "BOOT":
+            self._state = "IDLE"
+            self._state_started = time.monotonic()
+
     def set_audio_level(self, rms: float) -> None:
         try:
             v = float(rms)

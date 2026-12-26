@@ -38,6 +38,10 @@ if ! printf '%s' "$DECOMP" | grep -q 'soc_gpio43_pi1'; then
   echo "[hdr40] compiled overlay is missing I2S2 pinmux (soc_gpio43_pi1)" >&2
   exit 1
 fi
+if ! printf '%s' "$DECOMP" | grep -q 'spi3_cs1_py4'; then
+  echo "[hdr40] compiled overlay is missing MAX98357A SD GPIO config (spi3_cs1_py4)" >&2
+  exit 1
+fi
 
 CHANGED=0
 if [ -f "$DEST" ] && cmp -s "$TMP/overlay.dtbo" "$DEST"; then

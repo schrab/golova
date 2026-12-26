@@ -85,9 +85,17 @@ export LED_FPS="${LED_FPS:-50}"
 export LED_COLOR_ORDER="${LED_COLOR_ORDER:-GRB}"
 export LED_GAMMA="${LED_GAMMA:-2.2}"
 export LED_LEVEL_SCALE="${LED_LEVEL_SCALE:-40}"
-# Boot sound: prerecorded WAV played after audio setup/unmute and before Piper TTS loads.
-# BOOT_SOUND_VOLUME is linear 0..65536 (32768 = 50%, gentle; MAX98357A gain pin is
-# unconnected -> fixed 9 dB default gain).
+# MAX98357A SD hardware mute via libgpiod (header pin 16 = PY.04 = gpiochip0 line 126
+# on this Orin Nano; verified via Jetson.GPIO pin data + stock hdr40 overlay + gpioinfo;
+# SD has a 10 kOhm pull-down to GND so the amp is muted until Python drives it HIGH).
+export ENABLE_AMP_MUTE="${ENABLE_AMP_MUTE:-1}"
+export AMP_SD_GPIOCHIP="${AMP_SD_GPIOCHIP:-gpiochip0}"
+export AMP_SD_LINE="${AMP_SD_LINE:-126}"
+export AMP_SD_ACTIVE_HIGH="${AMP_SD_ACTIVE_HIGH:-1}"
+export AMP_UNMUTE_SETTLE_MS="${AMP_UNMUTE_SETTLE_MS:-200}"
+# Boot sound: prerecorded WAV played by Python after AmpMute.unmute() + settle (TTS not loaded yet).
+# BOOT_SOUND_VOLUME is linear 0..65536 (32768 = 50%, gentle; MAX98357A GAIN is fixed by
+# hardware: 100 kOhm to Vin selects 3 dB; floating defaults to 9 dB).
 export ENABLE_BOOT_SOUND="${ENABLE_BOOT_SOUND:-1}"
 export BOOT_SOUND_FILE="${BOOT_SOUND_FILE:-$PWD/assets/boot_golova.wav}"
 export BOOT_SOUND_VOLUME="${BOOT_SOUND_VOLUME:-32768}"
@@ -291,10 +299,10 @@ if [ -n "${TTS_SINK:-}" ] && [ -n "${RAW_SINK:-}" ] && [ "${TTS_SINK}" != "${RAW
 fi
 echo "[audio-env] MIC_GAIN=${MIC_GAIN} AEC_ENABLED=${AEC_ENABLED} MIC_SOURCE=${MIC_SOURCE:-<auto>} TTS_SINK=${TTS_SINK:-<default>} ENABLE_THINKING_FILLER=${ENABLE_THINKING_FILLER} THINKING_FILLER_VOLUME=${THINKING_FILLER_VOLUME} BARGE_IN_ENABLED=${BARGE_IN_ENABLED}"
 
-# ── Unmute + prerecorded boot sound (TTS/Piper not loaded yet) ─────────────
-# Everything above ran muted (digital sink mute), so routing/quantum/AEC setup is
-# silent. Unmute once, play the short boot WAV synchronously, then exec Python:
-# VAD is not running yet, so the boot jingle cannot be self-heard or barge in.
+# ── Unmute PA sinks only (software gate); hardware amp SD stays LOW ────────
+# Everything above ran digitally muted, so routing/quantum/AEC setup is silent.
+# Python starts with AmpMute SD LOW, unmutes after the full audio stack/boot WAV
+# sequence (complete_startup_audio) and plays the prerecorded boot WAV from there.
 sleep 0.25
 if command -v pactl >/dev/null 2>&1; then
   if [ -n "${BOOT_SINK:-}" ]; then
@@ -304,23 +312,7 @@ if command -v pactl >/dev/null 2>&1; then
   if [ -n "$EC_SINK" ]; then
     pactl set-sink-mute "$EC_SINK" 0 >/dev/null 2>&1 || true
   fi
-fi
-if [ "${ENABLE_BOOT_SOUND}" = "1" ]; then
-  if [ -f "${BOOT_SOUND_FILE}" ] && command -v paplay >/dev/null 2>&1; then
-    BOOT_PLAY_SINK="${TTS_SINK:-${RAW_SINK:-${BOOT_SINK:-}}}"
-    if [ -n "$BOOT_PLAY_SINK" ]; then
-      echo "[boot] playing ${BOOT_SOUND_FILE} on ${BOOT_PLAY_SINK} (volume ${BOOT_SOUND_VOLUME}/65536)"
-      if ! paplay --device="${BOOT_PLAY_SINK}" --volume="${BOOT_SOUND_VOLUME}" "${BOOT_SOUND_FILE}" >/dev/null 2>&1; then
-        echo "[boot] boot sound failed on ${BOOT_PLAY_SINK}"
-        if [ -n "${RAW_SINK:-}" ] && [ "${BOOT_PLAY_SINK}" != "${RAW_SINK}" ]; then
-          paplay --device="${RAW_SINK}" --volume="${BOOT_SOUND_VOLUME}" "${BOOT_SOUND_FILE}" >/dev/null 2>&1 || echo "[boot] boot sound failed on ${RAW_SINK}"
-        fi
-      fi
-      sleep 0.2
-    fi
-  else
-    echo "[boot] boot sound skipped (missing ${BOOT_SOUND_FILE} or paplay)"
-  fi
+  echo "[audio] PA sinks unmuted (hardware amp SD remains LOW until Python unmute)"
 fi
 
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"

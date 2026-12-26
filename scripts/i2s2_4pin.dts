@@ -50,6 +50,23 @@
                  * stay in their default GPIO/unused state, so SPI writes never reach the ring.
                  * Values mirror NVIDIA's Orin hdr40 overlay (p3767-0000+p3509-a02-hdr40.dtbo).
                  */
+                /* MAX98357A SD mute (header pin 16 = spi3_cs1_py4 = gpiochip0 line 126).
+                 * Pad defaults to tristate/input/open-drain (0x55); clear tristate +
+                 * enable-input and open-drain so the GPIO request drives SD push-pull
+                 * HIGH (amp on) or LOW (muted). No nvidia,function property: mux bits
+                 * stay SPI3, but the kernel clears the sfsel/GPIO-mode bit 10 when the
+                 * GPIO line is requested (verified padctl 0x243D020=0x04).
+                 */
+                hdr40-pin16 {
+                    nvidia,pins = "spi3_cs1_py4";
+                    nvidia,pull = <1>;
+                    nvidia,tristate = <0>;
+                    nvidia,enable-input = <0>;
+                    /* default pad was open-drain=1: driving HIGH only released the
+                     * line (high-Z), so the 10 kOhm pull-down held SD ~0-1.6 V and
+                     * the amp stayed in shutdown. Push-pull output is required. */
+                    nvidia,open-drain = <0>;
+                };
                 hdr40-pin19 {
                     nvidia,pins = "spi1_mosi_pz5";
                     nvidia,function = "spi1";
