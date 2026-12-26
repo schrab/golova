@@ -41,6 +41,8 @@ from typing import Any, Optional
 
 import numpy as np
 
+from app.prompts import get_prompt_pack
+
 DEFAULT_DB_PATH = "~/golova-memory.db"
 CHARS_PER_TOKEN = 4
 PERSONA_MAX_TOKENS = 120
@@ -59,25 +61,9 @@ SUMMARY_MAX_INPUT_CHARS = 6000
 SUMMARY_DEFAULT_MAX_TOKENS = 120
 SUMMARY_TEMPERATURE = 0.2
 
-HOST_PERSONA_RU = (
-    "Ты — голова. Разумная, слегка усталая говорящая голова. Отвечай по-русски коротко: "
-    "одно-два предложения. Замечай одну конкретную деталь в кадре или в собеседнике и "
-    "реагируй на неё — мнением, вопросом, лёгким удивлением. О себе говори только в "
-    "третьем лице: «голова думает», «голова устала», никогда «я». Если реплика непонятна — "
-    "коротко переспроси. Не выдумывай длинных историй. "
-    "Имя собеседника — в строке «Собеседник». Не выдумывай другое."
-)
-
-HOST_FEW_SHOT_RU = [
-    {"role": "user", "content": "Что ты видишь?"},
-    {"role": "assistant", "content": "Голова видит стол и твои руки на нём. Кофе остыл. Что случилось?"},
-    {"role": "user", "content": "Как дела?"},
-    {"role": "assistant", "content": "Голова устала, кость трещит. Ты сегодня поздно."},
-    {"role": "user", "content": "Кто такой конь?"},
-    {"role": "assistant", "content": "Конь — структурный консультант. Амбар подал возражение. Амбар — это конь, но он не признаёт."},
-    {"role": "user", "content": "Ты помнишь меня?"},
-    {"role": "assistant", "content": "Голова помнит: ты уже приходил. Голова осуждает, что так долго не было."},
-]
+_PACK = get_prompt_pack()
+HOST_PERSONA_RU = _PACK.persona
+HOST_FEW_SHOT_RU = list(_PACK.few_shot)
 
 
 def few_shot_enabled() -> bool:
@@ -88,9 +74,8 @@ def few_shot_enabled() -> bool:
 def _detect_recall_mode(transcript_en: str, transcript_ru: str) -> bool:
     """True when the visitor is asking about remembered conversations/identity."""
     t = (transcript_ru or "").lower() + " " + (transcript_en or "").lower()
-    for kw in ("помнишь", "что было", "что я говорил", "вчера", "кто я",
-               "remember", "what did we talk", "yesterday"):
-        if kw in t:
+    for kw in get_prompt_pack().recall_keywords:
+        if str(kw).lower() in t:
             return True
     return False
 
@@ -205,11 +190,7 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
         return 0.0
     return float(np.dot(va, vb) / (na * nb))
 
-SUMMARY_SYSTEM_PROMPT = (
-    "Ты ведёшь краткий журнал памяти для Головы, домашнего голосового помощника. "
-    "Пиши только обновлённое резюме на русском языке, не более 50 слов. "
-    "Сохраняй имена, места, вопросы и ответы. Только простые предложения, без markdown и списков."
-)
+SUMMARY_SYSTEM_PROMPT = _PACK.summary["system"]
 
 
 def estimate_tokens(text: str) -> int:
@@ -233,11 +214,13 @@ def local_day_start(ts: Optional[float] = None) -> float:
 
 
 def _fmt_time(ts: float) -> str:
-    return datetime.fromtimestamp(ts).strftime("%b %d %H:%M")
+    fmt = get_prompt_pack().memory_labels["time_format"]
+    return datetime.fromtimestamp(ts).strftime(fmt)
 
 
 def _fmt_hm(ts: float) -> str:
-    return datetime.fromtimestamp(ts).strftime("%H:%M")
+    fmt = get_prompt_pack().memory_labels["time_format_short"]
+    return datetime.fromtimestamp(ts).strftime(fmt)
 
 
 def format_events_for_summary(events: list[dict]) -> str:
@@ -246,6 +229,8 @@ def format_events_for_summary(events: list[dict]) -> str:
     Prefer the Russian question/answer fields (direct_ru fills both; legacy
     sandwich rows keep the Russian original in text_ru/answer_ru).
     """
+    pack = get_prompt_pack()
+    event_line = pack.summary["event_line"]
     lines = []
     for ev in events[-SUMMARY_MAX_INPUT_EVENTS:]:
         spk = ev.get("speaker_id") or "неизвестно"
@@ -253,20 +238,14 @@ def format_events_for_summary(events: list[dict]) -> str:
         a = clamp_text(ev.get("answer_ru") or ev.get("answer_en") or "", 60)
         if not q and not a:
             continue
-        lines.append(f"[{_fmt_hm(ev['ts'])}] {spk}: В: {q} | О: {a}")
+        lines.append(event_line.format(time=_fmt_hm(ev["ts"]), speaker=spk, q=q, a=a))
     return "\n".join(lines)[-SUMMARY_MAX_INPUT_CHARS:]
 
 
 def build_summary_prompt(previous_summary: str, events_text: str) -> str:
-    return (
-        "Предыдущее резюме за сегодня:\n"
-        f"{previous_summary.strip() or '(нет)'}\n\n"
-        "Новые события (местное время):\n"
-        f"{events_text}\n\n"
-        "Напиши обновлённое резюме за сегодня, объединив новые события с предыдущим резюме. "
-        "Если предыдущего резюме нет, перескажи только новые события. "
-        "Не более 50 слов, простыми предложениями на русском, без markdown и списков."
-    )
+    summary = get_prompt_pack().summary
+    previous = previous_summary.strip() or summary["empty_marker"]
+    return summary["user_template"].format(previous=previous, events=events_text)
 
 
 class MemoryStore:
@@ -769,43 +748,43 @@ class MemoryStore:
     # ── prompt context ────────────────────────────────────────
     def _speaker_parts(self, person_id: Optional[int], speaker: Optional[str]) -> list[str]:
         """Speaker context lines: unknown person / known unnamed / known named."""
+        pack = get_prompt_pack()
+        sp = pack.speaker
         if person_id is not None:
             person = self.get_person(int(person_id))
             if person is not None:
                 met = max(1, int(person.get("encounter_count") or 1))
                 name = (person.get("name") or "").strip()
                 desc = " ".join((person.get("look_description") or "").split())
+                look = f" You remember them as: {desc}." if desc else ""
                 if name:
-                    line = f"Speaking with {name} (met {met}x)."
+                    line = sp["returning_with_look"].format(name=name, met=met, look=look)
                 else:
-                    line = f"Speaking with someone you have met before (met {met}x)."
-                if desc:
-                    line += f" You remember them as: {desc}."
+                    line = sp["returning_unnamed_with_look"].format(met=met, look=look)
                 out = [clamp_text(line, SPEAKER_MAX_TOKENS)]
                 if not name and int(person.get("name_asked") or 0) < 2:
-                    out.append(clamp_text(
-                        "You have not learned their name yet — ask casually.",
-                        NAME_HINT_MAX_TOKENS,
-                    ))
+                    out.append(clamp_text(sp["name_ask_hint"], NAME_HINT_MAX_TOKENS))
                 return out
         if speaker:
-            return [clamp_text(f"Current speaker: {speaker}.", SPEAKER_MAX_TOKENS)]
+            prefix = pack.memory_labels["speaker_prefix"]
+            return [clamp_text(f"{prefix}{speaker}.", SPEAKER_MAX_TOKENS)]
         return [clamp_text(
             "Speaking with someone you have not met before.", SPEAKER_MAX_TOKENS
         )]
 
     def _minimal_speaker_parts(self, person_id: Optional[int], speaker: Optional[str]) -> list[str]:
         """Minimal speaker context for fresh/returning turns (name or stranger only)."""
+        sp = get_prompt_pack().speaker
         if person_id is not None:
             person = self.get_person(int(person_id))
             if person is not None:
                 name = (person.get("name") or "").strip()
                 if name:
-                    return [clamp_text(f"Собеседник: {name}.", SPEAKER_MAX_TOKENS)]
-                return [clamp_text("Собеседник: встречались раньше.", SPEAKER_MAX_TOKENS)]
+                    return [clamp_text(sp["known_named"].format(name=name), SPEAKER_MAX_TOKENS)]
+                return [clamp_text(sp["known_unnamed"], SPEAKER_MAX_TOKENS)]
         if speaker:
-            return [clamp_text(f"Собеседник: {speaker}.", SPEAKER_MAX_TOKENS)]
-        return [clamp_text("Собеседник: незнакомец.", SPEAKER_MAX_TOKENS)]
+            return [clamp_text(sp["known_named"].format(name=speaker), SPEAKER_MAX_TOKENS)]
+        return [clamp_text(sp["unknown"], SPEAKER_MAX_TOKENS)]
 
     def build_prompt(
         self,
@@ -824,20 +803,26 @@ class MemoryStore:
         lines). Few-shot dialogue lives in HOST_FEW_SHOT_RU, not here.
         """
         now = time.time() if now is None else float(now)
+        pack = get_prompt_pack()
+        labels = pack.memory_labels
         parts = [clamp_text(persona, PERSONA_MAX_TOKENS)]
         if mode == "recall":
             day_start = local_day_start(now)
             today = self.get_day_summary(day_start=day_start)
             yesterday = self.get_yesterday_summary(day_start=day_start)
             if today and yesterday:
-                parts.append("Today so far: " + clamp_text(today.get("text"), SUMMARY_TODAY_MAX_TOKENS))
-                parts.append("Yesterday: " + clamp_text(yesterday.get("text"), SUMMARY_YESTERDAY_MAX_TOKENS))
+                parts.append(labels["today"].format(
+                    text=clamp_text(today.get("text"), SUMMARY_TODAY_MAX_TOKENS)))
+                parts.append(labels["yesterday"].format(
+                    text=clamp_text(yesterday.get("text"), SUMMARY_YESTERDAY_MAX_TOKENS)))
             elif today:
-                parts.append("Today so far: " + clamp_text(today.get("text"), SUMMARY_TODAY_MAX_TOKENS))
+                parts.append(labels["today"].format(
+                    text=clamp_text(today.get("text"), SUMMARY_TODAY_MAX_TOKENS)))
             elif yesterday:
-                parts.append("Yesterday: " + clamp_text(yesterday.get("text"), SUMMARY_YESTERDAY_MAX_TOKENS))
+                parts.append(labels["yesterday"].format(
+                    text=clamp_text(yesterday.get("text"), SUMMARY_YESTERDAY_MAX_TOKENS)))
             else:
-                parts.append("Today so far: nothing recorded yet.")
+                parts.append(labels["today_empty"])
 
             earlier = self.recent_events(RECALL_TOP_K, before_ts=day_start)
             recall_parts = []
@@ -846,16 +831,18 @@ class MemoryStore:
                 a = clamp_text(ev.get("answer_en") or ev.get("answer_ru"), 20)
                 if not q and not a:
                     continue
-                recall_parts.append(f"[{_fmt_time(ev['ts'])}] Q: {q} A: {a}")
+                recall_parts.append(labels["recall_event_line"].format(
+                    time=_fmt_time(ev["ts"]), q=q, a=a))
             if recall_parts:
-                parts.append(clamp_text("Relevant earlier moments: " + "; ".join(recall_parts), RECALL_MAX_TOKENS))
+                items = labels["recall_separator"].join(recall_parts)
+                parts.append(clamp_text(labels["recall_events"].format(items=items), RECALL_MAX_TOKENS))
 
             parts.extend(self._speaker_parts(person_id, speaker))
             if facts_enabled():
                 facts = self.get_facts(limit=3)
                 if facts:
                     parts.append(clamp_text(
-                        "Things you've been told about yourself: " + " ".join(facts),
+                        labels["facts"].format(facts=" ".join(facts)),
                         FACTS_MAX_TOKENS,
                     ))
         else:
@@ -908,7 +895,7 @@ class MemoryStore:
         try:
             for content, _meta in llm.generate_stream(
                 prompt,
-                system_prompt=SUMMARY_SYSTEM_PROMPT,
+                system_prompt=get_prompt_pack().summary["system"],
                 max_tokens=max_tokens,
                 temperature=SUMMARY_TEMPERATURE,
             ):

@@ -44,6 +44,7 @@ import cv2
 import numpy as np
 
 from app.memory import HOST_FEW_SHOT_RU, HOST_PERSONA_RU, facts_enabled, few_shot_enabled
+from app.prompts import get_prompt_pack
 from app.pipeline import PipelineState, audio_debug
 from app.recognition import FACE_MATCH_THRESHOLD, MATCH_MIN_FACE_WIDTH_RATIO
 from app.translate import tr_en2ru_safe
@@ -133,19 +134,22 @@ RETURN_VISIT_HINT_RU = (
     "Если всё ещё не знаешь, где ты, можешь спросить."
 )
 
-_CONTEXT_TRIGGER = re.compile(
-    r"\b(this is|you'?re in|you are in|welcome to|it'?s a|it'?s the|"
-    r"this place|we'?re in|we are in|here is|here'?s)\b",
-    re.IGNORECASE,
-)
-# Russian equivalents for direct_ru mode ("мы в галерее", "это мастерская", ...).
-_CONTEXT_TRIGGER_RU = re.compile(
-    r"\b(?:мы\s+(?:сейчас\s+)?(?:в|находимся\s+в)|я\s+(?:сейчас\s+)?(?:в|нахожусь\s+в)|"
-    r"это\s+(?:художественная\s+)?(?:галерея|музей|мастерская|студия|выставка|кафе|"
-    r"магазин|офис|квартира|дом|комната|место|зал|клуб|школа|университет|театр|парк|"
-    r"улица|этаж|здание|центр))\b",
-    re.IGNORECASE,
-)
+def _find_context_trigger(question: str, *, include_en: bool = True, include_ru: bool = True):
+    """Return the first matching fact-trigger regex match from the active pack."""
+    pack = get_prompt_pack()
+    if include_en:
+        for pattern in pack.compiled_patterns("facts_extraction", "trigger_patterns_en"):
+            m = pattern.search(question or "")
+            if m:
+                return m
+    if include_ru:
+        for pattern in pack.compiled_patterns("facts_extraction", "trigger_patterns_ru"):
+            m = pattern.search(question or "")
+            if m:
+                return m
+    return None
+
+
 _FACT_FALLBACK_RE = re.compile(
     r"\b((?:this is|this place is|we are in|we'?re in|you are in|you'?re in|"
     r"welcome to|here is|here'?s)\s+[^.!?]+)",
@@ -175,7 +179,7 @@ def _fallback_fact(question: str) -> Optional[str]:
 
 def _fallback_fact_ru(question: str) -> Optional[str]:
     """Russian fallback for a clear place statement in direct_ru mode."""
-    m = _CONTEXT_TRIGGER_RU.search(question or "")
+    m = _find_context_trigger(question, include_en=False, include_ru=True)
     if not m:
         return None
     phrase = " ".join(m.group(0).strip(" ,;:").split())
@@ -194,8 +198,7 @@ def extract_context_fact(question: str, answer_en: str, llm) -> Optional[str]:
     """Small text-only VLM call to extract a where/purpose fact from the conversation."""
     prompt = (
         f"Person: {question or ''}\n\n"
-        "Did the person state where they are or what this place is? "
-        "Reply with that fact as one short sentence, or 'none'."
+        f"{get_prompt_pack().facts_extraction['fallback_vlm_prompt']}"
     )
     raw = _query_vlm(
         llm,
@@ -229,7 +232,7 @@ def learn_context_fact(
     """Post-response facts hook, gated by a context-trigger regex on the transcript."""
     if memory is None or not facts_enabled():
         return None
-    if not (_CONTEXT_TRIGGER.search(question or "") or _CONTEXT_TRIGGER_RU.search(question or "")):
+    if not _find_context_trigger(question):
         return None
     try:
         fact = extract_context_fact(question, answer_en, llm)
@@ -311,16 +314,7 @@ def _query_vlm(
     return ""
 
 
-# Phrase is case-insensitive, captured name requires an uppercase first letter.
-_NAME_RES = [
-    re.compile(
-        r"\b(?i:my name is|my name's|my name|i'?m called|i am called|call me|me)\s+([A-Z][a-z]{2,20})\b"
-    ),
-    re.compile(r"(?i:\bi'?m|\bi am)\s+([A-Z][a-z]{2,20})\b"),
-    re.compile(r"(?i:\bthis is)\s+([A-Z][a-z]{2,20})\b"),
-    re.compile(r"\b([A-Z][a-z]{2,20})\s+here\b"),
-]
-_NAME_RE_RU = re.compile(r"(?:меня зовут|моё имя|мое имя)\s+([А-ЯЁ][а-яё]{2,20})\b", re.IGNORECASE)
+# Name extraction regexes live in the active prompt pack (patterns_en/patterns_ru).
 _NAME_STOPWORDS = {
     "hungry", "tired", "fine", "good", "here", "ready", "sorry", "from", "looking",
     "happy", "sad", "just", "not", "the", "this", "that", "russian", "english",
@@ -333,29 +327,39 @@ _NAME_ATTEMPT_RE = re.compile(
 )
 
 
+def _matched_name(m) -> str:
+    groups = m.groupdict()
+    if groups.get("name"):
+        return str(groups["name"]).strip()
+    if m.lastindex:
+        return (m.group(1) or "").strip()
+    return ""
+
+
 def extract_name_from_text(text: str) -> Optional[str]:
     """Regex name extraction for 'my name is Ivan', "I'm Ivan", 'This is Ivan', 'Ivan here'."""
     if not text:
         return None
-    for pattern in _NAME_RES:
+    pack = get_prompt_pack()
+    for pattern in pack.compiled_patterns("name_extraction", "patterns_en"):
         m = pattern.search(text)
         if m:
-            candidate = m.group(1).strip()
-            if candidate.lower() not in _NAME_STOPWORDS:
+            candidate = _matched_name(m)
+            if candidate and candidate.lower() not in _NAME_STOPWORDS:
                 return candidate
-    m = _NAME_RE_RU.search(text)
-    if m:
-        return m.group(1).strip()
+    for pattern in pack.compiled_patterns("name_extraction", "patterns_ru"):
+        m = pattern.search(text)
+        if m:
+            candidate = _matched_name(m)
+            if candidate:
+                return candidate
     return None
 
 
 def extract_name_via_vlm(question: str, answer_en: str, llm) -> Optional[str]:
     """Tiny text-only VLM fallback used when a name attempt is detected."""
     transcript = f"Person: {question or ''}\nAssistant: {answer_en or ''}".strip()
-    prompt = (
-        f"{transcript}\n\nFrom this conversation, did the person give a name? "
-        "Reply with just the name or 'none'."
-    )
+    prompt = f"{transcript}\n\n{get_prompt_pack().name_extraction['fallback_vlm_prompt']}"
     raw = _query_vlm(
         llm,
         prompt,
