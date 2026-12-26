@@ -248,13 +248,14 @@ def test_prompt_over_budget_clamps(tmp):
 
 
 def test_persona_length(_tmp=None):
-    assert len(HOST_PERSONA_RU) <= 400
+    assert len(HOST_PERSONA_RU) <= 480
     assert len(HOST_PERSONA_RU) <= memory_mod.PERSONA_MAX_TOKENS * memory_mod.CHARS_PER_TOKEN
 
 
 def test_persona_third_person_rule(_tmp=None):
     assert "третьем лице" in HOST_PERSONA_RU
     assert "никогда «я»" in HOST_PERSONA_RU
+    assert "Имя собеседника — в строке «Собеседник»" in HOST_PERSONA_RU
 
 
 def test_persona_no_place_words(_tmp=None):
@@ -284,7 +285,9 @@ def test_few_shot_has_cast(_tmp=None):
 def test_few_shot_no_name_collision(_tmp=None):
     joined = " ".join(m["content"] for m in HOST_FEW_SHOT_RU)
     assert "Александр" not in joined
-    assert "Иван" in joined
+    assert "Иван" not in joined
+    assert "тебя зовут" not in joined
+    assert "ты уже приходил" in joined
 
 
 def test_hint_pools_removed(_tmp=None):

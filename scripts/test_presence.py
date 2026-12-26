@@ -649,6 +649,23 @@ def test_direct_ru_follow_up_uses_russian_template(tmp):
         mem.close()
 
 
+def test_face_width_010_enrolls(tmp):
+    clock = FakeClock(11500.0)
+    c = make_loop(tmp, "p21b.db", clock=clock)
+    loop, mem, frame, face = c["loop"], c["mem"], c["frame"], c["face"]
+    try:
+        # 58 px at 640 = 9.1%: meets the 0.09 match/enroll gate (live 4:3 ratio 0.095-0.10).
+        face.bbox = (280.0, 180.0, 58.0, 80.0)
+        trigger_greeting(c, clock)
+        assert loop.triggered and len(c["tts"].spoken) == 1
+        assert len(mem.list_persons()) == 1
+        assert c["state"].current_person_id == mem.list_persons()[0]["id"]
+        assert "face too small for match/enroll" not in "\n".join(c["logs"])
+        loop.join_description_workers(timeout=2.0)
+    finally:
+        mem.close()
+
+
 def test_prompt_strings_no_banned_location_words(tmp):
     banned = ("exhibition", "gallery", "museum", "visitor")
     low_persona = HOST_PERSONA.lower()
@@ -746,8 +763,8 @@ def test_small_face_greets_without_match_or_enroll(tmp):
     c = make_loop(tmp, "p21.db", clock=clock)
     loop, mem, frame, face = c["loop"], c["mem"], c["frame"], c["face"]
     try:
-        # 70 px at 640 = 10.9%: above 8% trigger gate, below 15% match/enroll gate.
-        face.bbox = (280.0, 180.0, 70.0, 90.0)
+        # 52 px at 640 = 8.1%: above 8% trigger gate, below 9% match/enroll gate.
+        face.bbox = (280.0, 180.0, 52.0, 80.0)
         trigger_greeting(c, clock)
         assert loop.triggered and len(c["tts"].spoken) == 1
         assert mem.list_persons() == []
@@ -755,7 +772,7 @@ def test_small_face_greets_without_match_or_enroll(tmp):
         greet = c["vlm"].greeting_calls()[0]
         assert greet["prompt"] in GREETING_VARIANTS
         assert "face too small for match/enroll" in "\n".join(c["logs"])
-        # Step closer (140 px = 21.9% >= 15%) and reset presence: now matched/enrolled.
+        # Step closer (140 px = 21.9% >= 9%) and reset presence: now matched/enrolled.
         face.bbox = (250.0, 140.0, 140.0, 160.0)
         loop.triggered = False
         loop.face_present_since = None
@@ -904,6 +921,7 @@ def main():
         test_face_cosine_0485_matches_existing,
         test_speech_active_blocks_trigger_and_followup,
         test_small_face_greets_without_match_or_enroll,
+        test_face_width_010_enrolls,
         test_conversation_hold_blocks_new_greeting,
         test_presence_broadcasts_greeting_and_followup,
         test_matched_and_new_person,

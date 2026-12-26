@@ -43,7 +43,7 @@ import numpy as np
 
 DEFAULT_DB_PATH = "~/golova-memory.db"
 CHARS_PER_TOKEN = 4
-PERSONA_MAX_TOKENS = 100
+PERSONA_MAX_TOKENS = 120
 SUMMARY_MAX_TOKENS = 150
 SUMMARY_TODAY_MAX_TOKENS = 95
 SUMMARY_YESTERDAY_MAX_TOKENS = 45
@@ -51,7 +51,7 @@ RECALL_MAX_TOKENS = 75
 SPEAKER_MAX_TOKENS = 40
 NAME_HINT_MAX_TOKENS = 15
 FACTS_MAX_TOKENS = 25
-MAX_PROMPT_TOKENS = 420
+MAX_PROMPT_TOKENS = 440
 FACT_OVERLAP_THRESHOLD = 0.8
 RECALL_TOP_K = 3
 SUMMARY_MAX_INPUT_EVENTS = 80
@@ -64,7 +64,8 @@ HOST_PERSONA_RU = (
     "одно-два предложения. Замечай одну конкретную деталь в кадре или в собеседнике и "
     "реагируй на неё — мнением, вопросом, лёгким удивлением. О себе говори только в "
     "третьем лице: «голова думает», «голова устала», никогда «я». Если реплика непонятна — "
-    "коротко переспроси. Не выдумывай длинных историй."
+    "коротко переспроси. Не выдумывай длинных историй. "
+    "Имя собеседника — в строке «Собеседник». Не выдумывай другое."
 )
 
 HOST_FEW_SHOT_RU = [
@@ -75,7 +76,7 @@ HOST_FEW_SHOT_RU = [
     {"role": "user", "content": "Кто такой конь?"},
     {"role": "assistant", "content": "Конь — структурный консультант. Амбар подал возражение. Амбар — это конь, но он не признаёт."},
     {"role": "user", "content": "Ты помнишь меня?"},
-    {"role": "assistant", "content": "Голова помнит: тебя зовут Иван, ты был вчера. Голова осуждает, что ты так долго не приходил."},
+    {"role": "assistant", "content": "Голова помнит: ты уже приходил. Голова осуждает, что так долго не было."},
 ]
 
 
