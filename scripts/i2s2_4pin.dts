@@ -45,6 +45,46 @@
                     nvidia,tristate = <0>;
                     nvidia,enable-input = <0>;
                 };
+                /* 40-pin SPI1 pinmux for the 8-pixel WS2812B status ring (DIN = MOSI pin 19).
+                 * Without these entries /dev/spidev0.0 (3210000.spi) exists but pins 19/21/23/24/26
+                 * stay in their default GPIO/unused state, so SPI writes never reach the ring.
+                 * Values mirror NVIDIA's Orin hdr40 overlay (p3767-0000+p3509-a02-hdr40.dtbo).
+                 */
+                hdr40-pin19 {
+                    nvidia,pins = "spi1_mosi_pz5";
+                    nvidia,function = "spi1";
+                    nvidia,pin-label = "spi1_dout";
+                    nvidia,tristate = <0>;
+                    nvidia,enable-input = <1>;
+                };
+                hdr40-pin21 {
+                    nvidia,pins = "spi1_miso_pz4";
+                    nvidia,function = "spi1";
+                    nvidia,pin-label = "spi1_din";
+                    nvidia,tristate = <0>;
+                    nvidia,enable-input = <1>;
+                };
+                hdr40-pin23 {
+                    nvidia,pins = "spi1_sck_pz3";
+                    nvidia,function = "spi1";
+                    nvidia,pin-label = "spi1_sck";
+                    nvidia,tristate = <0>;
+                    nvidia,enable-input = <1>;
+                };
+                hdr40-pin24 {
+                    nvidia,pins = "spi1_cs0_pz6";
+                    nvidia,function = "spi1";
+                    nvidia,pin-label = "spi1_cs0";
+                    nvidia,tristate = <0>;
+                    nvidia,enable-input = <1>;
+                };
+                hdr40-pin26 {
+                    nvidia,pins = "spi1_cs1_pz7";
+                    nvidia,function = "spi1";
+                    nvidia,pin-label = "spi1_cs1";
+                    nvidia,tristate = <0>;
+                    nvidia,enable-input = <1>;
+                };
             };
         };
     };
