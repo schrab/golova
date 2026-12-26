@@ -561,6 +561,68 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
   with presence + loaded voice embedder: **~1.57 GiB** (1608 MiB), Swap 0B, OOM 0. Full 30-min idle soak was
   not run.
 
+## Status LED ring (WS2812B over SPI, Dec 26 2026)
+
+**Hardware / wiring (Jetson 40-pin header):**
+
+| Ring | Header | Notes |
+|---|---|---|
+| VDD 5 V | pin 2 or 4 | shared 5 V with MAX98357A; brightness capped in software (default 0.25) |
+| GND | pin 6 | common ground |
+| DIN | pin 19 (SPI1 MOSI) | direct 3.3 V in the current build — **no level shifter used**; user confirmed it works. A 74AHCT125 (3.3 V -> 5 V) and 330–470 Ω series resistor are optional/recommended if wiring gets longer or glitches appear |
+| DOUT | leave open | chain more pixels via DOUT -> next DIN if needed |
+
+- SPI is already enabled on this Jetson: `/dev/spidev0.0` exists, `python3-spidev` installed via `apt install python3-spidev` (system python), user `enochroot` is in `gpio` group. Camera + I2S2 overlays verified still present in `/boot/extlinux/extlinux.conf` (no extlinux edits made).
+- Add a 330–470 Ω series resistor at DIN and a 470 µF bulk cap across 5 V/GND if not already fitted.
+
+**Module `app/leds.py` (self-contained; spidev + stdlib only):**
+
+- `Ws2812Spi(bus, dev, count, brightness=0.25, color_order="GRB", gamma=2.2)` — SPI at **2.4 MHz**; each WS2812B bit is 3 SPI bits (0 -> `0b100`, 1 -> `0b110`), 24 bits/LED = 9 SPI bytes/LED, colour order configurable (default GRB), brightness + gamma 2.2 per channel, one `writebytes2` per `show(frame)` of one preallocated bytearray (count×9 bytes + 20 zero-byte reset pulse = >50 µs low). Raises `LedsUnavailable` if `spidev` import or SPI open fails.
+- `render(state, t, level, count)` — pure time-based animation function (testable); `LED_STATES = {OFF, IDLE, CAMERA_READ, HEARING, TRANSCRIBING, THINKING, SPEAKING, ERROR}`.
+- `StatusLed` — daemon thread rendering at `LED_FPS` (default 50); lock-free atomic `set_state` / `set_audio_level` / `pulse_camera` / `flash_error`; level smoothing `0.7*old + 0.3*new` per tick; transient overlays override base state for their duration then revert; `spi.show` exceptions are logged once and disable output without killing the thread; `stop()` sets OFF and closes SPI.
+- `led_state_for_pipeline_state(state)` maps PipelineState IDLE/LISTENING_UTTERANCE/STT/THINKING/SPEAKING -> IDLE/HEARING/TRANSCRIBING/THINKING/SPEAKING.
+
+**Animations (pre-brightness/gamma colours):**
+
+| State | Palette | Effect |
+|---|---|---|
+| OFF | (0,0,0) | all black |
+| IDLE | blue (20,60,255) | slow breathing, 3 s period, 15%..100% |
+| CAMERA_READ | cyan (0,200,255) | full-ring pulse, 100% at t=0 decaying over 0.25 s |
+| HEARING | green (0,255,80) | per-pixel brightness follows smoothed audio level, ±5% per-pixel breathing |
+| TRANSCRIBING | amber (255,140,0) | comet: 1 bright pixel + 2-pixel tail (0.55^k), 1 rev / 1.2 s |
+| THINKING | violet (140,60,255) | comet 1 rev / 0.9 s + ±20% breathing |
+| SPEAKING | teal (0,200,200) | rotating cosine lobe gradient, 1 rev / 1.5 s |
+| ERROR | red (255,0,0) | double-blink: 100 ms on / 100 ms off / 100 ms on / 700 ms off (1 s cycle) |
+
+**Env vars** (defaults exported by `scripts/start_minimal_audio.sh` with `:-`):
+
+| Var | Default | Meaning |
+|---|---|---|
+| `ENABLE_STATUS_LEDS` | `1` | master switch; `0` = no-op |
+| `LED_SPI_BUS` | `0` | spidev bus |
+| `LED_SPI_DEV` | `0` | spidev device (`/dev/spidev0.0`) |
+| `LED_COUNT` | `8` | pixels on the ring |
+| `LED_BRIGHTNESS` | `0.25` | 0..1 global brightness cap (5 V rail safety with MAX98357A) |
+| `LED_FPS` | `50` | render rate |
+| `LED_COLOR_ORDER` | `GRB` | WS2812B default colour order |
+| `LED_GAMMA` | `2.2` | gamma for smooth fades |
+| `LED_LEVEL_SCALE` | `40` | rms -> HEARING level multiplier |
+
+**Power safety:** `LED_BRIGHTNESS` default **0.25** gives ~25% average full-white draw (~120 mA avg, ~200 mA peak for 8 LEDs); MAX98357A peaks ~1 A at loud volume, so the combined 5 V rail stays within budget. Do not exceed 0.35 in production without measuring the rail; amp gain is unchanged. If adding a second ring or exceeding 0.5 brightness, add a bulk 1000 µF cap and consider a separate 5 V supply for the ring.
+
+**Standalone hardware test (`scripts/led_test.py`, no bot pipeline):**
+
+```bash
+python3 scripts/led_test.py --pattern rainbow     # static RGB across 8 pixels (encoder/colour-order check)
+python3 scripts/led_test.py --pattern chase       # 1 bright pixel rotating
+python3 scripts/led_test.py --state IDLE --seconds 5
+python3 scripts/led_test.py --state THINKING --seconds 3
+python3 scripts/led_test.py --brightness 0.5 --state SPEAKING
+```
+
+`scripts/test_leds.py` covers exact SPI bit encoding (0x00/0xFF/red GRB pixel), reset pulse, brightness/gamma clamp, every state's render shape/bounds, HEARING level monotonicity, CAMERA_READ/ERROR transient overlays, missing-spidev fallback, PipelineStateMachine hook ordering (incl. barge-in), and audio-level clamping/smoothing.
+
 ## Memory (Phase A1/A2)
 
 `app/memory.py` keeps a SQLite WAL database at `~/golova-memory.db` with `events` (one row per answered
