@@ -470,3 +470,7 @@ Quick reference (full copy: `C:\Users\schra\jetson\CONNECTION.md`):
 - Speaker label bug: volume/select setters bypassed _speaker_state_for_ui label enrichment; wrapped with _apply_ui_speaker_labels; live WS set_speaker_volume kept label I2S2 DAC.
 - Telemetry: /stats adds cpu_temp_c (cpu-thermal 54.2C), power_w (INA3221 VDD_IN = in1 mV * curr1 mA / 1e6 = ~6.62 W), power_mode MAXN_SUPER (id 2), power_modes [15W, 25W, MAXN_SUPER] (no 7W on this Orin Nano config), power_limit_w 25.0; UI adds CPU temp bar and Power W bar with mode sublabel/tooltip.
 - Tests: test_control 20/20; /stats live verified.
+
+## Controls status columns removed (Dec 26 2026)
+
+- Removed the ctrl-status divs from Camera, VLM and TTS rows (camera/VLM success text no longer printed); rows are now 3 columns (label, select 1fr, Apply) and action buttons flex to fill the column; transient errors show in the Controls header hint for 5 s. Kept the top live Status pill.

@@ -121,7 +121,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 .ctrl-panel{flex-shrink:0}
 .ctrl-panel .panel-hdr{padding:5px 10px;font-size:.86rem}
 .ctrl-body{padding:6px 10px 7px;display:flex;flex-direction:column;gap:5px}
-.ctrl-row{display:grid;grid-template-columns:58px minmax(140px,1fr) auto minmax(0,190px);align-items:center;gap:6px;font-size:.78rem}
+.ctrl-row{display:grid;grid-template-columns:58px minmax(0,1fr) auto;align-items:center;gap:6px;font-size:.78rem}
 .ctrl-row label{color:var(--dim);white-space:nowrap}
 .ctrl-row .speaker-select{padding:3px 8px;font-size:.78rem;height:26px}
 .ctrl-row select:disabled,.ctrl-btn:disabled{opacity:.55;cursor:not-allowed}
@@ -129,9 +129,8 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 .ctrl-btn:hover:not(:disabled){border-color:#58a6ff;background:#30363d}
 .ctrl-btn.danger{color:#ffb4ac;border-color:#5a2424}
 .ctrl-btn.danger:hover:not(:disabled){background:#3a2024;border-color:var(--danger)}
-.ctrl-status{font-size:.72rem;color:var(--dim);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ctrl-status.err{color:var(--danger)}
 .ctrl-actions{display:flex;gap:6px;flex-wrap:wrap;padding-top:1px}
+.ctrl-actions .ctrl-btn{flex:1 1 auto;white-space:nowrap;text-align:center}
 .mic-route{display:grid;grid-template-columns:auto minmax(90px,1fr) 58px;align-items:center;gap:8px;padding:0 12px 8px;font-size:.84rem}
 .mic-route label{color:var(--dim);white-space:nowrap}
 .mic-warn{grid-column:2/4;font-size:.75rem;color:var(--warn);display:none}
@@ -170,7 +169,8 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 /* Combined audio + controls panel (two columns) */
 .ctrl-head{padding:5px 10px;font-size:.86rem;gap:8px}
 .ctrl-head-title{display:flex;align-items:baseline;gap:6px;min-width:0}
-.ctrl-hint{font-size:.7rem;font-weight:400;color:var(--warn)}
+.ctrl-hint{font-size:.7rem;font-weight:400;color:var(--warn);max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ctrl-hint.err{color:var(--danger)}
 .ctrl-head-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .ctrl-head .ptt-btn{padding:3px 10px;font-size:.78rem}
 .ctrl-head .ptt-btn svg{width:14px;height:14px}
@@ -181,8 +181,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 .ctrl-col .volume-route{grid-template-columns:58px 26px minmax(0,1fr) 42px 26px;padding:0;gap:6px;font-size:.78rem}
 .ctrl-col .mic-route{grid-template-columns:58px minmax(0,1fr) 48px;padding:0;gap:6px;font-size:.78rem}
 .ctrl-col .mic-warn,.ctrl-col .mic-err{grid-column:1/4;margin:0}
-.ctrl-col .ctrl-row{grid-template-columns:58px minmax(0,1fr) auto minmax(0,110px)}
-.ctrl-col .ctrl-status{font-size:.7rem}
+.ctrl-col .ctrl-row{grid-template-columns:58px minmax(0,1fr) auto}
 .resource-sub{font-size:.66rem;color:var(--dim);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 @media(max-width:900px){.ctrl-cols{grid-template-columns:1fr}}
 @media(max-width:768px){
@@ -321,19 +320,16 @@ body.resizing iframe,body.resizing img{pointer-events:none}
             <label for="cameraPreset">Camera</label>
             <select class="speaker-select" id="cameraPreset" disabled><option>Loading...</option></select>
             <button class="ctrl-btn" id="cameraApply" type="button" disabled>Apply</button>
-            <div class="ctrl-status" id="cameraStatus"></div>
           </div>
           <div class="ctrl-row">
             <label for="vlmProfile">VLM</label>
             <select class="speaker-select" id="vlmProfile" disabled><option>Loading...</option></select>
             <button class="ctrl-btn" id="vlmApply" type="button" disabled>Apply</button>
-            <div class="ctrl-status" id="vlmStatus"></div>
           </div>
           <div class="ctrl-row">
             <label for="ttsVoice">TTS voice</label>
             <select class="speaker-select" id="ttsVoice" disabled><option>Loading...</option></select>
             <button class="ctrl-btn" id="ttsApply" type="button" disabled>Apply</button>
-            <div class="ctrl-status" id="ttsStatus"></div>
           </div>
           <div class="ctrl-actions">
             <button class="ctrl-btn" id="restartBot" type="button" disabled>Restart bot</button>
@@ -755,10 +751,23 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     try{ data = await r.json(); }catch(e){ data = {ok:false, error:'invalid server response'}; }
     return {status:r.status, data:data};
   }
-  function setStatus(id, text, isErr){
-    const el = $(id); if(!el) return;
-    el.textContent = text || '';
-    el.className = 'ctrl-status' + (isErr ? ' err' : '');
+  let ctrlTokenRequired = false;
+  let ctrlHintTimer = null;
+  function showCtrlMessage(text, isErr){
+    const el = $('ctrlHint'); if(!el) return;
+    if(ctrlHintTimer){ clearTimeout(ctrlHintTimer); ctrlHintTimer = null; }
+    if(!text){
+      el.textContent = ctrlTokenRequired ? 'token required' : '';
+      el.className = 'ctrl-hint';
+      el.title = '';
+      return;
+    }
+    el.textContent = text;
+    el.title = text;
+    el.className = 'ctrl-hint' + (isErr ? ' err' : '');
+    if(isErr){
+      ctrlHintTimer = setTimeout(() => { ctrlHintTimer = null; showCtrlMessage('', false); }, 5000);
+    }
   }
   function setControlsBusy(busy){
     controlBusy = Boolean(busy);
@@ -823,7 +832,6 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       controlCurrent.tts = tts.active || (st.tts && st.tts.voice) || null;
       const voices = (tts.voices || (st.tts && st.tts.voices) || []).map(v => ({id:v.id, label:(v.label || v.id) + (v.available === false ? ' (unavailable)' : ''), disabled:v.available === false}));
       fillSelect($('ttsVoice'), voices, controlCurrent.tts);
-      if($('ttsStatus').textContent.indexOf('Voice:') === 0) setStatus('ttsStatus', '', false);
 
       const aud = audR.status === 200 ? audR.data : (st.audio || {});
       if(audR.status === 200 && Number.isFinite(aud.mic_gain)){
@@ -834,7 +842,8 @@ body.resizing iframe,body.resizing img{pointer-events:none}
         }
       }
       controlLoaded = true;
-      $('ctrlHint').textContent = st.capabilities && st.capabilities.control_token_required ? 'token required' : '';
+      ctrlTokenRequired = Boolean(st.capabilities && st.capabilities.control_token_required);
+      if(!ctrlHintTimer) showCtrlMessage('', false);
       setControlsBusy(false);
     }catch(e){
       setControlsBusy(false);
@@ -925,19 +934,16 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     const preset = $('cameraPreset').value;
     if(!preset || preset === controlCurrent.camera) return;
     setControlsBusy(true);
-    setStatus('cameraStatus', 'Applying camera…', false);
     try{
       const r = await apiRequest('/api/camera/apply', {method:'POST', body:JSON.stringify({preset})});
       if(r.status === 200){
-        const msg = r.data.message || 'Camera updated';
         await loadControls();
-        setStatus('cameraStatus', msg, false);
       } else if(r.status === 409){
-        setStatus('cameraStatus', 'Finish the current turn first', true);
+        showCtrlMessage('Finish the current turn first', true);
       } else {
-        setStatus('cameraStatus', r.data.error || 'Camera change failed', true);
+        showCtrlMessage(r.data.error || 'Camera change failed', true);
       }
-    }catch(e){ setStatus('cameraStatus', 'Camera change failed', true); }
+    }catch(e){ showCtrlMessage('Camera change failed', true); }
     setControlsBusy(false);
   }
   async function applyVlm(){
@@ -951,16 +957,15 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     });
     if(!ok) return;
     setControlsBusy(true);
-    setStatus('vlmStatus', 'Switching model…', false);
     let startPolling = false;
     try{
       const r = await apiRequest('/api/vlm/switch', {method:'POST', body:JSON.stringify({profile})});
       if(r.status === 202 || r.status === 200){
         startPolling = true;
       } else if(r.status === 409){
-        setStatus('vlmStatus', 'Finish the current turn first', true);
+        showCtrlMessage('Finish the current turn first', true);
       } else {
-        setStatus('vlmStatus', r.data.error || 'VLM switch failed', true);
+        showCtrlMessage(r.data.error || 'VLM switch failed', true);
       }
     }catch(e){ startPolling = true; }
     if(startPolling){
@@ -974,18 +979,16 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     const voice = $('ttsVoice').value;
     if(!voice || voice === controlCurrent.tts) return;
     setControlsBusy(true);
-    setStatus('ttsStatus', 'Switching voice…', false);
     try{
       const r = await apiRequest('/api/tts/voice', {method:'POST', body:JSON.stringify({voice})});
       if(r.status === 200){
         await loadControls();
-        setStatus('ttsStatus', '', false);
       } else if(r.status === 409){
-        setStatus('ttsStatus', 'Wait for the current answer to finish.', true);
+        showCtrlMessage('Wait for the current answer to finish.', true);
       } else {
-        setStatus('ttsStatus', r.data.error || 'Voice switch failed', true);
+        showCtrlMessage(r.data.error || 'Voice switch failed', true);
       }
-    }catch(e){ setStatus('ttsStatus', 'Voice switch failed', true); }
+    }catch(e){ showCtrlMessage('Voice switch failed', true); }
     setControlsBusy(false);
   }
   async function restartBot(){

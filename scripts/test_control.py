@@ -545,7 +545,10 @@ def test_ui_has_controls(_tmp=None):
                   '/api/control/state', '/api/audio/mic-gain', '/api/tts/voice', '/api/vlm/switch', '/api/control/shutdown'):
         assert token in html, token
     assert 'id="robotConn"' not in html, "removed Status/Listening row is back"
+    assert 'id="cameraStatus"' not in html and 'id="vlmStatus"' not in html and 'id="ttsStatus"' not in html, "ctrl-status columns must be removed"
     assert "setStatus('ttsStatus', msg" not in html, "active voice text must not be printed next to the TTS selector"
+    assert 'grid-template-columns:58px minmax(0,1fr) auto' in html, "settings rows should be 3 columns"
+    assert '.ctrl-actions .ctrl-btn{flex:1 1 auto' in html, "action buttons should fill the column"
     assert 'id="speakerSelect"' in html and 'id="speakerVolume"' in html
 
 
