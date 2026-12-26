@@ -12,7 +12,7 @@
 
 | Layer | File | Port | Purpose |
 |-------|------|------|---------|
-| VLM server (default) | `qwen3vl-2b.service` | **8090** | Qwen3-VL-2B-Instruct Q4_K_M + mmproj-Q8_0 served by llama.cpp; direct Russian (`VLM_DIRECT_RU=1`) |
+| VLM server (default) | `qwen35-2b.service` | **8090** | Qwen3.5-2B Q4_K_M + mmproj-Q8_0 served by llama.cpp; direct Russian (`VLM_DIRECT_RU=1`); Qwen3-VL-2B switchable via `switch_vlm.sh qwen` |
 | VLM server (revert) | `cosmos-llama.service` | **8090** | Cosmos-Reason2-2B Q4_K_M + mmproj served by llama.cpp; EN->RU sandwich (`VLM_DIRECT_RU=0`) |
 | Minimal Web Vision Chat | `run_web_vision_chat_minimal.py` | **8091** | Web UI + live camera feed + periodic VLM queries (no audio) |
 | Web Vision Chat + Audio | `run_web_vision_chat_audio.py` | **8092** | Web UI + mic + Silero VAD + faster-whisper STT + VLM (Qwen3-VL-2B direct Russian default; Cosmos + CT2 sandwich revert) + Piper TTS (static head, no Reachy motors) |
@@ -82,7 +82,7 @@ English mode (`ASSISTANT_LANG=en`) runs the original path: English STT (base.en)
 - **Revert / switch:** `bash scripts/switch_vlm.sh cosmos` → disables the qwen units, enables/starts `cosmos-llama`, writes `/etc/systemd/system/golova-audio.service.d/vlm.conf` (`VLM_DIRECT_RU=0`, `VLM_REPEAT_PENALTY=1.05`), restarts `golova-audio`, waits for `:8092`; `bash scripts/switch_vlm.sh qwen` restores Qwen3-VL-2B (`VLM_DIRECT_RU=1`, repeat_penalty 1.05); `bash scripts/switch_vlm.sh qwen35` switches to Qwen3.5-2B (`VLM_DIRECT_RU=1`, repeat_penalty 1.0). All directions verified live; default stays Qwen3-VL-2B (see Qwen3.5 A/B below). Cosmos unit unchanged.
 - **Tests:** `scripts/test_streaming.py` +`test_process_utterance_direct_ru` (asserts few_shot passed); `scripts/test_presence.py` +`test_direct_ru_presence`, `+test_direct_ru_follow_up_uses_russian_template` (asserts few_shot + minimal speaker line), RU prompt guard (<= PERSONA_MAX_TOKENS*4 = 400 chars, <= 100 tokens, no RU location words).
 
-### Qwen3.5-2B A/B (Dec 26 2026 — evaluated, NOT adopted; optional switch kept)
+### Qwen3.5-2B A/B (Dec 26 2026 — daylight 4:3 rerun ADOPTED as default)
 
 - **Model / build:** downloaded `Qwen3.5-2B-Q4_K_M.gguf` (1,339,752,288 B) + `mmproj-Qwen3.5-2B-Q8_0.gguf` (364,664,288 B) from `Xylolabs/Qwen3.5-2B-GGUF` into `~/models/Qwen3.5-2B-GGUF/`. Qwen3.5 uses Gated DeltaNet (`qwen35`); upstream llama.cpp needs >= `b12343`, but the installed Jetson build `b2-60fb491` (turboquant fork, sm_87) already loads/runs `qwen35` (verified with Qwen3.5-9B and the 2B model) — no rebuild was needed. The unit is `deploy/qwen35-2b.service` with `--image-min-tokens 512 --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 0 --no-cache-prompt --no-cache-idle-slots`. `--reasoning off` is required: `enable_thinking:false` alone is deprecated on this build and logged `chat template, thinking = 1`; with `--reasoning off` the log shows `chat template, thinking = 0` and all answers had content with zero reasoning runs.
 - **Method:** 8 frames — saved old `~/frame.jpg` (red flag/yellow star, shirt, AC, shelf with tools) + 7 fresh live 640×360 frames (original 16-frame files were gone from disk) — × 2 Russian prompts (`Что ты видишь на кадре? …`, `Опиши человека и что он делает: одежду, предметы и фон …`) = 16 requests/model. Same `HOST_PERSONA_RU` + `HOST_FEW_SHOT_RU` messages, `temperature=0`, `max_tokens=96`, `--image-min-tokens 512` for both; `repeat_penalty` 1.05 (Qwen3-VL-2B) vs 1.0 (Qwen3.5-2B); `--reasoning off` for Qwen3.5. Text probes at temperature 0.7 (not images): `Как меня зовут?` ×3 with `Собеседник: Александр.`, `Кто такой конь?`, `Как дела?`, unclear phrase. Script/raw: `/tmp/bench_vlm_ab.py`, `~/ab_qwen3vl.json`, `~/ab_qwen35.json`, `~/ab_run.log`, frames `~/models/ab_frames_v2/`.
@@ -102,7 +102,25 @@ English mode (`ASSISTANT_LANG=en`) runs the original path: English STT (base.en)
   | `Кто такой конь?` / `Как дела?` / unclear probes | 0 slips; cast partly | 3 / 0 / 2 first-person slips; cast partly |
 
 - **Quality notes:** Qwen3-VL-2B gave richer, more accurate scene descriptions (old frame: man in a dark room, flag with a star, shelf with tools/scissors; consistent person-at-table answers on dark frames). Qwen3.5-2B was terser (17–38 completion tokens vs 28–74), answered the old frame with shirt/flag but missed shelf/tools, and on dark frames fell back to a generic `стол/телефон` answer; both models copied the few-shot `стол … кофе остыл` line on some dark frames. Name probe: Qwen3.5-2B got «Александр» more often (1/3 + 1 slip vs 0/3 Иван for Qwen3-VL) but slipped into first person more in probes; Qwen3-VL-2B had 0 first-person slips in all probes. Decode speed was ~31 tok/s for both (public Qwen3.5 48.9 tok/s was NOT reached on this build/quant). Memory headroom was ~136 MB better for Qwen3.5.
-- **Decision / revert:** not adopted as default — `qwen3vl-2b.service` stays live. `deploy/qwen35-2b.service` is installed/disabled; `scripts/switch_vlm.sh qwen35` switches to it (`VLM_DIRECT_RU=1`, `VLM_REPEAT_PENALTY=1.0`), `scripts/switch_vlm.sh qwen` restores Qwen3-VL-2B (`VLM_REPEAT_PENALTY=1.05`), `cosmos` still switches to the sandwich. All switch directions verified live (log `[vlm] mode=direct_ru model=Qwen3.5-2B-Q4_K_M.gguf` / `Qwen3VL-2B-Instruct-Q4_K_M.gguf`). `app/llm.py` logs `[llm] thinking leaked: reasoning_content=... chars, content empty` if a template ignores thinking-off; `scripts/test_memory.py` covers it (36/36).
+- **First run (dark/cropped 16:9 frames, superseded):** Qwen3-VL-2B was kept because dark frames favored its detailed descriptions; the camera preset later changed to 4:3 640×480, so the A/B below is the valid comparison.
+- **Daylight 4:3 rerun (Dec 26 2026, adopted as default):** 8 fresh live frames at `1232p30_4x3_640x480` (640×480 daylight: man at desk in dark graphic T-shirt, red flag/yellow star, shelf, AC, fridge) × 2 Russian prompts = 16 requests/model, same persona + few-shot, temperature 0, max_tokens 96, `--image-min-tokens 512`, repeat_penalty 1.05 (Qwen3-VL) vs 1.0 (Qwen3.5); raw `~/ab4_qwen3vl.json`, `~/ab4_qwen35.json`, `~/ab4_run.log`, frames `~/models/ab_frames_4x3/`.
+
+  | Metric (daylight 4:3 frames, median unless noted) | Qwen3-VL-2B | Qwen3.5-2B |
+  |---|---:|---:|
+  | TTFT | 1.46 s | 1.66 s |
+  | Total wall | 3.46 s | 3.10 s |
+  | Prompt tokens | 924 | 868 |
+  | Completion tokens | 65 | 45 |
+  | Decode tok/s | 32.2 | 31.0 |
+  | min MemAvailable during run | 3379 MB | 3782 MB |
+  | max llama-server RSS | 3307 MB | 3273 MB |
+  | First-person slips in 16 frame answers / empty / reasoning runs | 0 / 0 / 0 | 0 / 0 / 0 |
+  | `Как меня зовут?` probe (3 runs, speaker Александр) | 1/3 Александр, 2/3 Иван, 1 slip | 1/3 Александр, 2/3 Иван, 0 slips |
+  | `Кто такой конь?` / `Как дела?` / unclear probes | horse wrong, unclear off-topic, 2 slips | exact cast + mood, unclear asks «на русском?» , 0 slips |
+
+  Scene answers: Qwen3-VL-2B is more detailed (fridge, flag, laptop, keyboard, papers) but sometimes calls the man «женщину» (5/8 frames); Qwen3.5-2B is concise but accurate on every frame (sitting at desk, dark T-shirt, phone in hand, laptop, red flag, chair) and has zero first-person slips in probes. **Decision: switched live default to Qwen3.5-2B** (`switch_vlm.sh qwen35` verified; `VLM_REPEAT_PENALTY=1.0`, `thinking = 0`); rollback is `bash scripts/switch_vlm.sh qwen` (`VLM_REPEAT_PENALTY=1.05`). Both models still copy the few-shot «Иван» name in 2/3 name probes (2B ceiling, same for both). Face detection at 640×480: live presence log showed `face too small for match/enroll: width=0.10 (<0.15); greeting only` — greeting fires, wide-FOV distance puts face below the match gate; no thresholds changed and no duplicate rows created.
+
+- **Decision / revert (current):** Qwen3.5-2B is the live default (`qwen35-2b.service` active, `VLM_REPEAT_PENALTY=1.0`, `thinking = 0`). `scripts/switch_vlm.sh qwen` switches back to Qwen3-VL-2B (`VLM_REPEAT_PENALTY=1.05`); `cosmos` switches to the sandwich. `qwen3vl-2b.service` and its model files are kept intact. `app/llm.py` logs `[llm] thinking leaked: reasoning_content=... chars, content empty` if a template ignores thinking-off; `scripts/test_memory.py` covers it (36/36).
 
 ### Model files
 - `/home/enochroot/models/Cosmos-Reason2-2B-GGUF/Cosmos-Reason2-2B-Q4_K_M.gguf`

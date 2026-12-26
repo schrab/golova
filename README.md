@@ -2,7 +2,7 @@
 
 Minimal, self-contained web vision chat for an NVIDIA Jetson Orin Nano with an IMX219 CSI camera (USB webcam fallback):
 live camera feed in the browser, Silero VAD, faster-whisper STT (CUDA fp16 worker, CPU fallback),
-Qwen3-VL-2B-Instruct VLM served by `llama-server` (default; answers Russian directly — `VLM_DIRECT_RU=1`),
+Qwen3.5-2B VLM served by `llama-server` (default since the Dec 26 2026 daylight 4:3 A/B; answers Russian directly — `VLM_DIRECT_RU=1`; Qwen3-VL-2B remains a one-command switch),
 with Piper Russian TTS. In Russian mode complete VLM sentences are sent to the UI/Piper as they stream,
 overlapping TTS with VLM generation. The previous stack — Cosmos-Reason2-2B + the Russian "translation sandwich"
 (Whisper translate ru→en → VLM → CTranslate2 opus-mt-en-ru) — remains available as a one-command revert
@@ -12,9 +12,7 @@ A2 adds a presence loop: ONNX face detection/embedding and speaker embedding enr
 greet a sustained face in a curious host voice, learn their name, remember a short look description and
 context facts told to them, and recognize them on return visits.
 
-The Web UI (`static/index.html`) is branded **Golova**: the old face-tracking panel/overlay and decorative
-pipeline-stage chips were removed; the left column is camera + live System Resources, and the System panel
-shows live STT/VLM/TTS/VAD/Status values.
+The Web UI (`static/index.html`) is branded **Golova**: left column = camera + live System Resources (with compact STT/VLM/TTS/VAD/Status info grid), right column = voice panel + compact Controls + Conversation (chat visible on 1920×965; the old separate System block was removed).
 
 No Reachy robot control/motors, no wake word.
 
@@ -25,8 +23,8 @@ No Reachy robot control/motors, no wake word.
 
 | Component | File | Port |
 |---|---|---|
-| VLM server (default: Qwen3-VL-2B Q4_K_M + mmproj Q8_0, llama.cpp, direct Russian) | `deploy/qwen3vl-2b.service` | 8090 |
-| VLM server (A/B alternative, installed/disabled: Qwen3.5-2B Q4_K_M + mmproj Q8_0, direct Russian) | `deploy/qwen35-2b.service` | 8090 |
+| VLM server (default: Qwen3.5-2B Q4_K_M + mmproj Q8_0, llama.cpp, direct Russian) | `deploy/qwen35-2b.service` | 8090 |
+| VLM server (switch alternative, installed/disabled: Qwen3-VL-2B Q4_K_M + mmproj Q8_0, direct Russian) | `deploy/qwen3vl-2b.service` | 8090 |
 | VLM server (revert: Cosmos-Reason2-2B + CT2 sandwich) | `deploy/cosmos-llama.service` | 8090 |
 | Minimal vision-only web chat | `run_web_vision_chat_minimal.py` | 8091 |
 | Audio web chat (Russian sandwich + Piper TTS + A2 presence) | `run_web_vision_chat_audio.py` | 8092 |
@@ -192,13 +190,13 @@ python3 scripts/download_models.py     # CT2 opus-mt-en-ru + Piper dmitri+denis 
 ## Quick start
 
 ```bash
-# VLM server (systemd, port 8090) — default Qwen3-VL-2B (direct Russian); Cosmos is the revert option
-sudo cp deploy/qwen3vl-2b.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now qwen3vl-2b
+# VLM server (systemd, port 8090) — default Qwen3.5-2B (direct Russian); Cosmos is the revert option
+sudo cp deploy/qwen35-2b.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now qwen35-2b
 # switch between VLM stacks (also flips VLM_DIRECT_RU/VLM_REPEAT_PENALTY and restarts golova-audio):
 #   bash scripts/switch_vlm.sh cosmos   # Cosmos-Reason2-2B + CT2 en->ru sandwich
-#   bash scripts/switch_vlm.sh qwen     # Qwen3-VL-2B + direct Russian (default; repeat_penalty 1.05)
-#   bash scripts/switch_vlm.sh qwen35   # Qwen3.5-2B + direct Russian (A/B; repeat_penalty 1.0)
+#   bash scripts/switch_vlm.sh qwen     # Qwen3-VL-2B + direct Russian (alternative; repeat_penalty 1.05)
+#   bash scripts/switch_vlm.sh qwen35   # Qwen3.5-2B + direct Russian (default; repeat_penalty 1.0)
 
 ### Autostart at boot (systemd, installed Dec 25 2026)
 
@@ -454,7 +452,7 @@ Measured Dec 25 2026 on the Jetson with the full golova stack running (same dayl
 
 - **Qwen3-VL-4B was evaluated and rejected**: Q4_K_M (2.5 GB) is rejected by this llama.cpp build ("tensor not within file bounds", file sha256 verified) and would leave ~370 MB free; Q3_K_M + mmproj-Q8_0 fits at 788 MB idle / 652 MB after inference (at the 800 MiB gate, no headroom) and ran ~13.5 tok/s decode — half of Cosmos. Qwen3-VL-2B is lighter than Cosmos and faster.
 - **Model files:** `~/models/Qwen3-VL-2B-GGUF/Qwen3VL-2B-Instruct-Q4_K_M.gguf` (1.11 GB) + `mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf` (0.45 GB), from `Qwen/Qwen3-VL-2B-Instruct-GGUF`. Unit: `deploy/qwen3vl-2b.service` (llama-server `-c 4096 -ngl 999 -np 1 --jinja --cache-ram 0 --no-cache-prompt --no-cache-idle-slots`; no `--image-min-tokens`: default image tokens gave the fastest TTFT; add `--image-min-tokens 1024` for grounding-heavy use at +~2 s TTFT).
-- **Qwen3.5-2B A/B (Dec 26 2026, evaluated, not adopted — kept as optional switch):** downloaded `Qwen3.5-2B-Q4_K_M.gguf` (1.34 GB) + `mmproj-Qwen3.5-2B-Q8_0.gguf` (0.36 GB) from `Xylolabs/Qwen3.5-2B-GGUF` to `~/models/Qwen3.5-2B-GGUF/`. The installed `llama-server` `b2-60fb491` already supports `qwen35` (Gated DeltaNet; upstream fresh builds need `b12343+`), so no rebuild; unit `deploy/qwen35-2b.service` uses `--image-min-tokens 512 --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 0 --no-cache-prompt --no-cache-idle-slots` (`--reasoning off` is required: `enable_thinking:false` alone is deprecated and logged `thinking = 1`; with it `thinking = 0` and no reasoning leaks). A/B: 8 frames (saved old `~/frame.jpg` red-flag/shirt/AC/shelf scene + 7 fresh live 640×360 frames; original 16-frame files absent) × 2 Russian prompts = 16 requests/model, temperature 0, max_tokens 96, same persona/few-shot, repeat_penalty 1.05 vs 1.0.
+- **Qwen3.5-2B A/B — first run (Dec 26 2026, dark/cropped 16:9 frames; SUPERSEDED by the daylight 4:3 rerun below):** downloaded `Qwen3.5-2B-Q4_K_M.gguf` (1.34 GB) + `mmproj-Qwen3.5-2B-Q8_0.gguf` (0.36 GB) from `Xylolabs/Qwen3.5-2B-GGUF` to `~/models/Qwen3.5-2B-GGUF/`. The installed `llama-server` `b2-60fb491` already supports `qwen35` (Gated DeltaNet; upstream fresh builds need `b12343+`), so no rebuild; unit `deploy/qwen35-2b.service` uses `--image-min-tokens 512 --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 0 --no-cache-prompt --no-cache-idle-slots` (`--reasoning off` is required: `enable_thinking:false` alone is deprecated and logged `thinking = 1`; with it `thinking = 0` and no reasoning leaks). A/B: 8 frames (saved old `~/frame.jpg` red-flag/shirt/AC/shelf scene + 7 fresh live 640×360 frames; original 16-frame files absent) × 2 Russian prompts = 16 requests/model, temperature 0, max_tokens 96, same persona/few-shot, repeat_penalty 1.05 vs 1.0.
 
   | Metric (median unless noted) | Qwen3-VL-2B | Qwen3.5-2B |
   |---|---:|---:|
@@ -469,10 +467,29 @@ Measured Dec 25 2026 on the Jetson with the full golova stack running (same dayl
   | `Как меня зовут?` (3 runs with speaker Александр) | 0/3 Александр (3/3 Иван), 0 slips | 1/3 Александр, 1/3 Иван; 1 slip |
   | `Кто такой конь?` / `Как дела?` / unclear probes | 0 first-person slips | 3 / 0 / 2 first-person slips |
 
-  Verdict: Qwen3.5-2B is shorter/total-faster and leaves ~150 MB more free, but has higher TTFT, the same ~31 tok/s decode (not 48.9), less scene detail (missed shelf/tools/scissors on the old frame; dark frames drifted to a generic `стол/телефон` answer), and more first-person slips in probes. Not promising enough to switch default: `qwen3vl-2b.service` stays active; `deploy/qwen35-2b.service` is installed/disabled; `scripts/switch_vlm.sh qwen35` and `scripts/switch_vlm.sh qwen` were verified live (both directions). `app/llm.py` now logs `[llm] thinking leaked: reasoning_content=... chars, content empty` if a template ignores thinking-off; test suite 36/36 in `test_memory.py`.
+  First-run verdict was "stay on Qwen3-VL" because the frames were dark/cropped; superseded by the daylight 4:3 rerun below.
+- **Qwen3.5-2B A/B — daylight 4:3 rerun (Dec 26 2026, adopted as default):** 8 fresh live frames at the recommended `1232p30_4x3_640x480` preset (640×480, man at desk in dark graphic T-shirt, red flag/yellow star, shelf/AC/fridge, daylight) × 2 Russian prompts = 16 requests/model, same persona + few-shot, `temperature=0`, `max_tokens=96`, `--image-min-tokens 512`, repeat_penalty 1.05 (Qwen3-VL) vs 1.0 (Qwen3.5); raw `~/ab4_qwen3vl.json` / `~/ab4_qwen35.json` / `~/ab4_run.log`, frames `~/models/ab_frames_4x3/`.
+
+  | Metric (daylight 4:3 frames, median unless noted) | Qwen3-VL-2B | Qwen3.5-2B |
+  |---|---:|---:|
+  | TTFT | 1.46 s | 1.66 s |
+  | Total wall | 3.46 s | 3.10 s |
+  | Prompt tokens | 924 | 868 |
+  | Completion tokens | 65 | 45 |
+  | Decode tok/s | 32.2 | 31.0 |
+  | min MemAvailable during run | 3379 MB | 3782 MB |
+  | max llama-server RSS | 3307 MB | 3273 MB |
+  | First-person slips in 16 frame answers / empty / reasoning runs | 0 / 0 / 0 | 0 / 0 / 0 |
+  | `Как меня зовут?` probe (3 runs, speaker Александр) | 1/3 Александр, 2/3 Иван, 1 slip | 1/3 Александр, 2/3 Иван, 0 slips |
+  | `Кто такой конь?` / `Как дела?` / unclear probes | horse wrong, unclear off-topic, 2 slips | exact cast + mood, unclear asks «на русском?» , 0 slips |
+
+  Scene answers: Qwen3-VL-2B is more detailed (fridge, flag, laptop, keyboard, papers) but sometimes calls the man «женщину» (5/8 frames); Qwen3.5-2B is concise but accurate on every frame (sitting at desk, dark T-shirt, phone in hand, laptop, red flag, chair) and has zero first-person slips in probes. **Decision: switched live default to Qwen3.5-2B** (`switch_vlm.sh qwen35` verified; `VLM_REPEAT_PENALTY=1.0`, `thinking = 0`); rollback is `bash scripts/switch_vlm.sh qwen` (`VLM_REPEAT_PENALTY=1.05`). Both models still copy the few-shot «Иван» name in 2/3 name probes (2B ceiling, same for both). Face detection at 640×480: live presence log showed `face too small for match/enroll: width=0.10 (<0.15); greeting only` — greeting fires, wide-FOV distance puts face below the match gate; no thresholds changed and no duplicate rows created.
+
+- `app/llm.py` logs `[llm] thinking leaked: reasoning_content=... chars, content empty` if a template ignores thinking-off (tested, 36/36 in `test_memory.py`).
+
 - **Direct Russian mode (`VLM_DIRECT_RU=1`):** STT `task=transcribe` (language ru) → Russian transcript → VLM with the compact **Голова** persona (`HOST_PERSONA_RU` in `app/memory.py`: third-person self-reference «голова думает», weary talking head, 1–2 Russian sentences) plus `HOST_FEW_SHOT_RU` (4 example exchanges passed as `few_shot` chat messages; `VLM_FEW_SHOT=0` disables for A/B) → Russian answer split into sentences by `StreamingRuPipeline` with an identity translate_fn → WS tokens + Piper TTS; `done` has `ru` and `en: ""`. Memory is recall-gated: `mode=recall` on keywords (`помнишь`, `что было`, `что я говорил`, `вчера`, `кто я`, `remember`, `what did we talk`, `yesterday`), `returning` when `encounter_count>=2`, else `fresh`; `fresh`/`returning` inject only persona + minimal speaker line (no summary/events/facts/look_description), while `recall` injects full memory. Russian context-fact triggers (`мы в …`, `это галерея …`) added. Name regex already supported «меня зовут».
 - **Repeat-loop guard (`VLM_REPEAT_PENALTY`=1.05 for Qwen3-VL):** passed as `repeat_penalty` on VLM chat completions in `app/llm.py` (0 disables); stops Qwen3-VL-2B sentence repetition loops without penalising repeated names. Qwen3.5-2B uses 1.0 via the switch drop-in.
-- **Switch/revert:** `bash scripts/switch_vlm.sh cosmos` stops/disables `qwen3vl-2b`, enables/starts `cosmos-llama`, writes `/etc/systemd/system/golova-audio.service.d/vlm.conf` with `VLM_DIRECT_RU=0` and `VLM_REPEAT_PENALTY=1.05` and restarts `golova-audio`; `bash scripts/switch_vlm.sh qwen` restores Qwen3-VL-2B (`VLM_DIRECT_RU=1`, repeat_penalty 1.05), and `bash scripts/switch_vlm.sh qwen35` switches to the Qwen3.5-2B A/B unit (`VLM_DIRECT_RU=1`, repeat_penalty 1.0). All directions verified live (Qwen3-VL-2B is the default; Cosmos unit unchanged).
+- **Switch/revert:** `bash scripts/switch_vlm.sh cosmos` switches to Cosmos + CT2 sandwich (`VLM_DIRECT_RU=0`, repeat_penalty 1.05); `bash scripts/switch_vlm.sh qwen35` is the current default (Qwen3.5-2B, `VLM_DIRECT_RU=1`, repeat_penalty 1.0); `bash scripts/switch_vlm.sh qwen` switches to Qwen3-VL-2B (`VLM_DIRECT_RU=1`, repeat_penalty 1.05). All directions verified live; Cosmos unit unchanged.
 - **Tests:** `scripts/test_streaming.py` (adds `test_process_utterance_direct_ru`), `scripts/test_presence.py` (adds `test_direct_ru_presence`, `test_direct_ru_follow_up_uses_russian_template`, RU prompt guards).
 
 ## Presence trigger + auto-enrollment (A2 — curious host)
