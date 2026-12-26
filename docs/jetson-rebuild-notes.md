@@ -444,3 +444,9 @@ Quick reference (full copy: `C:\Users\schra\jetson\CONNECTION.md`):
 - Qwen3.5-2B image tokens: 512 vs 384 A/B on the same daylight 4:3 frames: TTFT 1.66→1.33 s, total 3.10→2.54 s, prompt 868→734, completion 45→37, decode 31.0→31.0, min avail 3782→3801 MB, max RSS 3273→3274 MB; scene accuracy stayed good → deploy/qwen35-2b.service now uses @@BT@@--image-min-tokens 384@@BT@@.
 - Face gate at 640×480 4:3: live face ratio 0.095–0.101; consecutive live frames self-cosine 0.83–0.90 (well above 0.42); MATCH_MIN_FACE_WIDTH_RATIO lowered 0.15→0.09 (MIN_FACE_WIDTH_RATIO 0.08 unchanged); after service restart live presence matched existing person #24 met=3, no new row. Existing old rows #20–#25 may not match the current angle; merge if desired.
 - Tests: test_memory 36/36, test_presence 29/29 (new face-width 0.09 enroll test), test_control 19/19.
+
+## Camera color fix (Dec 26 2026)
+
+- Installed Seeed/NVIDIA camera_overrides.isp at /var/nvidia/nvcam/settings/camera_overrides.isp (root:root 664, 89584 bytes; downloaded https://files.seeedstudio.com/Driver/Camera_overrides.tar.gz); no prior override existed. Restarted nvargus-daemon + golova-audio.
+- Live frame stats before → after: mean BGR 109.7/105.6/124.8 → 98.7/102.2/104.3; R-G left/center/right 19.1/9.2/29.0 → -6.5/7.3/5.2; user confirmed colors fine. Reinstall/revert via scripts/install_camera_overrides.sh [--restart] (backs up existing .bak). Residual window-side gradient may be NoIR IR flare; TV-remote test suggested if it persists.
+- Face gate: accepted greet >=0.08 / enroll >=0.09 at 4:3 normal distance (0.095-0.101); wide gap rejected because live self-cosine 0.83-0.90 and live match #24 met=3. Stale unnamed face rows #20-#25 can be cleared with --clear-face/--purge --unnamed --yes (not auto).
