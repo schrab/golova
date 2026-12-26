@@ -32,8 +32,8 @@ LED_STATES = {
 
 # Palette (pre-brightness / pre-gamma; encoder applies brightness + gamma).
 C_OFF = (0, 0, 0)
-C_IDLE = (20, 60, 255)        # blue
-C_CAMERA = (0, 200, 255)      # cyan
+C_IDLE = (255, 200, 120)      # warm yellowish-white amber
+C_CAMERA = (255, 255, 255)    # strobe white on camera access
 C_HEARING = (0, 255, 80)      # green
 C_TRANSCRIBING = (255, 140, 0)  # amber
 C_THINKING = (140, 60, 255)   # violet
@@ -159,15 +159,19 @@ def render(state: str, t: float, level: float, count: int):
         return [C_OFF] * count
 
     if state == "IDLE":
-        # Slow 3 s breathing, 15% .. 100%.
-        phase = 0.5 - 0.5 * math.cos(2.0 * math.pi * t / 3.0)
-        scale = 0.15 + 0.85 * phase
-        return [_scale_color(C_IDLE, scale)] * count
+        # Warm amber breathing with independent per-pixel frequency (1.3 + 0.37*i rad/s).
+        out = []
+        for i in range(count):
+            omega = 1.3 + 0.37 * i
+            phase = 0.5 - 0.5 * math.cos(omega * t + i * 1.7)
+            scale = 0.15 + 0.85 * phase
+            out.append(_scale_color(C_IDLE, scale))
+        return out
 
     if state == "CAMERA_READ":
-        # Full-ring cyan pulse: 100% at t=0, decays over 0.25 s.
-        scale = max(0.0, 1.0 - t / 0.25)
-        return [_scale_color(C_CAMERA, scale)] * count
+        # Strobe 100% white while reading the camera: 10 Hz (50 ms on / 50 ms off).
+        on = (t % 0.1) < 0.05
+        return [_scale_color(C_CAMERA, 1.0 if on else 0.0)] * count
 
     if state == "HEARING":
         # Per-pixel level-reactive green with slight +-5% breathing.

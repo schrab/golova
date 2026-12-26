@@ -259,6 +259,25 @@ def test_camera_pulse_wiring_presence_trigger(tmp):
         env["mem"].close()
 
 
+def test_idle_warm_independent_breathing(_tmp=None):
+    frame = render("IDLE", 0.37, 0.5, 8)
+    assert len(frame) == 8
+    for r, g, b in frame:
+        assert r >= g >= b and r > 0, (r, g, b)  # warm yellowish-white amber
+    assert len(set(frame)) > 1, frame  # pixels breathe independently (not in sync)
+    frame2 = render("IDLE", 1.23, 0.5, 8)
+    assert len(set(frame2)) > 1 and frame2 != frame
+
+
+def test_camera_read_strobe_white(_tmp=None):
+    white = [(255, 255, 255)] * 8
+    black = [(0, 0, 0)] * 8
+    assert render("CAMERA_READ", 0.0, 0.5, 8) == white
+    assert render("CAMERA_READ", 0.075, 0.5, 8) == black
+    assert render("CAMERA_READ", 0.12, 0.5, 8) == white
+    assert render("CAMERA_READ", 0.175, 0.5, 8) == black
+
+
 def main():
     tests = [
         ("encode_zero_byte", test_encode_zero_byte),
@@ -274,6 +293,8 @@ def main():
         ("state_machine_hook", test_state_machine_hook),
         ("audio_level_clamped", test_audio_level_clamped),
         ("camera_pulse_wiring_presence_trigger", test_camera_pulse_wiring_presence_trigger),
+        ("idle_warm_independent_breathing", test_idle_warm_independent_breathing),
+        ("camera_read_strobe_white", test_camera_read_strobe_white),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_leds_test_") as tmp:
