@@ -21,6 +21,7 @@ RESET_BYTES = 20  # >= 50 us low at 2.4 MHz (20 zero bytes = 160 SPI bits)
 
 LED_STATES = {
     "OFF",
+    "BOOT",
     "IDLE",
     "CAMERA_READ",
     "HEARING",
@@ -28,7 +29,11 @@ LED_STATES = {
     "THINKING",
     "SPEAKING",
     "ERROR",
+    "SHUTDOWN",
 }
+
+BOOT_LED_INTERVAL_SECS = 1.0
+SHUTDOWN_FADE_SECS = 2.0
 
 # Palette (pre-brightness / pre-gamma; encoder applies brightness + gamma).
 C_OFF = (0, 0, 0)
@@ -39,6 +44,8 @@ C_TRANSCRIBING = (255, 140, 0)  # amber
 C_THINKING = (140, 60, 255)   # violet
 C_SPEAKING = (0, 200, 200)    # teal
 C_ERROR = (255, 0, 0)         # red
+C_BOOT = (0, 255, 0)          # green boot fill
+C_SHUTDOWN = (255, 200, 120)  # warm amber shutdown fade
 
 _COLOR_ORDERS = ("RGB", "RBG", "GRB", "GBR", "BRG", "BGR")
 
@@ -157,6 +164,16 @@ def render(state: str, t: float, level: float, count: int):
 
     if state == "OFF":
         return [C_OFF] * count
+
+    if state == "BOOT":
+        # Fill the ring green one LED per second: 1 lit at t=0, all lit after count-1 s.
+        lit = 0 if t < 0 else min(count, int(t // BOOT_LED_INTERVAL_SECS) + 1)
+        return [_scale_color(C_BOOT, 1.0 if i < lit else 0.0) for i in range(count)]
+
+    if state == "SHUTDOWN":
+        # Warm amber fade out over 2 s while the service stops.
+        scale = max(0.0, 1.0 - t / SHUTDOWN_FADE_SECS)
+        return [_scale_color(C_SHUTDOWN, scale)] * count
 
     if state == "IDLE":
         # Warm amber breathing with independent per-pixel frequency (1.3 + 0.37*i rad/s).
@@ -325,6 +342,7 @@ class StatusLed(threading.Thread):
         self._override_until = 0.0
         self._stop_event = threading.Event()
         self._t0 = time.monotonic()
+        self._state_started = self._t0
         self._show_failed = False
 
     @property
@@ -333,7 +351,9 @@ class StatusLed(threading.Thread):
 
     def set_state(self, state: str) -> None:
         if state in LED_STATES:
-            self._state = state
+            if state != self._state:
+                self._state = state
+                self._state_started = time.monotonic()
 
     def set_audio_level(self, rms: float) -> None:
         try:
@@ -370,8 +390,11 @@ class StatusLed(threading.Thread):
             state = self._override_state
             t = now - self._override_started
         else:
+            if self._state == "BOOT" and (now - self._state_started) >= self.count * BOOT_LED_INTERVAL_SECS:
+                self._state = "IDLE"
+                self._state_started = now
             state = self._state
-            t = now - self._t0
+            t = now - self._state_started
         return render(state, t, self._level_smoothed, self.count)
 
     def run(self) -> None:
@@ -406,6 +429,18 @@ class StatusLed(threading.Thread):
                 self._spi.close()
             except Exception:
                 pass
+
+    def show_shutdown_and_stop(self, duration: float = SHUTDOWN_FADE_SECS) -> None:
+        """Play the shutdown fade for duration seconds, then turn OFF and stop."""
+        self._override_state = None
+        self._state = "SHUTDOWN"
+        self._state_started = time.monotonic()
+        if self.is_alive() and threading.current_thread() is not self:
+            deadline = self._state_started + max(0.0, float(duration))
+            while self.is_alive() and time.monotonic() < deadline:
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        self.set_state("OFF")
+        self.stop()
 
     def stop(self) -> None:
         self._state = "OFF"

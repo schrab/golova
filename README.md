@@ -589,7 +589,9 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
 |---|---|---|
 | OFF | (0,0,0) | all black |
 | IDLE | warm yellowish-white amber (255,200,120) | per-pixel breathing with **independent frequency** `omega = 1.3 + 0.37*i` rad/s (periods ~4.8 s to ~1.6 s for 8 LEDs), 15%..100%; pixels no longer breathe in sync |
+| BOOT | green (0,255,0) | fills the ring one LED per second (1 lit at t=0, all N lit after N-1 s; 8 s for 8 LEDs), then auto-switches to IDLE |
 | CAMERA_READ | white (255,255,255) | **strobe 100% white** while reading the camera: 10 Hz (50 ms on / 50 ms off) for the 0.25 s pulse overlay |
+| SHUTDOWN | warm amber (255,200,120) | 2 s fade-out on SIGTERM/SIGINT/stop, then OFF + SPI close (ring never stays randomly lit on poweroff) |
 | HEARING | green (0,255,80) | per-pixel brightness follows smoothed audio level, ±5% per-pixel breathing |
 | TRANSCRIBING | amber (255,140,0) | comet: 1 bright pixel + 2-pixel tail (0.55^k), 1 rev / 1.2 s |
 | THINKING | violet (140,60,255) | comet 1 rev / 0.9 s + ±20% breathing |
@@ -612,14 +614,15 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
 
 **Power safety:** `LED_BRIGHTNESS` default **0.25** gives ~25% average full-white draw (~120 mA avg, ~200 mA peak for 8 LEDs); MAX98357A peaks ~1 A at loud volume, so the combined 5 V rail stays within budget. Do not exceed 0.35 in production without measuring the rail; amp gain is unchanged. If adding a second ring or exceeding 0.5 brightness, add a bulk 1000 µF cap and consider a separate 5 V supply for the ring.
 
+- **Boot audio (Dec 26 2026):** clicks/crackles at boot came from PipeWire/AEC graph transients while the APE I2S2 route and fresh echo-cancel module were configured (MAX98357A gain pin is unconnected → fixed 9 dB default gain, so startup transients are audible). The launcher now mutes the physical `platform-sound` sink first, presets `clock.force-quantum=480` before `setup_i2s_audio.sh`/AEC module load, runs routing/volume/AEC setup while muted, then unmutes once (raw + echo-cancel sink) and synchronously plays the prerecorded `assets/boot_golova.wav` ("Голова включается.", Piper `ru_RU-dmitri-medium`, 1.32 s, 58 KB) through `TTS_SINK` before `exec python3` — Piper TTS is not loaded yet and VAD is not running, so the boot jingle cannot self-barge-in. New env: `ENABLE_BOOT_SOUND` (default 1; 0 = silent), `BOOT_SOUND_FILE` (default `$PWD/assets/boot_golova.wav`), `BOOT_SOUND_VOLUME` (linear 0..65536, default 32768 = 50%). Regenerate with `python3 scripts/generate_boot_wav.py`; WAV tracked via `!assets/boot_golova.wav` in `.gitignore`. Boot log lines: `[audio] boot mute on ...`, `[aec] PipeWire clock.force-quantum=480 preset before I2S/AEC setup`, `[boot] playing .../assets/boot_golova.wav on echo-cancel-sink (volume 32768/65536)`, then Python logs `[leds] status ring ready (boot fill)`.
 **Pipeline wiring (Commit 2, Dec 26 2026):**
 
 - `run_web_vision_chat_audio.py` creates `StatusLed` when `ENABLE_STATUS_LEDS != 0` (bus/dev/count/brightness/fps/color_order/gamma from `LED_*` env), calls `start()` + `set_state("IDLE")` and logs `[leds] status ring ready`; missing spidev/device logs `[leds] disabled: ...` once and continues with `leds=None`. `PipelineStateMachine(on_change=...)` maps IDLE/LISTENING_UTTERANCE/STT/THINKING/SPEAKING -> IDLE/HEARING/TRANSCRIBING/THINKING/SPEAKING; barge-in transitions (THINKING/SPEAKING -> LISTENING_UTTERANCE) turn the ring green HEARING immediately.
 - `vad_loop(..., leds=leds)` computes per-chunk RMS and, while the LED state is HEARING, stores `set_audio_level(min(1.0, rms * LED_LEVEL_SCALE))` (default scale 40; atomic float store, no lock, render thread smooths 0.7*old + 0.3*new).
 - `process_utterance(..., leds=leds)` pulses cyan (`pulse_camera(0.25)`) on the VLM frame grab (`capture_one_frame`) and flashes red (`flash_error(1.0)`) on STT error/empty transcript and on the VLM done-error path. No pulse on routine UI frame broadcasts.
 - `PresenceLoop(leds=leds)` pulses cyan before greeting/follow-up VLM calls; presence speech sets THINKING -> SPEAKING -> IDLE only while the turn FSM is IDLE (a user barge-in HEARING state is not overwritten).
-- Shutdown sets OFF and stops/closes the LED thread. `ENABLE_STATUS_LEDS=0` never opens SPI (ring stays dark, no LED thread/log noise); output failures in `spi.show()` log once and disable output without killing the service.
-- `scripts/test_leds.py` now 15/15 tests (adds PresenceLoop camera-pulse/THINKING-SPEAKING-IDLE wiring; state-machine hook incl. barge-in; audio-level clamp/smoothing; warm independent-frequency IDLE breathing; 100% white CAMERA_READ strobe). Live hardware checks: `/dev/spidev0.0` opens at 2.4 MHz, `scripts/led_test.py --pattern rainbow --seconds 2` and `--state IDLE` exit 0; camera+I2S2 overlays intact; DIN direct 3.3 V without level shifter per user wiring.
+- **Boot/shutdown LED animations:** the LED thread is initialized near the start of `main()` and set to BOOT; BOOT fills the ring green one LED per second (1 s interval) and auto-transitions to IDLE amber. SIGTERM/SIGINT now raise `SystemExit` out of the main loop so the `finally` block runs `leds.show_shutdown_and_stop()` — a 2 s warm-amber fade before OFF + SPI close — preventing the ring from staying randomly lit on Jetson poweroff/restart. `ENABLE_STATUS_LEDS=0` never opens SPI (ring stays dark, no LED thread/log noise); output failures in `spi.show()` log once and disable output without killing the service.
+- `scripts/test_leds.py` now 17/17 tests (adds PresenceLoop camera-pulse/THINKING-SPEAKING-IDLE wiring; state-machine hook incl. barge-in; audio-level clamp/smoothing; warm independent-frequency IDLE breathing; 100% white CAMERA_READ strobe; green BOOT fill + auto-IDLE; SHUTDOWN fade/close). Live hardware checks: `/dev/spidev0.0` opens at 2.4 MHz, `scripts/led_test.py --pattern rainbow --seconds 2` and `--state IDLE` exit 0; camera+I2S2 overlays intact; DIN direct 3.3 V without level shifter per user wiring.
 
 **Standalone hardware test (`scripts/led_test.py`, no bot pipeline):**
 
@@ -631,7 +634,7 @@ python3 scripts/led_test.py --state THINKING --seconds 3
 python3 scripts/led_test.py --brightness 0.5 --state SPEAKING
 ```
 
-`scripts/test_leds.py` covers exact SPI bit encoding (0x00/0xFF/red GRB pixel), reset pulse, brightness/gamma clamp, every state's render shape/bounds, warm independent-frequency IDLE breathing, 100% white CAMERA_READ strobe, HEARING level monotonicity, CAMERA_READ/ERROR transient overlays, missing-spidev fallback, PipelineStateMachine hook ordering (incl. barge-in), and audio-level clamping/smoothing.
+`scripts/test_leds.py` covers exact SPI bit encoding (0x00/0xFF/red GRB pixel), reset pulse, brightness/gamma clamp, every state's render shape/bounds, warm independent-frequency IDLE breathing, 100% white CAMERA_READ strobe, green BOOT fill/auto-IDLE, SHUTDOWN fade/stop, HEARING level monotonicity, CAMERA_READ/ERROR transient overlays, missing-spidev fallback, PipelineStateMachine hook ordering (incl. barge-in), and audio-level clamping/smoothing.
 
 ## Memory (Phase A1/A2)
 

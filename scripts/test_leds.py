@@ -278,6 +278,39 @@ def test_camera_read_strobe_white(_tmp=None):
     assert render("CAMERA_READ", 0.175, 0.5, 8) == black
 
 
+def test_boot_fill_green_and_auto_idle(_tmp=None):
+    green = (0, 255, 0)
+    black = (0, 0, 0)
+    f0 = render("BOOT", 0.0, 0.0, 8)
+    assert f0[0] == green and f0[1:] == [black] * 7, f0
+    f1 = render("BOOT", 1.0, 0.0, 8)
+    assert f1[:2] == [green, green] and f1[2:] == [black] * 6, f1
+    f79 = render("BOOT", 7.9, 0.0, 8)
+    assert f79 == [green] * 8, f79
+    with fake_spidev():
+        led = StatusLed(0, 0, 8)
+        led.set_state("BOOT")
+        led._state_started = time.monotonic() - 8.01
+        frame = led._render_now(time.monotonic())
+        assert led.state == "IDLE"
+        assert frame != [green] * 8
+        led.stop()
+
+
+def test_shutdown_fade(_tmp=None):
+    full = render("SHUTDOWN", 0.0, 0.0, 8)
+    assert full == [(255, 200, 120)] * 8, full
+    mid = render("SHUTDOWN", 1.0, 0.0, 8)
+    assert 0 < mid[0][0] < 255 and len(set(mid)) == 1, mid
+    assert render("SHUTDOWN", 2.0, 0.0, 8) == [(0, 0, 0)] * 8
+    assert render("SHUTDOWN", 3.0, 0.0, 8) == [(0, 0, 0)] * 8
+    with fake_spidev():
+        led = StatusLed(0, 0, 8)
+        led.show_shutdown_and_stop(0.05)
+        assert led.state == "OFF"
+        assert FakeSpiDev.instances[-1].closed is True
+
+
 def main():
     tests = [
         ("encode_zero_byte", test_encode_zero_byte),
@@ -295,6 +328,8 @@ def main():
         ("camera_pulse_wiring_presence_trigger", test_camera_pulse_wiring_presence_trigger),
         ("idle_warm_independent_breathing", test_idle_warm_independent_breathing),
         ("camera_read_strobe_white", test_camera_read_strobe_white),
+        ("boot_fill_green_and_auto_idle", test_boot_fill_green_and_auto_idle),
+        ("shutdown_fade", test_shutdown_fade),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_leds_test_") as tmp:

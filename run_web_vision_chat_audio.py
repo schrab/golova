@@ -46,6 +46,7 @@ Environment variables:
 import argparse
 import os
 import queue
+import signal
 import sys
 import threading
 import subprocess
@@ -962,6 +963,53 @@ def main():
                     help="faster-whisper model id (overrides STT_MODEL)")
     args = ap.parse_args()
 
+    # ── Shutdown signals + optional WS2812B status LED ring (SPI) ──
+    # Start the LED boot animation as early as possible (after the launcher's
+    # early boot mute/boot WAV) so the green circle fills while STT/TTS load.
+    stop_requested = threading.Event()
+
+    def _handle_stop_signal(signum, frame):
+        if not stop_requested.is_set():
+            stop_requested.set()
+            print(f"[shutdown] signal {signum} received; stopping...", flush=True)
+            raise SystemExit(0)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _handle_stop_signal)
+        except Exception:
+            pass
+
+    leds = None
+    if os.getenv("ENABLE_STATUS_LEDS", "1").strip() != "0":
+        try:
+            leds = StatusLed(
+                bus=int(os.getenv("LED_SPI_BUS", "0")),
+                dev=int(os.getenv("LED_SPI_DEV", "0")),
+                count=int(os.getenv("LED_COUNT", "8")),
+                brightness=float(os.getenv("LED_BRIGHTNESS", "0.25")),
+                fps=int(os.getenv("LED_FPS", "50")),
+                color_order=os.getenv("LED_COLOR_ORDER", "GRB"),
+                gamma=float(os.getenv("LED_GAMMA", "2.2")),
+            )
+            leds.start()
+            leds.set_state("BOOT")
+            print("[leds] status ring ready (boot fill)", flush=True)
+        except LedsUnavailable as e:
+            print(f"[leds] disabled: {e}", flush=True)
+            leds = None
+        except Exception as e:
+            print(f"[leds] disabled: {e}", flush=True)
+            leds = None
+
+    def _on_state_change(old_state, new_state):
+        if leds is None:
+            return
+        try:
+            leds.set_state(led_state_for_pipeline_state(new_state))
+        except Exception:
+            pass
+
     # Runtime UI settings (precedence: runtime_settings.json -> env -> defaults)
     runtime_settings = RuntimeSettings()
     active_vlm = detect_active_vlm_profile()
@@ -1079,37 +1127,6 @@ def main():
         f"[vlm] mode={'direct_ru' if direct_ru else ('sandwich_ru' if ru_mode else 'en')} model={llm.model}",
         flush=True,
     )
-
-    # ── Optional WS2812B status LED ring (SPI) ─────────────────
-    leds = None
-    if os.getenv("ENABLE_STATUS_LEDS", "1").strip() != "0":
-        try:
-            leds = StatusLed(
-                bus=int(os.getenv("LED_SPI_BUS", "0")),
-                dev=int(os.getenv("LED_SPI_DEV", "0")),
-                count=int(os.getenv("LED_COUNT", "8")),
-                brightness=float(os.getenv("LED_BRIGHTNESS", "0.25")),
-                fps=int(os.getenv("LED_FPS", "50")),
-                color_order=os.getenv("LED_COLOR_ORDER", "GRB"),
-                gamma=float(os.getenv("LED_GAMMA", "2.2")),
-            )
-            leds.start()
-            leds.set_state("IDLE")
-            print("[leds] status ring ready", flush=True)
-        except LedsUnavailable as e:
-            print(f"[leds] disabled: {e}", flush=True)
-            leds = None
-        except Exception as e:
-            print(f"[leds] disabled: {e}", flush=True)
-            leds = None
-
-    def _on_state_change(old_state, new_state):
-        if leds is None:
-            return
-        try:
-            leds.set_state(led_state_for_pipeline_state(new_state))
-        except Exception:
-            pass
 
     pipeline_busy = threading.Event()
     state_machine = PipelineStateMachine(pipeline_busy=pipeline_busy, on_change=_on_state_change)
@@ -1383,7 +1400,7 @@ def main():
     vad_thread = threading.Thread(target=_vad_worker, daemon=True, name="vad-worker")
     vad_thread.start()
     try:
-        while vad_thread.is_alive() or not segment_q.empty():
+        while (not stop_requested.is_set()) and (vad_thread.is_alive() or not segment_q.empty()):
             try:
                 segment = segment_q.get(timeout=0.2)
             except queue.Empty:
@@ -1437,8 +1454,7 @@ def main():
         state_machine.transition(PipelineState.IDLE, force=True)
         if leds is not None:
             try:
-                leds.set_state("OFF")
-                leds.stop()
+                leds.show_shutdown_and_stop()
             except Exception:
                 pass
         mic.stop()

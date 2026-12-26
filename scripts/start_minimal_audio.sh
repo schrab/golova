@@ -85,9 +85,37 @@ export LED_FPS="${LED_FPS:-50}"
 export LED_COLOR_ORDER="${LED_COLOR_ORDER:-GRB}"
 export LED_GAMMA="${LED_GAMMA:-2.2}"
 export LED_LEVEL_SCALE="${LED_LEVEL_SCALE:-40}"
+# Boot sound: prerecorded WAV played after audio setup/unmute and before Piper TTS loads.
+# BOOT_SOUND_VOLUME is linear 0..65536 (32768 = 50%, gentle; MAX98357A gain pin is
+# unconnected -> fixed 9 dB default gain).
+export ENABLE_BOOT_SOUND="${ENABLE_BOOT_SOUND:-1}"
+export BOOT_SOUND_FILE="${BOOT_SOUND_FILE:-$PWD/assets/boot_golova.wav}"
+export BOOT_SOUND_VOLUME="${BOOT_SOUND_VOLUME:-32768}"
 export FACE_MATCH_THRESHOLD="${FACE_MATCH_THRESHOLD:-0.42}"
 export VOICE_MATCH_THRESHOLD="${VOICE_MATCH_THRESHOLD:-0.55}"
 export VOICE_ENROLL_MIN_DURATION="${VOICE_ENROLL_MIN_DURATION:-1.5}"
+# ── Boot quiet: mute physical sink + preset 480-sample graph BEFORE APE/I2S/AEC setup ──
+# Clicks/crackles at boot came from PipeWire/echo-cancel graph transients while the
+# APE I2S2 route and fresh AEC module were being configured. Keep the sink digitally
+# muted until everything is settled, then unmute once and play the prerecorded boot WAV.
+BOOT_SINK=""
+BOOT_MUTED=0
+if command -v pactl >/dev/null 2>&1; then
+  BOOT_SINK="$(pactl list short sinks 2>/dev/null | awk -F'\t' '$2 ~ /^alsa_output\.platform-sound/ {print $2; exit}')"
+  if [ -n "$BOOT_SINK" ] && pactl set-sink-mute "$BOOT_SINK" 1 >/dev/null 2>&1; then
+    BOOT_MUTED=1
+    echo "[audio] boot mute on $BOOT_SINK"
+  fi
+fi
+AEC_QUANTUM="${AEC_QUANTUM:-480}"
+if [ "${AEC_ENABLED}" = "1" ] && [ -n "$AEC_QUANTUM" ] && [ "$AEC_QUANTUM" != "0" ] && command -v pw-metadata >/dev/null 2>&1; then
+  if pw-metadata -n settings 0 clock.force-quantum "$AEC_QUANTUM" >/dev/null 2>&1; then
+    echo "[aec] PipeWire clock.force-quantum=$AEC_QUANTUM preset before I2S/AEC setup"
+  else
+    echo "[aec] warning: could not set PipeWire clock.force-quantum=$AEC_QUANTUM"
+  fi
+fi
+
 # I2S2 audio (MAX98357A mono DAC / INMP441 mic): setup_i2s_audio.sh applies the APE route at start.
 # I2S_AUDIO=0 disables automatic setup; i2s_mic is preferred automatically when present.
 export I2S_AUDIO="${I2S_AUDIO:-1}"
@@ -213,22 +241,9 @@ if [ "${AEC_ENABLED}" = "1" ] && [ "$AEC_ACTIVE" = "1" ]; then
   AEC_SINK="$(pa_sinks | grep -m1 '^echo-cancel-sink$' || true)"
   export TTS_SINK="${AEC_SINK:-$RAW_SINK}"
   echo "[aec] route: MIC_SOURCE=$MIC_SOURCE (capture) + TTS_SINK=$TTS_SINK (playback via module, ~40 dB echo cancel)"
-  # PipeWire echo-cancel playback is clean at a 480-sample (10 ms) quantum.
-  # Forcing 512 (10.67 ms) or 1024 makes the module's internal 480-sample
-  # capture path glitch against the graph quantum: a 440 Hz monitor capture
-  # showed 2nd harmonic -9 dB and hundreds of phase jumps at 512 vs -125 dB
-  # and 0 jumps at 480. Keep 480 for the session (env AEC_QUANTUM=0 disables).
-  # The ALSA I2S period must match: setup_i2s_audio.sh installs the WirePlumber
-  # drop-in pinning api.alsa.period-size=480 (with 512 spa.alsa logs a follower
-  # resync every ~2 s = audible crackles independent of volume).
-  AEC_QUANTUM="${AEC_QUANTUM:-480}"
-  if [ -n "$AEC_QUANTUM" ] && [ "$AEC_QUANTUM" != "0" ] && command -v pw-metadata >/dev/null 2>&1; then
-    if pw-metadata -n settings 0 clock.force-quantum "$AEC_QUANTUM" >/dev/null 2>&1; then
-      echo "[aec] PipeWire clock.force-quantum=$AEC_QUANTUM (clean echo-cancel playback; 480 = 10 ms)"
-    else
-      echo "[aec] warning: could not set PipeWire clock.force-quantum=$AEC_QUANTUM"
-    fi
-  fi
+  # clock.force-quantum=$AEC_QUANTUM was already preset at the top of the launcher
+  # before I2S/AEC setup (480 = 10 ms; 512/1024 glitch echo-cancel playback; the
+  # WirePlumber drop-in pins ALSA api.alsa.period-size=480 to match).
 elif [ "${AEC_ENABLED}" = "1" ]; then
   # AEC fallback config is on disk for the next PipeWire start; capture stays on raw I2S now.
   export MIC_SOURCE="${RAW_SOURCE:-${MIC_SOURCE:-}}"
@@ -275,5 +290,37 @@ if [ -n "${TTS_SINK:-}" ] && [ -n "${RAW_SINK:-}" ] && [ "${TTS_SINK}" != "${RAW
   echo "[aec] WARNING: TTS_SINK=${TTS_SINK} is neither echo-cancel-sink nor the I2S sink_master=${RAW_SINK}"
 fi
 echo "[audio-env] MIC_GAIN=${MIC_GAIN} AEC_ENABLED=${AEC_ENABLED} MIC_SOURCE=${MIC_SOURCE:-<auto>} TTS_SINK=${TTS_SINK:-<default>} ENABLE_THINKING_FILLER=${ENABLE_THINKING_FILLER} THINKING_FILLER_VOLUME=${THINKING_FILLER_VOLUME} BARGE_IN_ENABLED=${BARGE_IN_ENABLED}"
+
+# ── Unmute + prerecorded boot sound (TTS/Piper not loaded yet) ─────────────
+# Everything above ran muted (digital sink mute), so routing/quantum/AEC setup is
+# silent. Unmute once, play the short boot WAV synchronously, then exec Python:
+# VAD is not running yet, so the boot jingle cannot be self-heard or barge in.
+sleep 0.25
+if command -v pactl >/dev/null 2>&1; then
+  if [ -n "${BOOT_SINK:-}" ]; then
+    pactl set-sink-mute "$BOOT_SINK" 0 >/dev/null 2>&1 || true
+  fi
+  EC_SINK="$(pactl list short sinks 2>/dev/null | awk -F'\t' '$2 == "echo-cancel-sink" {print $2; exit}')"
+  if [ -n "$EC_SINK" ]; then
+    pactl set-sink-mute "$EC_SINK" 0 >/dev/null 2>&1 || true
+  fi
+fi
+if [ "${ENABLE_BOOT_SOUND}" = "1" ]; then
+  if [ -f "${BOOT_SOUND_FILE}" ] && command -v paplay >/dev/null 2>&1; then
+    BOOT_PLAY_SINK="${TTS_SINK:-${RAW_SINK:-${BOOT_SINK:-}}}"
+    if [ -n "$BOOT_PLAY_SINK" ]; then
+      echo "[boot] playing ${BOOT_SOUND_FILE} on ${BOOT_PLAY_SINK} (volume ${BOOT_SOUND_VOLUME}/65536)"
+      if ! paplay --device="${BOOT_PLAY_SINK}" --volume="${BOOT_SOUND_VOLUME}" "${BOOT_SOUND_FILE}" >/dev/null 2>&1; then
+        echo "[boot] boot sound failed on ${BOOT_PLAY_SINK}"
+        if [ -n "${RAW_SINK:-}" ] && [ "${BOOT_PLAY_SINK}" != "${RAW_SINK}" ]; then
+          paplay --device="${RAW_SINK}" --volume="${BOOT_SOUND_VOLUME}" "${BOOT_SOUND_FILE}" >/dev/null 2>&1 || echo "[boot] boot sound failed on ${RAW_SINK}"
+        fi
+      fi
+      sleep 0.2
+    fi
+  else
+    echo "[boot] boot sound skipped (missing ${BOOT_SOUND_FILE} or paplay)"
+  fi
+fi
 
 exec python3 run_web_vision_chat_audio.py --port 8092 "$@"

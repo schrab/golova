@@ -18,6 +18,7 @@ voices/*.onnx
 
 # Runtime artifacts
 *.wav
+!assets/boot_golova.wav
 *.log
 *.tmp
 tmp/
