@@ -44,7 +44,7 @@ import cv2
 import numpy as np
 
 from app.memory import HOST_FEW_SHOT_RU, HOST_PERSONA_RU, facts_enabled, few_shot_enabled
-from app.prompts import get_prompt_pack
+from app.prompts import available_packs_dir, get_prompt_pack, load_prompt_pack
 from app.pipeline import PipelineState, audio_debug
 from app.recognition import FACE_MATCH_THRESHOLD, MATCH_MIN_FACE_WIDTH_RATIO
 from app.translate import tr_en2ru_safe
@@ -71,14 +71,10 @@ SILENT_TIMEOUT_SECS = _env_float("SILENT_TIMEOUT_SECS", 12.0)
 MAX_FOLLOW_UPS = _env_int("MAX_FOLLOW_UPS", 1)
 PRESENCE_CONVERSATION_HOLD_SECS = _env_float("PRESENCE_CONVERSATION_HOLD_SECS", 20.0)
 
-# Host persona (<=80 estimated tokens / 320 chars). No location/exhibition
-# wording: context comes only from conversation/facts. Guarded by tests.
-HOST_PERSONA = (
-    "You are a curious talking head. Keep comments friendly and appropriate — avoid "
-    "remarks about bodies or appearance. Notice concrete details and comment lightly. "
-    "Ask short questions about them or what you see. If unsure where or why, ask "
-    "casually. 1-2 short English sentences, no markdown. Pick up naturally if met before."
-)
+# English host persona for ASSISTANT_LANG=en / sandwich mode. Externalized in
+# prompts/golova_en.json (<=80 estimated tokens / 320 chars; no location wording).
+_EN_PACK = load_prompt_pack(available_packs_dir() / "golova_en.json")
+HOST_PERSONA = _EN_PACK.persona
 
 # One of these is chosen per new-person greeting (user prompt, not system persona).
 GREETING_VARIANTS = [

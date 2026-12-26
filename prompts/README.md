@@ -10,6 +10,8 @@ section ordering, token budgets) stays in `app/memory.py` and `app/presence.py`.
 - `golova.json` — default Голова persona (Option A), equivalent to the previous
   module constants in `app/memory.py` and `app/presence.py`.
 - `golova_plain.json` — plain Russian assistant with no character (A/B control).
+- `golova_en.json` — English talking-head persona for `ASSISTANT_LANG=en` / `VLM_DIRECT_RU=0` (sandwich) mode; `app/presence.py` binds `HOST_PERSONA` from it at import.
+- `golova_en.json` — English talking-head persona for `ASSISTANT_LANG=en` / `VLM_DIRECT_RU=0` (sandwich) mode; `app/presence.py` binds `HOST_PERSONA` from it at import.
 - `README.md` — this schema and workflow.
 
 Active pack resolution (first match wins):
@@ -35,7 +37,7 @@ pack (the loader logs `[prompts] invalid pack: ...` and uses the minimal fallbac
 | `name` | str | Pack id (matches file stem, e.g. `golova` / `golova_plain`) |
 | `language` | str | Prompt language tag (`ru`) |
 | `description` | str | Shown in the UI Persona dropdown |
-| `persona` | str | System persona (clamped to `PERSONA_MAX_TOKENS=120` tokens / 480 chars; longer logs a warning) |
+| `persona` | str | System persona (hard-clamped to `PERSONA_MAX_TOKENS=140` tokens / 560 chars; loader warns above the soft limit `PERSONA_WARN_TOKENS=130` tokens / 520 chars, i.e. 10 tokens before the clamp; current golova persona is 110 tokens) |
 | `few_shot` | list | Flat `[{"role":"user"|"assistant","content":"..."}]`; starts with user |
 | `speaker` | object | Speaker templates: `known_named`, `known_unnamed`, `unknown`, `name_ask_hint`, `returning_with_look`, `returning_unnamed_with_look` |
 | `memory_labels` | object | `today`, `today_empty`, `yesterday`, `recall_events`, `recall_event_line`, `recall_separator`, `facts`, `speaker_prefix`, `time_format`, `time_format_short` |
@@ -55,7 +57,7 @@ Template placeholders (validated at load time; formatted at use time, not at loa
 - `summary.user_template`: `{previous}`, `{events}`
 - `summary.event_line`: `{time}`, `{speaker}`, `{q}`, `{a}`
 
-Regex compilation (cached on the pack at load time; never compiled per turn):
+Regex compilation is validated during pack loading (bad patterns in `patterns_*` or `trigger_patterns_*` make the pack invalid → `[prompts] invalid pack: ...` warning and built-in minimal fallback, never a crash on the first extraction call); compiled patterns are cached on the pack (never compiled per turn):
 
 - `name_extraction.patterns_en` — compiled without extra flags (put inline `(?i:...)` only where intended; names require uppercase first letter).
 - `name_extraction.patterns_ru` — compiled case-insensitive.

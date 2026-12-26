@@ -28,7 +28,8 @@ from typing import Any, Optional
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PACK_REL = "prompts/golova.json"
 SCHEMA_VERSION = 1
-PERSONA_MAX_TOKENS = 120
+PERSONA_MAX_TOKENS = 140
+PERSONA_WARN_TOKENS = 130  # soft warning threshold: 10 tokens of grace before the clamp
 CHARS_PER_TOKEN = 4
 
 _TOP_KEYS = frozenset({
@@ -403,10 +404,11 @@ def load_prompt_pack(path: Any) -> PromptPack:
     except Exception as exc:
         print(f"[prompts] invalid pack: {p}: {exc}; using built-in minimal pack", flush=True)
         return _minimal_pack(p)
-    if len(pack.persona) > PERSONA_MAX_TOKENS * CHARS_PER_TOKEN:
+    if len(pack.persona) > PERSONA_WARN_TOKENS * CHARS_PER_TOKEN:
         print(
             f"[prompts] warning: pack {pack.name} persona is {len(pack.persona)} chars "
-            f"> PERSONA_MAX_TOKENS*4={PERSONA_MAX_TOKENS * CHARS_PER_TOKEN}; downstream code will clamp",
+            f"> soft limit {PERSONA_WARN_TOKENS * CHARS_PER_TOKEN} ({PERSONA_WARN_TOKENS} tokens); "
+            f"hard clamp is PERSONA_MAX_TOKENS={PERSONA_MAX_TOKENS} tokens ({PERSONA_MAX_TOKENS * CHARS_PER_TOKEN} chars)",
             flush=True,
         )
     print(

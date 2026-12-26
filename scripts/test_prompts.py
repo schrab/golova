@@ -160,12 +160,40 @@ def test_pack_missing_key_falls_back(tmp):
 
 def test_pack_persona_over_budget_warns(tmp):
     data = _default_data()
+    # Soft warning threshold is 130 tokens (520 chars): 130 tokens does NOT warn.
+    data["persona"] = "x" * (130 * CHARS_PER_TOKEN)
+    p = _write_pack(tmp, data, "at_soft.json")
+    pack, log = _capture_load(p)
+    assert pack.name == "golova"
+    assert "warning" not in log.lower(), log
+    # 131 tokens warns, but still loads (hard clamp is PERSONA_MAX_TOKENS=140).
+    data["persona"] = "x" * (131 * CHARS_PER_TOKEN)
+    p = _write_pack(tmp, data, "soft_plus.json")
+    pack, log = _capture_load(p)
+    assert pack.name == "golova"
+    assert "warning" in log.lower() and "persona" in log.lower(), log
+    # Well past the hard clamp still warns and loads (downstream clamps at 140).
     data["persona"] = "я" * (PERSONA_MAX_TOKENS * CHARS_PER_TOKEN + 50)
     p = _write_pack(tmp, data, "long.json")
     pack, log = _capture_load(p)
     assert pack.name == "golova"
     assert pack.persona == data["persona"]
     assert "warning" in log.lower() and "persona" in log.lower(), log
+
+
+def test_pack_invalid_regex_falls_back(tmp):
+    for section, key, bad in (
+        ("name_extraction", "patterns_ru", ["(unclosed"]),
+        ("facts_extraction", "trigger_patterns_en", ["[unclosed"]),
+    ):
+        data = _default_data()
+        data[section][key] = bad
+        p = _write_pack(tmp, data, "bad_regex_" + key + ".json")
+        pack, log = _capture_load(p)
+        assert pack.name == "minimal", (section, key, pack.name)
+        assert pack.persona == "" and pack.few_shot == []
+        assert "[prompts] invalid pack:" in log, log
+        assert key in log or "regex" in log.lower(), log
 
 
 def test_few_shot_shape(_tmp=None):
@@ -232,6 +260,12 @@ def test_prompt_persona_used(_tmp=None):
     assert HOST_FEW_SHOT_RU == list(default.few_shot)
     assert SUMMARY_SYSTEM_PROMPT == default.summary["system"]
     assert len(HOST_FEW_SHOT_RU) == 8
+    # English fallback persona is externalized in prompts/golova_en.json.
+    from app.presence import HOST_PERSONA
+    en = load_prompt_pack(REPO / "prompts" / "golova_en.json")
+    assert en.language == "en"
+    assert HOST_PERSONA == en.persona
+    assert "friendly and appropriate" in HOST_PERSONA.lower()
 
 
 def _control_plane(tmp, sm=None, dry_run=False):
@@ -333,6 +367,7 @@ def main():
         ("pack_invalid_json_falls_back", test_pack_invalid_json_falls_back),
         ("pack_missing_key_falls_back", test_pack_missing_key_falls_back),
         ("pack_persona_over_budget_warns", test_pack_persona_over_budget_warns),
+        ("pack_invalid_regex_falls_back", test_pack_invalid_regex_falls_back),
         ("few_shot_shape", test_few_shot_shape),
         ("few_shot_no_proper_names", test_few_shot_no_proper_names),
         ("speaker_templates_format", test_speaker_templates_format),
