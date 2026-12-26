@@ -611,6 +611,15 @@ Kaldi fbank features; `compute_fbank()` is a pure NumPy port of torchaudio's Kal
 
 **Power safety:** `LED_BRIGHTNESS` default **0.25** gives ~25% average full-white draw (~120 mA avg, ~200 mA peak for 8 LEDs); MAX98357A peaks ~1 A at loud volume, so the combined 5 V rail stays within budget. Do not exceed 0.35 in production without measuring the rail; amp gain is unchanged. If adding a second ring or exceeding 0.5 brightness, add a bulk 1000 µF cap and consider a separate 5 V supply for the ring.
 
+**Pipeline wiring (Commit 2, Dec 26 2026):**
+
+- `run_web_vision_chat_audio.py` creates `StatusLed` when `ENABLE_STATUS_LEDS != 0` (bus/dev/count/brightness/fps/color_order/gamma from `LED_*` env), calls `start()` + `set_state("IDLE")` and logs `[leds] status ring ready`; missing spidev/device logs `[leds] disabled: ...` once and continues with `leds=None`. `PipelineStateMachine(on_change=...)` maps IDLE/LISTENING_UTTERANCE/STT/THINKING/SPEAKING -> IDLE/HEARING/TRANSCRIBING/THINKING/SPEAKING; barge-in transitions (THINKING/SPEAKING -> LISTENING_UTTERANCE) turn the ring green HEARING immediately.
+- `vad_loop(..., leds=leds)` computes per-chunk RMS and, while the LED state is HEARING, stores `set_audio_level(min(1.0, rms * LED_LEVEL_SCALE))` (default scale 40; atomic float store, no lock, render thread smooths 0.7*old + 0.3*new).
+- `process_utterance(..., leds=leds)` pulses cyan (`pulse_camera(0.25)`) on the VLM frame grab (`capture_one_frame`) and flashes red (`flash_error(1.0)`) on STT error/empty transcript and on the VLM done-error path. No pulse on routine UI frame broadcasts.
+- `PresenceLoop(leds=leds)` pulses cyan before greeting/follow-up VLM calls; presence speech sets THINKING -> SPEAKING -> IDLE only while the turn FSM is IDLE (a user barge-in HEARING state is not overwritten).
+- Shutdown sets OFF and stops/closes the LED thread. `ENABLE_STATUS_LEDS=0` never opens SPI (ring stays dark, no LED thread/log noise); output failures in `spi.show()` log once and disable output without killing the service.
+- `scripts/test_leds.py` now 13/13 tests (adds PresenceLoop camera-pulse/THINKING-SPEAKING-IDLE wiring; state-machine hook incl. barge-in; audio-level clamp/smoothing). Live hardware checks: `/dev/spidev0.0` opens at 2.4 MHz, `scripts/led_test.py --pattern rainbow --seconds 2` and `--state IDLE` exit 0; camera+I2S2 overlays intact; DIN direct 3.3 V without level shifter per user wiring.
+
 **Standalone hardware test (`scripts/led_test.py`, no bot pipeline):**
 
 ```bash

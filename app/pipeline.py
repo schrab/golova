@@ -1288,6 +1288,7 @@ def vad_loop(
     is_muted: Optional[Callable[[], bool]] = None,
     gain_getter: Optional[Callable[[], float]] = None,
     vad_gain: Optional[float] = None,
+    leds=None,
 ) -> Iterator[SpeechSegment]:
     """Yields SpeechSegment each time a complete utterance is detected.
 
@@ -1323,6 +1324,10 @@ def vad_loop(
         vad_gain_val = float(vad_gain) if vad_gain is not None else float(os.getenv("MIC_VAD_GAIN", "30.0"))
     except (TypeError, ValueError):
         vad_gain_val = 30.0
+    try:
+        led_level_scale = float(os.getenv("LED_LEVEL_SCALE", "40"))
+    except (TypeError, ValueError):
+        led_level_scale = 40.0
     stt_gain_getter = gain_getter or (lambda: mic.current_gain())
 
     lookback: deque[bytes] = deque(maxlen=lookback_chunks)
@@ -1362,6 +1367,12 @@ def vad_loop(
 
         vad_raw = apply_mic_gain(raw, vad_gain_val)
         rms = chunk_rms(vad_raw)
+        if leds is not None:
+            try:
+                if getattr(leds, "state", None) == "HEARING":
+                    leds.set_audio_level(min(1.0, max(0.0, rms * led_level_scale)))
+            except Exception:
+                pass
         # Hysteresis: STARTING a segment uses the adaptive gate (1.25x the
         # tracked noise envelope) to block noise false-starts; CONTINUING a
         # segment uses the low base floor so quiet mid-sentence words are

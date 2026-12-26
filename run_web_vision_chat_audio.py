@@ -61,6 +61,7 @@ from app.audio import find_alsa_device
 from app.camera import Camera
 from app.config import VADConfig
 from app.llm import LLM
+from app.leds import LedsUnavailable, StatusLed, led_state_for_pipeline_state
 from app.control import ControlPlane, detect_active_vlm_profile
 from app.memory import HOST_FEW_SHOT_RU, MemoryStore, SummaryWorker, _detect_recall_mode, few_shot_enabled
 from app.runtime_settings import RuntimeSettings
@@ -415,6 +416,7 @@ def process_utterance(
     turn_control=None,
     filler=None,
     barge_in_event=None,
+    leds=None,
 ):
     """Run one utterance through STT -> VLM -> (translation) -> UI -> TTS.
 
@@ -460,6 +462,21 @@ def process_utterance(
     stt_time = 0.0
     question = ""
     vlm_error = None
+
+    def _led_pulse_camera():
+        if leds is not None:
+            try:
+                leds.pulse_camera(0.25)
+            except Exception:
+                pass
+
+    def _led_flash_error():
+        if leds is not None:
+            try:
+                leds.flash_error(1.0)
+            except Exception:
+                pass
+
     if runtime_state is not None:
         with runtime_state.lock:
             person_id = runtime_state.current_person_id
@@ -484,7 +501,9 @@ def process_utterance(
             audio_debug(f"stt(ru{' direct' if direct else ''}) dur={duration} stt_time={stt_time:.2f}s text={en_text!r} error={res.get('error')!r}")
             if res.get("error"):
                 print(f"STT {'transcribe' if direct else 'translate'} error: {res['error']}")
+                _led_flash_error()
             if not en_text:
+                _led_flash_error()
                 seg_dur, seg_rms, seg_peak = _segment_stats(audio)
                 print(
                     f"[stt] empty transcript lang=ru dur={duration} err={res.get('error')!r} "
@@ -528,7 +547,9 @@ def process_utterance(
             audio_debug(f"stt(en) dur={duration} stt_time={stt_time:.2f}s text={text!r} error={res.get('error')!r}")
             if res.get("error"):
                 print(f"STT error: {res['error']}")
+                _led_flash_error()
             if not text:
+                _led_flash_error()
                 seg_dur, seg_rms, seg_peak = _segment_stats(audio)
                 print(
                     f"[stt] empty transcript lang=en dur={duration} err={res.get('error')!r} "
@@ -601,6 +622,7 @@ def process_utterance(
         frame = None
         try:
             frame = capture_one_frame(cam)
+            _led_pulse_camera()
         except Exception as e:
             print(f"Camera read error: {e}")
 
@@ -765,6 +787,7 @@ def process_utterance(
                         filler.stop()
                     except Exception:
                         pass
+                _led_flash_error()
                 broadcaster.send({
                     "type": "done",
                     "ttft": round(ttft, 2) if ttft else None,
@@ -1057,8 +1080,39 @@ def main():
         flush=True,
     )
 
+    # ── Optional WS2812B status LED ring (SPI) ─────────────────
+    leds = None
+    if os.getenv("ENABLE_STATUS_LEDS", "1").strip() != "0":
+        try:
+            leds = StatusLed(
+                bus=int(os.getenv("LED_SPI_BUS", "0")),
+                dev=int(os.getenv("LED_SPI_DEV", "0")),
+                count=int(os.getenv("LED_COUNT", "8")),
+                brightness=float(os.getenv("LED_BRIGHTNESS", "0.25")),
+                fps=int(os.getenv("LED_FPS", "50")),
+                color_order=os.getenv("LED_COLOR_ORDER", "GRB"),
+                gamma=float(os.getenv("LED_GAMMA", "2.2")),
+            )
+            leds.start()
+            leds.set_state("IDLE")
+            print("[leds] status ring ready", flush=True)
+        except LedsUnavailable as e:
+            print(f"[leds] disabled: {e}", flush=True)
+            leds = None
+        except Exception as e:
+            print(f"[leds] disabled: {e}", flush=True)
+            leds = None
+
+    def _on_state_change(old_state, new_state):
+        if leds is None:
+            return
+        try:
+            leds.set_state(led_state_for_pipeline_state(new_state))
+        except Exception:
+            pass
+
     pipeline_busy = threading.Event()
-    state_machine = PipelineStateMachine(pipeline_busy=pipeline_busy)
+    state_machine = PipelineStateMachine(pipeline_busy=pipeline_busy, on_change=_on_state_change)
     barge_in_event = threading.Event()
     summary_worker = None
     if memory is not None:
@@ -1171,6 +1225,7 @@ def main():
                 persona=system_prompt, face_threshold=face_threshold,
                 broadcaster=broadcaster,
                 state_machine=state_machine,
+                leds=leds,
                 log=lambda msg: print(msg, flush=True),
             )
             presence.start()
@@ -1317,6 +1372,7 @@ def main():
                     on_utterance_rejected=_on_utterance_rejected,
                     is_muted=lambda: not broadcaster.ptt_active,
                     gain_getter=lambda: runtime_settings.get("mic_gain"),
+                    leds=leds,
                 ):
                     segment_q.put(segment)
                 break  # generator finished (mic stopped) -> exit cleanly
@@ -1360,6 +1416,7 @@ def main():
                     turn_control=turn,
                     filler=filler,
                     barge_in_event=barge_in_event,
+                    leds=leds,
                 )
             except Exception as e:
                 print(f"Utterance processing error: {e}")
@@ -1378,6 +1435,12 @@ def main():
             except Exception:
                 pass
         state_machine.transition(PipelineState.IDLE, force=True)
+        if leds is not None:
+            try:
+                leds.set_state("OFF")
+                leds.stop()
+            except Exception:
+                pass
         mic.stop()
         vad_thread.join(timeout=2.0)
         if presence is not None:

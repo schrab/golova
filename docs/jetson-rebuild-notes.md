@@ -496,3 +496,8 @@ Quick reference (full copy: `C:\Users\schra\jetson\CONNECTION.md`):
 - Hardware check: /dev/spidev0.0 exists; spidev installed via apt python3-spidev; enochroot in gpio group; camera + I2S2 overlays intact in extlinux.conf. User wiring: DIN pin 19 direct 3.3 V (no level shifter); VDD 5V pin2/4, GND pin6.
 - app/leds.py: Ws2812Spi at 2.4 MHz (0->100, 1->110, 3 SPI bits/WS bit, GRB, gamma+brightness, 9 bytes/pixel + 20-byte reset, one writebytes2 per frame), render(state,t,level,count) for OFF/IDLE/CAMERA_READ/HEARING/TRANSCRIBING/THINKING/SPEAKING/ERROR, StatusLed daemon @50 fps with atomic setters, level smoothing, camera/error overlays, safe fallback LedsUnavailable.
 - scripts/led_test.py standalone patterns rainbow/chase + --state; scripts/test_leds.py 12 offline tests; launcher exports ENABLE_STATUS_LEDS/LED_* env defaults.
+
+## Status LED ring pipeline wiring (Dec 26 2026)
+
+- run_web_vision_chat_audio.py: StatusLed init from ENABLE_STATUS_LEDS/LED_* env (default on), start + IDLE, [leds] status ring ready; LedsUnavailable -> [leds] disabled + leds=None; state_machine on_change maps PipelineState -> LED states (barge-in -> HEARING); vad_loop(leds=...) sends audio level while HEARING scaled by LED_LEVEL_SCALE=40; process_utterance pulses camera on VLM frame grab and flashes error on STT error/empty + VLM done error; PresenceLoop pulse on greeting/follow-up + THINKING->SPEAKING->IDLE while FSM IDLE; shutdown OFF + stop.
+- Hardware: /dev/spidev0.0 open at 2.4MHz verified; scripts/led_test.py rainbow and IDLE ran rc 0; spidev installed; direct 3.3V DIN (no level shifter) per user. Tests: test_leds 13/13; other suites to re-run after restart.

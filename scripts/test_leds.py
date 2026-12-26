@@ -241,6 +241,24 @@ def test_audio_level_clamped(_tmp=None):
         led.stop()
 
 
+def test_camera_pulse_wiring_presence_trigger(tmp):
+    # Verify PresenceLoop._trigger pulses camera before the greeting VLM call.
+    sys.path.insert(0, str(REPO / "scripts"))
+    import test_presence as tp
+
+    clock = tp.FakeClock(1000.0)
+    env = tp.make_loop(tmp, "leds_presence.db", clock=clock)
+    loop = env["loop"]
+    fake = FakeLed()
+    loop.leds = fake
+    try:
+        tp.trigger_greeting(env, clock)
+        assert fake.camera_pulses, "presence greeting did not call pulse_camera"
+        assert fake.states == ["THINKING", "SPEAKING", "IDLE"], fake.states
+    finally:
+        env["mem"].close()
+
+
 def main():
     tests = [
         ("encode_zero_byte", test_encode_zero_byte),
@@ -255,6 +273,7 @@ def main():
         ("leds_unavailable_when_spidev_missing", test_leds_unavailable_when_spidev_missing),
         ("state_machine_hook", test_state_machine_hook),
         ("audio_level_clamped", test_audio_level_clamped),
+        ("camera_pulse_wiring_presence_trigger", test_camera_pulse_wiring_presence_trigger),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_leds_test_") as tmp:

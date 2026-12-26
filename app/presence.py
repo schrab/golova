@@ -484,6 +484,7 @@ class PresenceLoop(threading.Thread):
         clock=None,
         broadcaster=None,
         state_machine=None,
+        leds=None,
         log=print,
     ):
         super().__init__(daemon=True, name="presence")
@@ -516,6 +517,7 @@ class PresenceLoop(threading.Thread):
         self._clock = clock or time.monotonic
         self.broadcaster = broadcaster
         self.state_machine = state_machine
+        self.leds = leds
         self._log = log
 
         self.last_face_seen: Optional[float] = None
@@ -669,6 +671,25 @@ class PresenceLoop(threading.Thread):
         except Exception as exc:
             self._log(f"[presence] broadcast error: {exc}")
 
+    def _presence_led(self, state: str) -> None:
+        """Set LED state for presence speech only while the turn FSM is IDLE."""
+        if self.leds is None:
+            return
+        try:
+            sm = self.state_machine
+            if sm is not None and getattr(sm, "state", None) != PipelineState.IDLE:
+                return
+            self.leds.set_state(state)
+        except Exception:
+            pass
+
+    def _presence_pulse_camera(self) -> None:
+        if self.leds is not None:
+            try:
+                self.leds.pulse_camera(0.25)
+            except Exception:
+                pass
+
     def _generate_and_speak(self, frame, system_prompt: str, prompt: str, *, max_tokens: int = 64, temperature: float = 0.7):
         """Shared VLM -> optional ru translation -> Piper TTS path for greeting/follow-up.
 
@@ -683,6 +704,7 @@ class PresenceLoop(threading.Thread):
         vlm_elapsed = 0.0
         translate_elapsed = 0.0
         tts_elapsed = 0.0
+        self._presence_led("THINKING")
 
         def _timings():
             return {
@@ -720,6 +742,7 @@ class PresenceLoop(threading.Thread):
                 if cancel_ev.is_set():
                     return None, "", _timings()
                 if self.tts is not None:
+                    self._presence_led("SPEAKING")
                     t_tts = time.perf_counter()
                     try:
                         try:
@@ -739,6 +762,7 @@ class PresenceLoop(threading.Thread):
                 return None, "", _timings()
             return response_en, spoken, _timings()
         finally:
+            self._presence_led("IDLE")
             with self._cancel_lock:
                 if self._active_speech_cancel is cancel_ev:
                     self._active_speech_cancel = None
@@ -872,6 +896,7 @@ class PresenceLoop(threading.Thread):
                     if not look:
                         look = "someone you have met before"
                 greeting_prompt = return_hint.format(look=look, name_part=name_part)
+            self._presence_pulse_camera()
             response_en, spoken, gen_timings = self._generate_and_speak(
                 frame, system_prompt, greeting_prompt, max_tokens=64, temperature=0.7
             )
@@ -944,6 +969,7 @@ class PresenceLoop(threading.Thread):
             previous = _short(last_greeting, max_words=10)
             template = FOLLOW_UP_TEMPLATE_RU if self.direct_ru else FOLLOW_UP_TEMPLATE
             prompt = template.format(prev=f"'{previous}'")
+            self._presence_pulse_camera()
             response_en, spoken, gen_timings = self._generate_and_speak(
                 frame, system_prompt, prompt, max_tokens=64, temperature=0.7
             )
