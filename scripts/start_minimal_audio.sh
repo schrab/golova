@@ -36,14 +36,25 @@ export STT_COMPUTE="${STT_COMPUTE:-auto}"
 # period-size=480 fix found playback clean at high volume, so default is now 90% below. AEC_ENABLED=0 reverts to raw I2S source + physical sink (no echo cancellation; the bot
 # then hears its own TTS and can barge in on itself).
 export AEC_ENABLED="${AEC_ENABLED:-1}"
-# Software mic gain (soft-limited). INMP441 I2S mic needs 30x (raw speech rms ~0.0002-0.0003; normal-distance onsets were marginal at 20x);
-# parecord --channels=1 downmixes (L+R)/2 (-6 dB) so the effective left-channel gain is ~10x.
-# tanh limiter protects loud sound. USB webcam fallback can override MIC_GAIN=3.0.
+# Software mic gain (soft-limited). Stereo two-INMP441 capture (MIC_CHANNELS=2,
+# MIC_DOWNMIX=avg): two coherent mics averaged give ~2x (+6 dB) the old
+# single-mic --channels=1 PipeWire downmix (L+0)/2, so MIC_GAIN should be
+# recalibrated ~half after live RMS measurement; MIC_DOWNMIX=loud picks the
+# louder channel with 3 dB hysteresis, delay_sum (MIC_DELAY_SAMPLES) averages
+# with a right-channel delay (0 = broadside). tanh limiter protects loud sound.
+# USB webcam fallback can override MIC_GAIN=3.0.
 export MIC_GAIN="${MIC_GAIN:-30.0}"
+# Second INMP441 (right channel L/R->3.3V) on the shared I2S2 bus. Rollback to
+# legacy single-mic behavior: MIC_CHANNELS=1 AEC_CHANNELS=1 (or git revert).
+export MIC_CHANNELS="${MIC_CHANNELS:-2}"
+export MIC_DOWNMIX="${MIC_DOWNMIX:-avg}"
+export MIC_DELAY_SAMPLES="${MIC_DELAY_SAMPLES:-0}"
+export AEC_CHANNELS="${AEC_CHANNELS:-2}"
 # Capture backend: alsa (arecord -D plughw:APE) is the default -- PipeWire's
 # parecord stream intermittently degraded to trickle/burst delivery (~2 s of
 # audio per 5-10 s, live Dec 25 2026) leaving VAD deaf while all watchdog
-# checks passed. MIC_BACKEND=pipewire restores the parecord route.
+# checks passed. MIC_BACKEND=pipewire restores the parecord route. AEC_ENABLED=1
+# always forces MIC_BACKEND=pipewire (AEC lives in the PipeWire graph).
 export MIC_BACKEND="${MIC_BACKEND:-alsa}"
 # Thinking filler: low-volume cached "Э-э-э..." mumble played while the VLM thinks.
 export ENABLE_THINKING_FILLER="${ENABLE_THINKING_FILLER:-1}"
@@ -173,19 +184,19 @@ context.modules = [
         node.name = "${AEC_SOURCE}"
         node.target = "${target_src}"
         audio.rate = 48000
-        audio.channels = 1
+        audio.channels = ${AEC_CHANNELS}
       }
       playback.props = {
         node.name = "i2s_aec_sink"
         node.target = "${target_sink}"
         audio.rate = 48000
-        audio.channels = 1
+        audio.channels = ${AEC_CHANNELS}
       }
     }
   }
 ]
 EOF
-  echo "[aec] fallback native PipeWire config written: $AEC_FALLBACK_CONF"
+  echo "[aec] fallback native PipeWire config written: $AEC_FALLBACK_CONF (channels=${AEC_CHANNELS})"
   echo "[aec] fallback_config=$AEC_FALLBACK_CONF"
 }
 
@@ -227,16 +238,17 @@ if [ "${AEC_ENABLED}" = "1" ]; then
       done
       sleep 0.8
     fi
+    echo "[aec] module-echo-cancel channels=${AEC_CHANNELS} (MIC_CHANNELS=${MIC_CHANNELS}, MIC_DOWNMIX=${MIC_DOWNMIX})"
     mod_id="$(pactl load-module module-echo-cancel \
       source_name="${AEC_SOURCE}" \
       source_master="${RAW_SOURCE}" \
       sink_master="${RAW_SINK}" \
       aec_method=webrtc \
       aec_args="analog_gain_control=0 digital_gain_control=0 noise_suppression=0" \
-      rate=48000 channels=1 2>/dev/null || true)"
+      rate=48000 channels="${AEC_CHANNELS}" 2>/dev/null || true)"
     if [ -n "$mod_id" ] && pa_sources | grep -qx "$AEC_SOURCE"; then
       AEC_ACTIVE=1
-      echo "[aec] loaded fresh module-echo-cancel id=$mod_id source=$AEC_SOURCE source_master=$RAW_SOURCE sink_master=$RAW_SINK"
+      echo "[aec] loaded fresh module-echo-cancel id=$mod_id channels=${AEC_CHANNELS} source=$AEC_SOURCE source_master=$RAW_SOURCE sink_master=$RAW_SINK"
     else
       echo "[aec] pactl module-echo-cancel load failed; using native PipeWire fallback"
       write_pw_aec_fallback "$RAW_SOURCE" "$RAW_SINK"
@@ -297,7 +309,7 @@ if [ -n "${TTS_SINK:-}" ] && [ -n "${RAW_SINK:-}" ] && [ "${TTS_SINK}" != "${RAW
    && [ "${TTS_SINK}" != "echo-cancel-sink" ]; then
   echo "[aec] WARNING: TTS_SINK=${TTS_SINK} is neither echo-cancel-sink nor the I2S sink_master=${RAW_SINK}"
 fi
-echo "[audio-env] MIC_GAIN=${MIC_GAIN} AEC_ENABLED=${AEC_ENABLED} MIC_SOURCE=${MIC_SOURCE:-<auto>} TTS_SINK=${TTS_SINK:-<default>} ENABLE_THINKING_FILLER=${ENABLE_THINKING_FILLER} THINKING_FILLER_VOLUME=${THINKING_FILLER_VOLUME} BARGE_IN_ENABLED=${BARGE_IN_ENABLED}"
+echo "[audio-env] MIC_GAIN=${MIC_GAIN} MIC_CHANNELS=${MIC_CHANNELS} MIC_DOWNMIX=${MIC_DOWNMIX} MIC_DELAY_SAMPLES=${MIC_DELAY_SAMPLES} AEC_ENABLED=${AEC_ENABLED} AEC_CHANNELS=${AEC_CHANNELS} MIC_BACKEND=${MIC_BACKEND} MIC_SOURCE=${MIC_SOURCE:-<auto>} TTS_SINK=${TTS_SINK:-<default>} ENABLE_THINKING_FILLER=${ENABLE_THINKING_FILLER} THINKING_FILLER_VOLUME=${THINKING_FILLER_VOLUME} BARGE_IN_ENABLED=${BARGE_IN_ENABLED}"
 
 # ── Unmute PA sinks only (software gate); hardware amp SD stays LOW ────────
 # Everything above ran digitally muted, so routing/quantum/AEC setup is silent.

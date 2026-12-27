@@ -37,6 +37,12 @@ from rich.console import Console
 
 from app.audio import kill_pulseaudio
 from app.config import VADConfig
+from app.mic_array import (
+    VALID_DOWNMIX_MODES,
+    ChannelSelector,
+    DelaySumState,
+    stereo_to_mono,
+)
 
 # Suppress noisy ALSA error messages (underrun warnings etc.)
 # The callback reference must be kept alive to avoid segfault from GC.
@@ -76,10 +82,12 @@ def _resolve_gain(gain) -> float:
 def apply_mic_gain(raw: bytes, gain) -> bytes:
     """Raise quiet mic audio with a tanh soft limiter (constant gain cancels in voice fbank CMN).
 
-    I2S path gain math: parecord requests --channels=1 from the stereo platform-sound
-    source, so PipeWire downmixes (L+R)/2 = -6 dB. The INMP441 is wired L/R->GND
-    (left channel, ch1 is zero), so MIC_GAIN=10 gives ~5x effective gain on ch0.
-    Raw INMP441 speech ~0.0002-0.0003 rms -> ~0.004-0.006 rms at MIC_GAIN=20, peaks well below full scale (tanh soft limiter).
+    Stereo two-INMP441 path: MicRecorder captures --channels=2 and downmixes to
+    mono in software (default avg = (L+R)/2). With two coherent mics that is
+    ~2x (+6 dB) the old single-mic PipeWire --channels=1 downmix (L+0)/2, so
+    MIC_GAIN should be recalibrated ~half to keep the same STT levels. The
+    tanh limiter protects loud sound; raw INMP441 speech ~0.0002-0.0003 rms per
+    mic. MIC_GAIN is applied only at the STT-buffer stage (VAD uses MIC_VAD_GAIN).
     """
     gain_f = _resolve_gain(gain)
     if not raw or gain_f <= 1.0001:
@@ -88,7 +96,7 @@ def apply_mic_gain(raw: bytes, gain) -> bytes:
     y = np.tanh(x * gain_f)
     return np.clip(y * 32768.0, -32768.0, 32767.0).astype(np.int16).tobytes()
 SILERO_CHUNK_SAMPLES = 512  # Silero VAD requires exactly 512 samples (32ms) at 16kHz
-CHANNELS = 1  # parecord --channels=1 on stereo source -> PipeWire (L+R)/2 downmix (-6 dB)
+CHANNELS = 1  # downstream pipeline/WAV format is mono; MicRecorder downmixes capture in software
 
 TTS_BREAKS = frozenset('.,;:!?\n')
 AEC_SOURCE_NAME = "i2s_aec_source"
@@ -505,6 +513,7 @@ class PulseAudioAEC:
         self.sink_master: Optional[str] = None
         self.module_id: Optional[int] = None
         self.last_error: Optional[str] = None
+        self.channels = 2
 
     @property
     def active(self) -> bool:
@@ -546,6 +555,18 @@ class PulseAudioAEC:
         self.stop()
         self.cleanup_stale()
         self.last_error = None
+        try:
+            channels = int(os.getenv("AEC_CHANNELS", "2"))
+        except (TypeError, ValueError):
+            channels = 2
+        if channels not in (1, 2):
+            channels = 2
+        self.channels = channels
+        print(
+            f"[aec] module-echo-cancel channels={channels} "
+            f"source_master={self.source_master} sink_master={sink_master}",
+            flush=True,
+        )
         args = [
             "pactl", "load-module", "module-echo-cancel",
             "aec_method=webrtc",
@@ -555,7 +576,7 @@ class PulseAudioAEC:
             f"source_name={self.source_name}",
             f"sink_name={self.sink_name}",
             "rate=48000",
-            "channels=1",
+            f"channels={channels}",
             "source_properties=device.description=Golova_AEC_Microphone",
             "sink_properties=device.description=Golova_AEC_Speaker",
         ]
@@ -736,7 +757,27 @@ class MicRecorder:
         self.gain = max(1.0, float(gain))
         self._gain_getter = gain_getter
         self.chunk_samples = int(SAMPLE_RATE * chunk_ms / 1000)
-        self.chunk_bytes = self.chunk_samples * CHANNELS * 2
+        try:
+            capture_channels = int(os.getenv("MIC_CHANNELS", "2"))
+        except (TypeError, ValueError):
+            capture_channels = 2
+        if capture_channels not in (1, 2):
+            capture_channels = 2
+        self.capture_channels = capture_channels
+        downmix_mode = (os.getenv("MIC_DOWNMIX", "avg") or "avg").strip().lower()
+        if downmix_mode not in VALID_DOWNMIX_MODES:
+            downmix_mode = "avg"
+        self.downmix_mode = downmix_mode
+        try:
+            delay_samples = int(os.getenv("MIC_DELAY_SAMPLES", "0"))
+        except (TypeError, ValueError):
+            delay_samples = 0
+        self.delay_samples = max(0, delay_samples)
+        # Bytes read from parecord per 32 ms chunk: stereo uses 2x the mono size.
+        self.chunk_bytes = self.chunk_samples * self.capture_channels * 2
+        self._channel_selector = ChannelSelector()
+        self._delay_state = DelaySumState(self.delay_samples)
+        self._alsa_delay_state = DelaySumState(self.delay_samples * 3)  # 48 kHz ALSA path
         self.audio_q: queue.Queue[bytes] = queue.Queue()
         self.listening = threading.Event()
         self.listening.set()
@@ -857,11 +898,12 @@ class MicRecorder:
     def _record_command(self) -> list[str]:
         if self.pa_source:
             source = self.aec.source_name if self.aec and self.aec.active else self.pa_source
-            # --channels=1 asks PipeWire to downmix the stereo platform-sound source as (L+R)/2
-            # (-6 dB). INMP441 is left-only (L/R->GND, ch1=0), so effective gain is MIC_GAIN * 0.5.
+            # MIC_CHANNELS=2 (default): capture stereo and downmix to mono in software
+            # (avg/loud/delay_sum/left/right). MIC_CHANNELS=1: legacy mono parecord stream,
+            # no software conversion.
             return [
                 "parecord", "-d", source, "--format=s16le",
-                f"--rate={SAMPLE_RATE}", f"--channels={CHANNELS}", "--raw",
+                f"--rate={SAMPLE_RATE}", f"--channels={self.capture_channels}", "--raw",
             ]
         # Raw hardware capture with true native params (S32_LE 2ch 48k).
         # plughw "accepts" any requested format/rate and then silently
@@ -992,6 +1034,48 @@ class MicRecorder:
                     audio_debug("mic capture restart failed; will retry")
             except Exception as exc:
                 audio_debug(f"capture watchdog error: {exc}")
+
+    def _downmix_state(self, delay_samples: Optional[int] = None):
+        if self.downmix_mode == "loud":
+            return self._channel_selector
+        if self.downmix_mode == "delay_sum":
+            if delay_samples is None:
+                return self._delay_state
+            state = self._alsa_delay_state
+            if state.delay_samples != delay_samples:
+                state.delay_samples = delay_samples
+                state.history = None
+            return state
+        return None
+
+    def _downmix_stereo_bytes(self, raw: bytes) -> bytes:
+        """Convert one interleaved s16le stereo chunk to mono s16le."""
+        try:
+            return stereo_to_mono(
+                raw, self.downmix_mode,
+                delay_samples=self.delay_samples,
+                selector_state=self._downmix_state(),
+            )
+        except Exception as exc:
+            audio_debug(f"stereo downmix failed ({exc}); falling back to left channel")
+            usable = len(raw) - (len(raw) % 4)
+            if usable <= 0:
+                return b""
+            arr = np.frombuffer(raw[:usable], dtype=np.int16).reshape(-1, 2)
+            return np.ascontiguousarray(arr[:, 0]).tobytes()
+
+    def _alsa_downmix_48k(self, x: np.ndarray) -> np.ndarray:
+        """48 kHz stereo float frames -> mono float frames for the ALSA path."""
+        if self.capture_channels == 1:
+            # Legacy MIC_CHANNELS=1: same behavior as before (hardware (L+R)/2).
+            return x.mean(axis=1)
+        s16 = np.clip(x * 32768.0, -32768, 32767).astype(np.int16)
+        out = stereo_to_mono(
+            s16.tobytes(), self.downmix_mode,
+            delay_samples=self.delay_samples * 3,
+            selector_state=self._downmix_state(self.delay_samples * 3),
+        )
+        return np.frombuffer(out, dtype=np.int16).astype(np.float32) / 32768.0
 
     def _start_capture(self) -> bool:
         rec_cmd = self._record_command()
@@ -1130,8 +1214,9 @@ class MicRecorder:
         self._rms_window_ts = time.monotonic()
         alsa_48k = getattr(self, "_capture_48k_stereo", False)
         # S32 stereo: 4 B/sample x 2 ch = 8 B per frame; 1536 frames per
-        # 512-sample 16k output block = 12288 B (= chunk_bytes x 12).
-        read_n = self.chunk_bytes * 12 if alsa_48k else self.chunk_bytes
+        # 512-sample 16k output block = 12288 B (= chunk_samples x 24), independent
+        # of the PipeWire stereo capture chunk size (self.chunk_bytes).
+        read_n = self.chunk_samples * 24 if alsa_48k else self.chunk_bytes
         if alsa_48k:
             # 65-tap Hamming band-pass (300-3700 Hz) + 3:1 decimation.
             # The low-pass-only kernel left room rumble (fan/HVAC, mostly
@@ -1158,14 +1243,18 @@ class MicRecorder:
                     if err:
                         self.console.print(f"\n  [red]audio capture died: {err}[/red]")
                 break
+            if not alsa_48k and self.capture_channels == 2:
+                # Stereo s16le capture -> software mono downmix before anything
+                # downstream (VAD/STT/gain/watchdog) sees the chunk.
+                raw = self._downmix_stereo_bytes(raw)
             emit_chunks = [raw]
             if alsa_48k and len(raw) == read_n:
-                # 48k stereo -> (L+R)/2 -> FIR low-pass -> 3:1 decimation ->
-                # 512-sample 16k mono chunks (same semantics as parecord's
-                # downmix). Blocks are emitted as multiple standard chunks.
+                # 48k stereo -> downmix (stereo_to_mono for MIC_CHANNELS=2, legacy
+                # mean for MIC_CHANNELS=1) -> FIR band-pass -> 3:1 decimation ->
+                # 512-sample 16k mono chunks. Blocks are emitted as multiple chunks.
                 x = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
                 x = x.reshape(-1, 2)
-                mono = x.mean(axis=1)
+                mono = self._alsa_downmix_48k(x)
                 self._mono_buf = np.concatenate([self._mono_buf, mono])
                 if self._mono_buf.size < self._dec_block:
                     # accumulate; timestamps/rate stay healthy enough that

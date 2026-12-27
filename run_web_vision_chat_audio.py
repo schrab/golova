@@ -1157,7 +1157,9 @@ def main():
     mic_source_env = (os.getenv("MIC_SOURCE", "") or "").strip()
     tts_sink_env = (os.getenv("TTS_SINK", "") or "").strip()
     print(
-        f"[audio] MIC_GAIN={mic_gain} AEC_ENABLED={int(enable_aec)} "
+        f"[audio] MIC_GAIN={mic_gain} MIC_CHANNELS={os.getenv('MIC_CHANNELS', '2')} "
+        f"MIC_DOWNMIX={os.getenv('MIC_DOWNMIX', 'avg')} MIC_DELAY_SAMPLES={os.getenv('MIC_DELAY_SAMPLES', '0')} "
+        f"AEC_CHANNELS={os.getenv('AEC_CHANNELS', '2')} AEC_ENABLED={int(enable_aec)} "
         f"MIC_SOURCE={mic_source_env or '<auto>'} TTS_SINK={tts_sink_env or '<default>'} "
         f"ENABLE_THINKING_FILLER={int(enable_thinking_filler)} "
         f"THINKING_FILLER_VOLUME={filler_volume:.2f} BARGE_IN_ENABLED={int(barge_in_enabled)}",

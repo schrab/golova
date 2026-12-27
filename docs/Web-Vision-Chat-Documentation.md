@@ -20,7 +20,7 @@
 
 **Data flow (audio version, default Russian mode `ASSISTANT_LANG=ru`):**
 ```
-I2S2 mic (INMP441 left ch) -> arecord hw (native S32_LE 2ch 48k) -> (L+R)/2 + band-pass FIR (300-3700 Hz) + 3:1 decimation -> 16k mono -> MIC_GAIN=30 (tanh) -> Silero VAD (adaptive noise floor; webrtc AEC default AEC_ENABLED=1, 0 opts out to raw I2S)
+I2S2 mics (2x INMP441: left ch0 L/R->GND, right ch1 L/R->3.3V) -> stereo PipeWire AEC/raw (channels=2) or ALSA S32_LE 2ch 48k -> app/mic_array.py stereo_to_mono (MIC_DOWNMIX=avg default) + band-pass FIR (ALSA fallback) -> 16k mono -> MIC_VAD_GAIN / MIC_GAIN (tanh) -> Silero VAD (adaptive noise floor; webrtc AEC default AEC_ENABLED=1 channels=2, 0 opts out to raw I2S)
     |  (VAD on its own thread; mic never paused; speech_start during THINKING/SPEAKING -> barge-in)
     v
 faster-whisper small (CUDA fp16 worker; CPU fallback)
@@ -310,9 +310,10 @@ Serial estimates use the same run's measured VLM time + measured translation tot
 
 **Audio pipeline (installed):**
 ```
-I2S2 INMP441 (left ch) -> arecord hw:1,0 (native S32_LE 2ch 48k)
-  -> (L+R)/2 -> 65-tap band-pass FIR (300-3700 Hz) -> 3:1 decimation to 16k mono
-  -> gain MIC_GAIN=30 (tanh) -> adaptive-noise-floor Silero VAD
+I2S2 mics: 2x INMP441 (mic1 L/R->GND left, mic2 L/R->3.3V right) shared BCLK/WS/SD
+  -> stereo PipeWire AEC/raw (channels=2) or ALSA S32_LE 2ch 48k (fallback)
+  -> app/mic_array.py stereo_to_mono (MIC_DOWNMIX=avg default; left/right/loud/delay_sum)
+  -> 16k mono 512-sample chunks -> VAD MIC_VAD_GAIN / STT gain MIC_GAIN (tanh) -> adaptive-noise-floor Silero VAD
   -> (AEC_ENABLED=1 default: fresh module-echo-cancel i2s_aec_source, webrtc; TTS/filler on echo-cancel-sink;
      AEC_ENABLED=0 opts out: raw I2S source + physical sink, no module in path)
   -> Silero VAD thread (never paused; runs in parallel with turn processing)
@@ -325,6 +326,8 @@ I2S2 INMP441 (left ch) -> arecord hw:1,0 (native S32_LE 2ch 48k)
   -> VLM stream -> sentence -> CT2 en->ru -> WS token -> TTS (first sentence stops filler -> SPEAKING)
   -> paplay --device=TTS_SINK -> done -> IDLE
 ```
+
+**Second INMP441 stereo array (Dec 28 2026):** the I2S2 mic path supports two INMP441 mics on the shared BCLK/WS/SD bus. Mic 1 keeps L/R→GND (left slot/ch0); mic 2 must tie **L/R→3.3V (header pin 1)** for the right slot/ch1. Both mics share VDD 3.3 V (pin 1), GND (pin 6), SCK (pin 12), WS (pin 35), SD (pin 38); keep a single 10 kΩ pull-down on the shared SD line (Orin Nano pin 38 passes through a TXB0108 level translator that wants external pull resistance ≥ 50 kΩ — do not stack multiple 100 kΩ breakouts; both modules must be genuine tri-state INMP441, not MS3625 clones, which garble shared SD). Capture: `MicRecorder` runs `parecord --channels=2` on the AEC/raw stereo source, converts each 32 ms stereo chunk with `app/mic_array.py::stereo_to_mono()`, and queues the same mono 16 kHz 512-sample chunks as before; VAD/STT/AEC/barge-in/LED logic is unchanged. Downmix modes (`MIC_DOWNMIX`): `avg` default = (L+R)>>1; `left`/`right` exact channel; `loud` selects the channel with higher smoothed RMS using 3 dB hysteresis (`ChannelSelector`); `delay_sum` = (L + delayed R)>>1 with `MIC_DELAY_SAMPLES` (16 kHz samples; 0 = broadside average; stateful right-channel delay line). No gain is applied inside `stereo_to_mono`; `MIC_GAIN` stays at the STT-buffer stage and fixed `MIC_VAD_GAIN=30` at the VAD stage. AEC: launcher loads `module-echo-cancel ... rate=48000 channels=${AEC_CHANNELS:-2}` (fallback native PipeWire config uses the same `AEC_CHANNELS`; `PulseAudioAEC.start()` reads it too), so `i2s_aec_source` is 2ch float32le. Env defaults in `scripts/start_minimal_audio.sh`: `MIC_CHANNELS=2`, `MIC_DOWNMIX=avg`, `MIC_DELAY_SAMPLES=0`, `AEC_CHANNELS=2`; legacy rollback `MIC_CHANNELS=1 AEC_CHANNELS=1` (`parecord --channels=1`, no software conversion, 1ch AEC). `AEC_ENABLED=0` with stereo capture uses the raw 2ch source (or ALSA direct) without echo cancellation — fallback only (self-echo risk). ALSA fallback (`MIC_BACKEND=alsa`, e.g. AEC off) captures S32_LE 2ch 48k and applies the same downmix modes (delay ×3 for 48 kHz) before the 300–3700 Hz band-pass and 3:1 decimation; `MIC_CHANNELS=1` keeps the legacy (L+R)/2 mean. **Gain note:** old single-mic `parecord --channels=1` saw PipeWire's (L+0)/2 = 0.5× left mic; two coherent mics with `avg` give (L+R)/2 ≈ 1× = **2× (+6 dB)** more amplitude. Recalibrate `MIC_GAIN` to about half once mic 2 is active (live runtime `mic_gain` 25.0 → ~12.5; launcher env default 30.0 → ~15.0) and re-check `MIC_VAD_GAIN` (lower toward ~15 only if VAD self-triggers during TTS), measuring raw/post-gain RMS and keeping utterance peaks < 0.95 (tanh limiter must not saturate). **Live status (Dec 28 2026):** code/tests deployed, service restarted with `i2s_aec_source` 2ch float32le at 32 chunks/s and no drops/orphans; raw stereo capture currently has ch0 rms ~0.00022–0.00029 and **ch1 exactly 0.0** (zero_frac=1.000), so mic 2 is not driving the right slot yet (check its L/R→3.3 V, VDD/GND and shared SCK/WS/SD). With ch1=0 the current `avg` amplitude equals the old 0.5× path, so **MIC_GAIN was intentionally left unchanged (25.0 live) pending hardware stereo verification and speech RMS measurement**; live mode-switch checks passed for legacy rollback (`MIC_CHANNELS=1 AEC_CHANNELS=1` → `i2s_aec_source` 1ch, 62 chunks/s steady) and AEC-off stereo raw (`AEC_ENABLED=0 MIC_BACKEND=pipewire MIC_CHANNELS=2` → no echo-cancel module, raw 2ch source, 32 chunks/s); stereo channel-separation checks (`arecord -D plughw:APE,0 -f S32_LE -r 48000 -c 2` covering mic 1 → ch0 and mic 2 → ch1; `parecord --channels=2`) and gain/VAD calibration remain after rewiring.
 
 - **State machine:** `PipelineState`/`PipelineStateMachine` in `app/pipeline.py` — `IDLE`, `LISTENING_UTTERANCE`, `STT`, `THINKING`, `SPEAKING`; transitions guarded under an RLock; `pipeline_busy` is set in every non-IDLE state (including `LISTENING_UTTERANCE`), so presence greetings/follow-ups are blocked for the whole turn and during barge-in listening. VAD runs on a dedicated `vad-worker` thread, turn processing on the main loop; `barge_in_event` clears at every new `speech_start`/utterance (not sticky).
 - **Thinking filler:** `app/thinking_filler.py` — `ensure_thinking_filler()` synthesizes the filler once at startup with the current `PIPER_VOICE`, writes `~/golova/cache/thinking_filler.wav` + `.json` metadata (voice/volume/text/sample_rate/duration), regenerates if missing or voice/volume/text changed, loops the whole vowel-cycle take («Ааа… Ооо… Ууу… Ыыы» ×2, ~30 s) with a pitch-aligned seam crossfade and no envelope flattening (the natural vowel movement is the point; single-word texts use the flattened-nucleus pipeline), scales amplitude by `THINKING_FILLER_VOLUME` (default 0.4, clamped 0.35–0.45). `ThinkingFiller` loops `paplay --device=TTS_SINK <wav>` in a daemon thread; started after STT before the VLM call, stopped before the first TTS sentence, on barge-in, VLM error, and shutdown. No overlap with real TTS.
@@ -487,6 +490,10 @@ export FACE_MATCH_THRESHOLD="${FACE_MATCH_THRESHOLD:-0.42}"
 export VOICE_MATCH_THRESHOLD="${VOICE_MATCH_THRESHOLD:-0.55}"
 export VOICE_ENROLL_MIN_DURATION="${VOICE_ENROLL_MIN_DURATION:-1.5}"
 export MIC_GAIN="${MIC_GAIN:-30.0}"
+export MIC_CHANNELS="${MIC_CHANNELS:-2}"
+export MIC_DOWNMIX="${MIC_DOWNMIX:-avg}"
+export MIC_DELAY_SAMPLES="${MIC_DELAY_SAMPLES:-0}"
+export AEC_CHANNELS="${AEC_CHANNELS:-2}"
 export AEC_ENABLED="${AEC_ENABLED:-1}"
 export I2S_SINK_VOLUME="${I2S_SINK_VOLUME:-50}"
 export AEC_QUANTUM="${AEC_QUANTUM:-480}"
