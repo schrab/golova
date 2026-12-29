@@ -2,7 +2,7 @@
 # Allow-listed root control helper for the Golova Web UI.
 # Installed root:root at /usr/local/bin/golova-control; sudoers allows only:
 #   golova-control restart-bot
-#   golova-control restart-vlm <qwen|qwen35|qwen35-4b|cosmos>
+#   golova-control restart-vlm <qwen|qwen35|qwen35-4b|lfm3|cosmos>
 #   golova-control reboot
 #   golova-control shutdown
 # Long/self-restarting actions are scheduled via systemd-run so they survive
@@ -17,7 +17,7 @@ log() {
 }
 
 usage() {
-  echo "usage: golova-control restart-bot | restart-vlm <qwen|qwen35|qwen35-4b|cosmos> | reboot | shutdown" >&2
+  echo "usage: golova-control restart-bot | restart-vlm <qwen|qwen35|qwen35-4b|lfm3|cosmos> | reboot | shutdown" >&2
   exit 2
 }
 
@@ -51,7 +51,7 @@ case "$verb" in
     [ "$#" -eq 2 ] || usage
     profile="$2"
     case "$profile" in
-      qwen|qwen35|qwen35-4b|cosmos) ;;
+      qwen|qwen35|qwen35-4b|lfm3|cosmos) ;;
       *) echo "unknown VLM profile: $profile" >&2; exit 2 ;;
     esac
     log "restart-vlm $profile requested"
@@ -64,12 +64,13 @@ case "$verb" in
     [ "$(id -u)" -eq 0 ] || exit 1
     profile="$2"
     case "$profile" in
-      qwen|qwen35|qwen35-4b|cosmos) ;;
+      qwen|qwen35|qwen35-4b|lfm3|cosmos) ;;
       *) echo "unknown VLM profile: $profile" >&2; exit 2 ;;
     esac
     log "worker: restart-vlm $profile start"
     prev=""
     if systemctl is-active --quiet cosmos-llama; then prev="cosmos"
+    elif systemctl is-active --quiet lfm3-vl-2b; then prev="lfm3"
     elif systemctl is-active --quiet qwen35-4b; then prev="qwen35-4b"
     elif systemctl is-active --quiet qwen35-2b; then prev="qwen35"
     elif systemctl is-active --quiet qwen3vl-2b; then prev="qwen"

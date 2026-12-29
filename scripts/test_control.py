@@ -198,7 +198,7 @@ def test_vlm_profiles_allowlist(tmp, monkeypatch=None):
     try:
         payload = cp.vlm_profiles_payload()
         ids = [p["id"] for p in payload["profiles"]]
-        assert ids == ["qwen", "qwen35", "qwen35-4b", "cosmos"]
+        assert ids == ["qwen", "qwen35", "qwen35-4b", "lfm3", "cosmos"]
         assert payload["active"] == "qwen"
         try:
             cp.switch_vlm("evil")
