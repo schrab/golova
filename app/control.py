@@ -39,6 +39,11 @@ VLM_PROFILES: dict[str, dict[str, str]] = {
         "unit": "qwen35-2b",
         "model_name": "Qwen3.5-2B",
     },
+    "qwen35-4b": {
+        "label": "Qwen3.5-4B (direct Russian)",
+        "unit": "qwen35-4b",
+        "model_name": "Qwen3.5-4B",
+    },
     "cosmos": {
         "label": "Cosmos-Reason2-2B (EN→RU sandwich)",
         "unit": "cosmos-llama",

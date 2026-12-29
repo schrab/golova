@@ -12,10 +12,10 @@
 
 | Layer | File | Port | Purpose |
 |-------|------|------|---------|
-| VLM server (default) | `qwen35-2b.service` | **8090** | Qwen3.5-2B Q4_K_M + mmproj-Q8_0 served by llama.cpp; direct Russian (`VLM_DIRECT_RU=1`); Qwen3-VL-2B switchable via `switch_vlm.sh qwen` |
+| VLM server (default) | `qwen35-4b.service` | **8090** | Qwen3.5-4B Q4_K_M + mmproj F16 served by llama.cpp (`-t 6 -ngl 4 --reasoning off`); direct Russian (`VLM_DIRECT_RU=1`); Qwen3.5-2B / Qwen3-VL-2B switchable via `switch_vlm.sh` |
 | VLM server (revert) | `cosmos-llama.service` | **8090** | Cosmos-Reason2-2B Q4_K_M + mmproj served by llama.cpp; EN->RU sandwich (`VLM_DIRECT_RU=0`) |
 | Minimal Web Vision Chat | `run_web_vision_chat_minimal.py` | **8091** | Web UI + live camera feed + periodic VLM queries (no audio) |
-| Web Vision Chat + Audio | `run_web_vision_chat_audio.py` | **8092** | Web UI + mic + Silero VAD + faster-whisper STT + VLM (Qwen3-VL-2B direct Russian default; Cosmos + CT2 sandwich revert) + Piper TTS (static head, no Reachy motors) |
+| Web Vision Chat + Audio | `run_web_vision_chat_audio.py` | **8092** | Web UI + mic + Silero VAD + faster-whisper STT + VLM (Qwen3.5-4B direct Russian default; Qwen3.5-2B/Qwen3-VL-2B switchable; Cosmos + CT2 sandwich revert) + Piper TTS (static head, no Reachy motors) |
 | A2 presence / auto-enrollment | `app/presence.py`, `app/recognition.py` | — | ONNX UltraFace detector, InsightFace w600k_mbf face embedder (512-d), WeSpeaker ResNet34 voice embedder (256-d, NumPy Kaldi fbank); presence trigger, look description, name learning |
 
 **Data flow (audio version, default Russian mode `ASSISTANT_LANG=ru`):**
@@ -71,7 +71,7 @@ English mode (`ASSISTANT_LANG=en`) runs the original path: English STT (base.en)
 
 ---
 
-## 2. VLM Server — qwen3vl-2b.service (default) / qwen35-2b.service (A/B alternative) / cosmos-llama.service (revert) (port 8090)
+## 2. VLM Server — qwen35-4b.service (default) / qwen35-2b.service / qwen3vl-2b.service / cosmos-llama.service (revert) (port 8090)
 
 ### VLM switch: Qwen3-VL-2B + direct Russian (Dec 25 2026)
 
@@ -121,7 +121,15 @@ English mode (`ASSISTANT_LANG=en`) runs the original path: English STT (base.en)
   Scene answers: Qwen3-VL-2B is more detailed (fridge, flag, laptop, keyboard, papers) but sometimes calls the man «женщину» (5/8 frames); Qwen3.5-2B is concise but accurate on every frame (sitting at desk, dark T-shirt, phone in hand, laptop, red flag, chair) and has zero first-person slips in probes. **Decision: switched live default to Qwen3.5-2B** (`switch_vlm.sh qwen35` verified; `VLM_REPEAT_PENALTY=1.0`, `thinking = 0`); rollback is `bash scripts/switch_vlm.sh qwen` (`VLM_REPEAT_PENALTY=1.05`). The name-probe «Иван» leak above was prompt shape, not model capacity: after removing «Иван» from `HOST_FEW_SHOT_RU` (now «Голова помнит: ты уже приходил. Голова осуждает, что так долго не было.») and adding `Имя собеседника — в строке «Собеседник». Не выдумывай другое.` to `HOST_PERSONA_RU`, direct probe «Как меня зовут?» ×3 with speaker Александр gave **3/3 Александр, 0 Иван**. `--image-min-tokens 384` A/B on the same 8 frames: TTFT 1.33 s (vs 1.66 at 512), total 2.54 s (vs 3.10), prompt 734 tok, completion 37, decode 31.0, min avail 3801 MB, max RSS 3274 MB; scene accuracy stayed accurate — `deploy/qwen35-2b.service` now uses 384. Face gate at 640×480: live face ratio 0.095–0.101; self-cosine across consecutive live frames was **0.83–0.90** (well above 0.42), so `MATCH_MIN_FACE_WIDTH_RATIO` was lowered from 0.15 to **0.09** (greeting gate 0.08 unchanged); after restart live presence matched existing person **#24 met=3 with no new row**. Existing old face rows from prior sessions may not match the current angle; merge if desired.
 
 
-- **Decision / revert (current):** Qwen3.5-2B is the live default (`qwen35-2b.service` active, `VLM_REPEAT_PENALTY=1.0`, `thinking = 0`). `scripts/switch_vlm.sh qwen` switches back to Qwen3-VL-2B (`VLM_REPEAT_PENALTY=1.05`); `cosmos` switches to the sandwich. `qwen3vl-2b.service` and its model files are kept intact. `app/llm.py` logs `[llm] thinking leaked: reasoning_content=... chars, content empty` if a template ignores thinking-off; `scripts/test_memory.py` covers it (36/36).
+- **Decision / revert (historical A/B):** Qwen3.5-2B was the default from Dec 26 2026 until Dec 29 2026; it remains available via `scripts/switch_vlm.sh qwen35` (`VLM_REPEAT_PENALTY=1.0`). Current live default is Qwen3.5-4B (section below).
+
+### Qwen3.5-4B Q4_K_M live default (Dec 29 2026)
+
+- **Model / source:** downloaded from `unsloth/Qwen3.5-4B-GGUF` into `~/models/Qwen3.5-4B-GGUF/`: `Qwen3.5-4B-Q4_K_M.gguf` (2,740,937,888 B) + `mmproj-F16.gguf` (672,423,616 B). sha256 prefix `00fe7986ff5f6b463e62`.
+- **Unit `deploy/qwen35-4b.service`:** `llama-server -m .../Qwen3.5-4B-Q4_K_M.gguf --mmproj .../mmproj-F16.gguf --host 0.0.0.0 --port 8090 -t 6 -ngl 4 -c 4096 -np 1 --jinja --image-min-tokens 384 --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 0 --no-cache-prompt --no-cache-idle-slots`. User-requested tuning: `-t 6`, `-ngl 4`, reasoning off. Log confirms `n_threads = 6`, `chat template, thinking = 0`; responses carry content with empty `reasoning_content`. llama.cpp warns Qwen-VL models prefer `--image-min-tokens 1024` for grounding tasks; unit keeps 384.
+- **Profiles/switch:** new profile `qwen35-4b` in `app/control.py`, `app/runtime_settings.py` (aliases `qwen35-4b`, `qwen3.5-4b`, `qwen3.5-4b-q4`), `deploy/golova-control` and `scripts/switch_vlm.sh` (`qwen35-4b|qwen3.5-4b|qwen3.5-4b-q4`). `GET /api/vlm/profiles` now lists qwen/qwen35/qwen35-4b/cosmos. Old `qwen35` (2B), `qwen` (Qwen3-VL-2B) and `cosmos` remain selectable for rollback.
+- **Live state:** switched with `scripts/switch_vlm.sh qwen35-4b`; `qwen35-4b.service` active, VLM/chat HTTP 200, runtime `vlm_profile=qwen35-4b`, Golova log `[vlm] mode=direct_ru model=Qwen3.5-4B-Q4_K_M.gguf`; llama-server RSS ~3.91 GB, MemAvailable ~2460 MB.
+- **Measured speed (requested flags, single slot):** Russian text prompt 41 completion tokens in 14.95 s (~3.9 tok/s decode); 640×480 4:3 frame (446 prompt tokens) 26 tokens in 19.37 s (~3.7 tok/s decode, ~19 s total); prompt eval ~56–137 tok/s; presence greeting VLM step ~21.3 s. Slower than 2B at `-ngl 999` because `-ngl 4` leaves most layers on CPU; flags kept as requested.
 
 ### Model files
 - `/home/enochroot/models/Cosmos-Reason2-2B-GGUF/Cosmos-Reason2-2B-Q4_K_M.gguf`
@@ -528,7 +536,7 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8092/   # -> 200
 |---|---|---|
 | `ASSISTANT_LANG` | `en` in script, launcher sets `ru` | `ru` enables Russian mode + ru-STT + TTS defaults |
 | `VLM_DIRECT_RU` | `1` (launcher) | `1` = direct Russian (STT transcribe, VLM asked/answered in Russian, no CT2; Qwen3-VL-2B default); `0` = Cosmos + CT2 en->ru sandwich (pair with `scripts/switch_vlm.sh cosmos`) |
-| `VLM_REPEAT_PENALTY` | `1.0` in launcher; switch drop-in sets `1.05` for qwen/qwen3vl/cosmos, `1.0` for qwen35 | llama.cpp `repeat_penalty` for VLM chat completions (`app/llm.py` default 1.05); 1.05 stops Qwen3-VL-2B repetition loops without penalising repeated names (1.15 corrupted «Александр» → «Альберт»); Qwen3.5 GDN uses 1.0; 0 disables |
+| `VLM_REPEAT_PENALTY` | `1.0` in launcher; switch drop-in sets `1.05` for qwen/qwen3vl/cosmos, `1.0` for qwen35/qwen35-4b | llama.cpp `repeat_penalty` for VLM chat completions (`app/llm.py` default 1.05); 1.05 stops Qwen3-VL-2B repetition loops without penalising repeated names (1.15 corrupted «Александр» → «Альберт»); Qwen3.5 GDN uses 1.0; 0 disables |
 | `VLM_FEW_SHOT` | `1` | passes `HOST_FEW_SHOT_RU` as `few_shot` chat messages on direct-RU / presence greeting/follow-up calls; `0` disables examples for A/B |
 | `STT_MODEL` | `small` (ru) / `base.en` (en) | faster-whisper model id (multilingual required for ru / translate) |
 | `STT_LANG` | `ru` (ru) / `en` (en) | Whisper source language |
@@ -1095,7 +1103,7 @@ sudo install -o root -g root -m 755 deploy/golova-control /usr/local/bin/golova-
 sudo install -o root -g root -m 440 deploy/golova-control.sudoers /etc/sudoers.d/golova-control
 sudo visudo -cf /etc/sudoers.d/golova-control
 ```
-Verbs: `restart-bot` | `restart-vlm <qwen|qwen35|cosmos>` | `reboot` | `shutdown`; unknown verbs/extra args exit 2 and are logged to `/var/log/golova-control.log`. `shutdown` schedules `systemctl poweroff` via `systemd-run --on-active=1` (sudoers allow-lists it alongside reboot). Actions are scheduled with `systemd-run` so they survive the `golova-audio` restart; `restart-vlm` runs `scripts/switch_vlm.sh`, waits for `:8090/health` + `:8092`, rolls back once to the previous profile if unhealthy. The web calls `sudo -n /usr/local/bin/golova-control ...` via `subprocess.Popen` (`start_new_session=True`); missing helper → `501 control helper not installed`. `GOLOVA_CONTROL_DRY_RUN=1` disables execution for tests.
+Verbs: `restart-bot` | `restart-vlm <qwen|qwen35|qwen35-4b|cosmos>` | `reboot` | `shutdown`; unknown verbs/extra args exit 2 and are logged to `/var/log/golova-control.log`. `shutdown` schedules `systemctl poweroff` via `systemd-run --on-active=1` (sudoers allow-lists it alongside reboot). Actions are scheduled with `systemd-run` so they survive the `golova-audio` restart; `restart-vlm` runs `scripts/switch_vlm.sh`, waits for `:8090/health` + `:8092`, rolls back once to the previous profile if unhealthy. The web calls `sudo -n /usr/local/bin/golova-control ...` via `subprocess.Popen` (`start_new_session=True`); missing helper → `501 control helper not installed`. `GOLOVA_CONTROL_DRY_RUN=1` disables execution for tests.
 
 **HTTP API (`app/web.py`; JSON, no WS schema changes):**
 
@@ -1104,7 +1112,7 @@ Verbs: `restart-bot` | `restart-vlm <qwen|qwen35|cosmos>` | `reboot` | `shutdown
 | GET | `/api/control/state` | — | runtime settings, capabilities, active camera/VLM/voice, pipeline state |
 | GET | `/api/camera/presets` | — | presets + `current` |
 | POST | `/api/camera/apply` | `{"preset": "..."}` | 200; 400 unknown; 409 not IDLE; 500 reconfigure failed (old mode restored) |
-| GET | `/api/vlm/profiles` | — | `{id,label,active,model_name}` for qwen/qwen35/cosmos (active from systemd unit, not JSON) |
+| GET | `/api/vlm/profiles` | — | `{id,label,active,model_name}` for qwen/qwen35/qwen35-4b/cosmos (active from systemd unit, not JSON) |
 | POST | `/api/vlm/switch` | `{"profile": "qwen35"}` | 202 + detached helper; 400 unknown; 409 busy; 501/500 helper |
 | GET | `/api/persona/packs` | — | valid prompt packs `{id,name,description,path,active}` + `active` |
 | POST | `/api/persona/switch` | `{"pack": "golova_plain"}` | 202 + detached `restart-bot`; 400 unknown/path-like; 409 busy; 501 helper |
@@ -1142,7 +1150,7 @@ Prompts/persona/few-shot/examples and templates live in JSON packs under `prompt
 
 `Camera.reconfigure(sensor_mode, capture_w, capture_h, sensor_fps, out_w, out_h)` acquires a lock, bumps a capture generation, stops/releases the old pipeline, clears ring/latest/jpeg, rebuilds the CSI GStreamer pipeline and waits up to 5 s for a first frame; on failure it restores old fields and reopens the old mode. No service restart; the frame-broadcast loop tolerates the transient unhealthy window (fixed: it used to exit when `health_check()` went false during reconfigure). Launcher defaults are now `CAMERA_SENSOR_MODE=3`, capture 1640×1232@30, output 640×480; presets are also selectable live. `scripts/test_control.py` mocks `cv2.VideoCapture` for success/failure restore.
 
-**VLM switch:** `GET /api/vlm/profiles` lists qwen/qwen35/cosmos; active detection runs `systemctl is-active` for `qwen3vl-2b` / `qwen35-2b` / `cosmos-llama`. `POST /api/vlm/switch` rejects unknown profiles (400) and non-IDLE (409), updates `VLM_REPEAT_PENALTY` drop-in via `switch_vlm.sh` (qwen/qwen3vl/cosmos 1.05; qwen35 1.0), and returns 202 after spawning the detached helper. UI shows “Switching model…” over a confirmation modal and polls `/` until it observes a down period then HTTP 200, then reloads. Live verified `qwen → qwen35 → qwen` via the API/helper (final default qwen3vl active again).
+**VLM switch:** `GET /api/vlm/profiles` lists qwen/qwen35/qwen35-4b/cosmos; active detection runs `systemctl is-active` for `qwen3vl-2b` / `qwen35-2b` / `qwen35-4b` / `cosmos-llama`. `POST /api/vlm/switch` rejects unknown profiles (400) and non-IDLE (409), updates `VLM_REPEAT_PENALTY` drop-in via `switch_vlm.sh` (qwen/qwen3vl/cosmos 1.05; qwen35/qwen35-4b 1.0), and returns 202 after spawning the detached helper. UI shows “Switching model…” over a confirmation modal and polls `/` until it observes a down period then HTTP 200, then reloads. Live verified `qwen → qwen35 → qwen` via the API/helper (final default qwen3vl active again).
 
 **Restart bot / Jetson / Shutdown:** `restart-bot` restarts only `golova-audio`; `reboot` requires exact `confirm:"REBOOT"`; `shutdown` requires exact `confirm:"SHUTDOWN"` (helper runs `systemctl poweroff` detached). All return 202 immediately. UI Controls shows three buttons — **Restart bot**, **Restart Jetson**, **Shutdown Jetson**; modals require typing `REBOOT` / `SHUTDOWN` for the destructive actions, then overlay “Restarting…” / “Jetson is rebooting…” polls every 2 s (90 s / 180 s timeout; reboot shows Reconnect when `/` returns) and shutdown shows a static “Jetson is shutting down…” overlay with Reload. Live restart-bot verified (chat back 200, VLM unaffected); reboot/shutdown handlers, helper, sudoers and UI are unit-tested only — neither was actually fired during deployment.
 

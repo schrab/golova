@@ -34,10 +34,13 @@ _VLM_ALIASES = {
     "qwen3.5": "qwen35",
     "qwen3.5-2b": "qwen35",
     "qwen35-2b": "qwen35",
+    "qwen35-4b": "qwen35-4b",
+    "qwen3.5-4b": "qwen35-4b",
+    "qwen3.5-4b-q4": "qwen35-4b",
     "cosmos": "cosmos",
     "cosmos-llama": "cosmos",
 }
-VLM_PROFILE_IDS = ("qwen", "qwen35", "cosmos")
+VLM_PROFILE_IDS = ("qwen", "qwen35", "qwen35-4b", "cosmos")
 _VOICE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _PROMPT_PACK_RE = re.compile(r"^(?:/)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.json$")
 
