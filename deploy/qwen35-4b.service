@@ -1,5 +1,5 @@
 [Unit]
-Description=Qwen3.5-4B Q4_K_M + mmproj F16 (llama.cpp, direct Russian) - 4096 ctx, 6 threads, all 32 layers on GPU (-ngl 99), thinking off
+Description=Qwen3.5-4B Q4_K_M + mmproj Q8_0 (llama.cpp, direct Russian) - 4096 ctx, 4 threads, all layers GPU (-ngl 99), -fa on, KV q8_0, thinking off
 After=network.target
 
 [Service]
@@ -7,10 +7,14 @@ Type=simple
 User=enochroot
 WorkingDirectory=/home/enochroot/models/Qwen3.5-4B-GGUF
 Environment=LD_LIBRARY_PATH=/opt/jetson-gemma4-assistant/bin-turboquant:/usr/local/cuda-13.2/targets/sbsa-linux/lib
-# User-requested tuning: -t 6 (CPU threads), -ngl 99 (all 32 layers on GPU). Reasoning globally off:
-# --reasoning off sets chat template thinking = 0; legacy chat-template kwargs kept for parity.
-# Model + vision projector from unsloth/Qwen3.5-4B-GGUF (Q4_K_M 2.74 GB, mmproj F16 0.67 GB).
-ExecStart=/opt/jetson-gemma4-assistant/bin-turboquant/llama-server -m /home/enochroot/models/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf --mmproj /home/enochroot/models/Qwen3.5-4B-GGUF/mmproj-F16.gguf --host 0.0.0.0 --port 8090 -t 6 -ngl 99 -c 4096 -np 1 --jinja --image-min-tokens 384 --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 0 --no-cache-prompt --no-cache-idle-slots
+# Tuning (Dec 29 2026):
+# - -ngl 99: all 32 repeating layers + output layer 33 on GPU (unified memory; CPU offload saves no RAM).
+# - mmproj-Qwen3.5-4B-Q8_0.gguf (~350 MB; ggml-org/Qwen3.5-4B-GGUF same Qwen3.5-4B projector)
+#   replaces mmproj-F16.gguf (0.67 GB), freeing ~310 MB while keeping vision quality.
+# - -fa on + -ctk q8_0 -ctv q8_0: Flash Attention and quantized KV cache reduce scratch/KV memory.
+# - -t 4: all LLM/mmproj work is on GPU; leave 2 of the 6 Orin cores free for camera/VAD/STT/TTS.
+# - --reasoning off sets chat template thinking = 0; legacy chat-template kwargs kept for parity.
+ExecStart=/opt/jetson-gemma4-assistant/bin-turboquant/llama-server -m /home/enochroot/models/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf --mmproj /home/enochroot/models/Qwen3.5-4B-GGUF/mmproj-Qwen3.5-4B-Q8_0.gguf --host 0.0.0.0 --port 8090 -t 4 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 4096 -np 1 --jinja --image-min-tokens 384 --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 0 --no-cache-prompt --no-cache-idle-slots
 Restart=on-failure
 RestartSec=15
 
