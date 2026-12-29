@@ -1,5 +1,5 @@
 [Unit]
-Description=Qwen3.5-4B Q4_K_M + mmproj F16 (llama.cpp, direct Russian) - 4096 ctx, 6 threads, ngl 4, thinking off
+Description=Qwen3.5-4B Q4_K_M + mmproj F16 (llama.cpp, direct Russian) - 4096 ctx, 6 threads, all 32 layers on GPU (-ngl 99), thinking off
 After=network.target
 
 [Service]
@@ -7,10 +7,10 @@ Type=simple
 User=enochroot
 WorkingDirectory=/home/enochroot/models/Qwen3.5-4B-GGUF
 Environment=LD_LIBRARY_PATH=/opt/jetson-gemma4-assistant/bin-turboquant:/usr/local/cuda-13.2/targets/sbsa-linux/lib
-# User-requested tuning: -t 6 (CPU threads), -ngl 4 (GPU layers). Reasoning globally off:
+# User-requested tuning: -t 6 (CPU threads), -ngl 99 (all 32 layers on GPU). Reasoning globally off:
 # --reasoning off sets chat template thinking = 0; legacy chat-template kwargs kept for parity.
 # Model + vision projector from unsloth/Qwen3.5-4B-GGUF (Q4_K_M 2.74 GB, mmproj F16 0.67 GB).
-ExecStart=/opt/jetson-gemma4-assistant/bin-turboquant/llama-server -m /home/enochroot/models/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf --mmproj /home/enochroot/models/Qwen3.5-4B-GGUF/mmproj-F16.gguf --host 0.0.0.0 --port 8090 -t 6 -ngl 4 -c 4096 -np 1 --jinja --image-min-tokens 384 --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 0 --no-cache-prompt --no-cache-idle-slots
+ExecStart=/opt/jetson-gemma4-assistant/bin-turboquant/llama-server -m /home/enochroot/models/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf --mmproj /home/enochroot/models/Qwen3.5-4B-GGUF/mmproj-F16.gguf --host 0.0.0.0 --port 8090 -t 6 -ngl 99 -c 4096 -np 1 --jinja --image-min-tokens 384 --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 0 --no-cache-prompt --no-cache-idle-slots
 Restart=on-failure
 RestartSec=15
 
