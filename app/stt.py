@@ -16,9 +16,15 @@
 """STT — faster-whisper wrapper (CPU int8 default, optional CUDA float16).
 
 Environment:
+  STT_BACKEND    auto (default: tinyasr for ru, faster-whisper otherwise) | tinyasr | faster-whisper
   STT_DEVICE     cpu (default) | cuda
   STT_COMPUTE    auto (default: int8 on cpu, float16 on cuda) | int8 | float16 | ...
   STT_CUDA_SITE  isolated CUDA CTranslate2 site dir (default ~/golova-cuda/ct2)
+  TINYASR_LIB / TINYASR_MODEL_DIR / TINYASR_MODEL_FILE / TINYASR_VAD_FILE /
+  TINYASR_PARA_FILE / TINYASR_BEAM / TINYASR_THREADS  tinyasr backend settings.
+  tinyasr (Rust INT4 Zipformer C API via app/tinyasr.py) is used for direct
+  Russian transcription; faster-whisper remains the fallback and is used for
+  English and translation task="translate" (Cosmos sandwich).
 
 Why a CUDA worker process: the CUDA-enabled CTranslate2 wheel for JetPack 7.2
 (4.8.1+reachy.jp72.cu132.sm87) is built without the CPU backend, while the
@@ -71,6 +77,18 @@ def resolve_stt_config(
 
 
 class STT:
+    @staticmethod
+    def resolve_backend(language: str, raw: Optional[str] = None) -> str:
+        val = (raw if raw is not None else os.getenv("STT_BACKEND", "")).strip().lower()
+        if val in ("", "auto"):
+            return "tinyasr" if str(language or "").strip().lower().startswith("ru") else "faster-whisper"
+        if val in ("tinyasr", "tiny-asr", "tiny_asr"):
+            return "tinyasr"
+        if val in ("faster-whisper", "whisper", "faster_whisper"):
+            return "faster-whisper"
+        print(f"[stt] unknown STT_BACKEND={val!r}; using faster-whisper")
+        return "faster-whisper"
+
     def __init__(
         self,
         model: str = "base.en",
@@ -83,6 +101,8 @@ class STT:
         self.device, self.compute_type = resolve_stt_config(device, compute_type)
         self.language = language
         self.beam_size = beam_size
+        self.backend = self.resolve_backend(language)
+        self._tinyasr = None
         self._model = None
         self._worker: Optional[subprocess.Popen] = None
         self._worker_info: Dict[str, Any] = {}
@@ -185,6 +205,24 @@ class STT:
             return False
 
     def load(self) -> bool:
+        if self.backend == "tinyasr":
+            try:
+                from app.tinyasr import TinyASR
+                tasr = TinyASR(language=self.language)
+                self._tinyasr = tasr
+                self.device = "cpu"
+                self.compute_type = "int4"
+                print(
+                    f"[stt] tinyasr v{tasr.version} loaded: model={os.path.basename(tasr.asr_path)} "
+                    f"vad={os.path.basename(tasr.vad_path)} langs={','.join(tasr.languages)} "
+                    f"beam={tasr.beam} threads={tasr.threads}",
+                    flush=True,
+                )
+                return True
+            except Exception as e:
+                print(f"[stt] tinyasr unavailable ({e}); falling back to faster-whisper", flush=True)
+                self.backend = "faster-whisper"
+                self._tinyasr = None
         if self.device == "cuda":
             if self._load_worker():
                 return True
@@ -259,6 +297,19 @@ class STT:
         language: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Transcribe audio. For multilingual models, task="translate" outputs English."""
+        if self.backend == "tinyasr" and self._tinyasr is not None:
+            if (task or "").strip().lower() == "translate":
+                return {
+                    "text": "",
+                    "error": "tinyasr backend only transcribes; use STT_BACKEND=faster-whisper for task=translate",
+                }
+            try:
+                res = self._tinyasr.transcribe(
+                    audio, sample_rate=sample_rate, language=language or self.language
+                )
+                return res
+            except Exception as e:
+                return {"text": "", "error": f"tinyasr error: {e}"}
         if self._worker is not None:
             return self._transcribe_worker(audio, task=task, language=language)
         if self._model is None:
@@ -285,7 +336,16 @@ class STT:
             return {"text": "", "error": str(e)}
 
     def get_info(self) -> Dict[str, Any]:
-        info: Dict[str, Any] = {
+        if self.backend == "tinyasr" and self._tinyasr is not None:
+            info: Dict[str, Any] = dict(self._tinyasr.info())
+            info.update({
+                "backend": "tinyasr",
+                "device": self.device,
+                "compute_type": self.compute_type,
+                "worker_pid": None,
+            })
+            return info
+        info = {
             "backend": "faster-whisper",
             "model": self.model_name,
             "device": self.device,
@@ -296,9 +356,17 @@ class STT:
         return info
 
     def health_check(self) -> bool:
+        if self.backend == "tinyasr" and self._tinyasr is not None:
+            return self._tinyasr._models is not None
         return self._model is not None or (self._worker is not None and self._worker.poll() is None)
 
     def unload(self):
+        if self._tinyasr is not None:
+            try:
+                self._tinyasr.close()
+            except Exception:
+                pass
+            self._tinyasr = None
         self._kill_worker()
         if self._model:
             del self._model

@@ -1376,7 +1376,7 @@ def main():
             voice_embedder = None
 
     console.print(
-        f"[dim]Config: lang={assistant_lang} ru_mode={ru_mode} stt={stt_model}/{stt.device}/{stt.compute_type} "
+        f"[dim]Config: lang={assistant_lang} ru_mode={ru_mode} stt={stt.get_info().get('backend', 'stt')}/{stt.get_info().get('model', stt_model)}/{stt.device}/{stt.compute_type} "
         f"stt_lang={stt_lang} tts={bool(tts)} memory={bool(memory)} presence={bool(presence)}[/dim]"
     )
 
@@ -1384,7 +1384,11 @@ def main():
     def build_info_payload() -> dict:
         plat_short, _plat_full = platform_names()
         vad_state = "speaking" if mic.speech_active.is_set() else "idle"
-        stt_label = f"faster-whisper {stt_model} / {stt.device} / {stt.compute_type}"
+        _stt_info = stt.get_info()
+        if _stt_info.get("backend") == "tinyasr":
+            stt_label = f"tinyasr {_stt_info.get('model', '')} / {stt.device} / {stt.compute_type}"
+        else:
+            stt_label = f"faster-whisper {stt_model} / {stt.device} / {stt.compute_type}"
         vlm_label = llm.model or "unknown"
         current_voice = getattr(tts, "voice", None) or runtime_settings.get("tts_voice") or piper_voice
         tts_label = f"Piper {current_voice}" if tts else "off"
@@ -1405,7 +1409,8 @@ def main():
                 "assistant_lang": assistant_lang,
                 "ru_mode": ru_mode,
                 "direct_ru": direct_ru,
-                "stt_model": stt_model,
+                "stt_backend": stt.get_info().get("backend", "faster-whisper"),
+                "stt_model": stt.get_info().get("model", stt_model),
                 "stt_lang": stt_lang,
                 "stt_device": stt.device,
                 "stt_compute_type": stt.compute_type,

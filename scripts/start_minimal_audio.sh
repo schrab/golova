@@ -25,7 +25,21 @@ export VLM_REPEAT_PENALTY="${VLM_REPEAT_PENALTY:-1.0}"
 export CT2_EN_RU_DIR="${CT2_EN_RU_DIR:-$HOME/models/ct2/opus-mt-en-ru}"
 export MEMORY_DB="${MEMORY_DB:-$HOME/golova-memory.db}"
 export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
-# CUDA Whisper worker is the default; STT_DEVICE=cpu reverts to the CPU path.
+# STT backend: tinyasr (Rust INT4 Zipformer, ~37 MB ru/en/uk model, CPU, C API) for direct
+# Russian; faster-whisper for English and Cosmos EN->RU translate. STT_BACKEND=faster-whisper
+# reverts Russian STT to Whisper (CUDA worker); STT_DEVICE=cpu reverts Whisper to CPU.
+if [ "$ASSISTANT_LANG" = "ru" ] && [ "$VLM_DIRECT_RU" = "1" ]; then
+  export STT_BACKEND="${STT_BACKEND:-tinyasr}"
+else
+  export STT_BACKEND="${STT_BACKEND:-faster-whisper}"
+fi
+export TINYASR_LIB="${TINYASR_LIB:-/opt/tinyasr/libtinyasr.so}"
+export TINYASR_MODEL_DIR="${TINYASR_MODEL_DIR:-$HOME/models/tinyasr}"
+export TINYASR_MODEL_FILE="${TINYASR_MODEL_FILE:-en-ru-uk.tzf}"
+export TINYASR_VAD_FILE="${TINYASR_VAD_FILE:-silero_vad.onnx}"
+export TINYASR_PARA_FILE="${TINYASR_PARA_FILE:-tinypar.tpar}"
+export TINYASR_BEAM="${TINYASR_BEAM:-4}"
+export TINYASR_THREADS="${TINYASR_THREADS:-4}"
 export STT_DEVICE="${STT_DEVICE:-cuda}"
 export STT_COMPUTE="${STT_COMPUTE:-auto}"
 # Echo cancellation (module-echo-cancel, webrtc) ON by default: MIC_SOURCE=i2s_aec_source and

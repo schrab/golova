@@ -1,7 +1,7 @@
 # Golova — Web Vision Chat on NVIDIA Jetson (EN + RU)
 
 Minimal, self-contained web vision chat for an NVIDIA Jetson Orin Nano with an IMX219 CSI camera (USB webcam fallback):
-live camera feed in the browser, Silero VAD, faster-whisper STT (CUDA fp16 worker, CPU fallback),
+live camera feed in the browser, Silero VAD, tinyasr Russian STT (INT4 Zipformer CPU, ~0.1 s/turn; faster-whisper CUDA/CPU fallback),
 Qwen3.5-4B VLM served by `llama-server` (live default since Dec 29 2026: Q4_K_M + mmproj Q8_0, `-t 4 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 --reasoning off`; answers Russian directly — `VLM_DIRECT_RU=1`; Qwen3.5-2B, Qwen3-VL-2B and memory-light LFM3-VL-2B remain switchable profiles),
 with Piper Russian TTS. In Russian mode complete VLM sentences are sent to the UI/Piper as they stream,
 overlapping TTS with VLM generation. The previous stack — Cosmos-Reason2-2B + the Russian "translation sandwich"
@@ -34,7 +34,7 @@ No Reachy robot control/motors, no wake word.
 
 ```
 I2S2 mic (INMP441, left ch) -> arecord hw (native S32_LE 2ch 48k) -> (L+R)/2 + 65-tap band-pass FIR (300-3700 Hz) + 3:1 decimation -> 16k mono -> gain (MIC_GAIN=30, tanh) -> Silero VAD (adaptive noise floor, never paused; webrtc AEC route default AEC_ENABLED=1, AEC_ENABLED=0 opts out to raw I2S)
-Silero VAD -> faster-whisper (language=ru, task=transcribe in direct_ru mode / task=translate in sandwich mode; CUDA fp16 worker, CPU fallback) -> RU transcript (UI/log)
+Silero VAD -> tinyasr en-ru-uk (INT4 Zipformer CPU; direct_ru language=ru task=transcribe; stt_time ~0.1 s) / faster-whisper fallback (CUDA fp16 worker, CPU fallback; task=translate in sandwich mode) -> RU transcript (UI/log)
 VAD speech_start during THINKING/SPEAKING -> barge-in: stop filler/paplay, cancel streaming/TTS, done{interrupted:true}, next utterance
 Camera (IMX219 CSI via nvarguscamerasrc/GStreamer) + RU transcript -> Qwen3-VL-2B (:8090) -> RU answer (streamed, direct_ru; VLM_DIRECT_RU=1)
   THINKING (after STT, before first TTS sentence) -> cached vowel-cycle filler "Ааа… Ооо… Ууу… Ыыы" via paplay on TTS_SINK (looped, volume 0.4)
@@ -64,7 +64,8 @@ golova/
 ├── run_web_vision_chat_minimal.py  # vision-only chat (port 8091)
 ├── app/
 │   ├── audio.py, camera.py, config.py, llm.py, pipeline.py, web.py
-│   ├── stt.py                      # faster-whisper wrapper (STT_DEVICE/STT_COMPUTE, CUDA worker client, CPU fallback)
+│   ├── stt.py                      # STT backend selector: tinyasr (ru) / faster-whisper (CUDA worker/CPU), env STT_BACKEND
+│   ├── tinyasr.py                  # ctypes wrapper for /opt/tinyasr/libtinyasr.so (INT4 Zipformer, VAD, tinypar)
 │   ├── stt_cuda_worker.py          # resident CUDA Whisper subprocess (isolated CUDA CTranslate2 wheel)
 │   ├── translate.py                # CT2 en->ru MarianMT translator (lazy-loaded; dormant sandwich path only)
 │   ├── streaming.py                # incremental sentence splitter + streaming translation/TTS pipeline
@@ -84,6 +85,7 @@ golova/
 │   ├── setup_cuda_stt.sh           # isolated CUDA CTranslate2 + cuDNN setup / --check
 │   ├── smoke_test.py               # smoke test (translator, Piper, STT, VLM health, memory, A2 assets)
 │   ├── test_stt_config.py          # STT_DEVICE/STT_COMPUTE resolution tests
+│   ├── test_tinyasr.py             # tinyasr backend selection/load/transcribe tests (boot WAV -> «Голова включается.»)
 │   ├── test_streaming.py           # offline streaming translation/TTS pipeline tests
 │   ├── test_recognition.py         # offline ONNX face/voice tests (5 cases)
 │   ├── test_camera.py              # offline Camera CSI/GStreamer + aspect tests (5 cases)
@@ -254,6 +256,9 @@ sudo systemctl stop golova-audio    # stays down until start/next boot
 | `STT_MODEL` | `small` (ru) / `base.en` (en) | faster-whisper model id |
 | `STT_LANG` | `ru` (ru) / `en` (en) | Whisper source language |
 | `STT_DEVICE` | `cuda` (launcher; validated) | `cuda` = isolated CUDA Whisper worker, `cpu` = old CPU path |
+| `STT_BACKEND` | `tinyasr` (ru direct) / `faster-whisper` (en, translate) | STT backend selector; `auto` picks tinyasr for ru and faster-whisper otherwise; fallback warning if tinyasr fails |
+| `TINYASR_LIB` / `TINYASR_MODEL_DIR` / `TINYASR_MODEL_FILE` / `TINYASR_VAD_FILE` / `TINYASR_PARA_FILE` | `/opt/tinyasr/libtinyasr.so` / `~/models/tinyasr` / `en-ru-uk.tzf` / `silero_vad.onnx` / `tinypar.tpar` | tinyasr C library and model/VAD/paragraph paths |
+| `TINYASR_BEAM` / `TINYASR_THREADS` | `4` / `4` | tinyasr file-pass beam width (1 = greedy faster) and thread count |
 | `STT_COMPUTE` | `auto` (`float16` on cuda, `int8` on cpu) | CTranslate2 compute type |
 | `STT_COMPUTE_TYPE` | unset | legacy alias used only when `STT_COMPUTE` is unset/`auto` |
 | `STT_CUDA_SITE` | `~/golova-cuda/ct2` | isolated CUDA CTranslate2 directory |
@@ -322,7 +327,7 @@ setsid nohup env ASSISTANT_LANG=en bash scripts/start_minimal_audio.sh >> ~/run_
   (0..1000 → %, `null` when unavailable → UI `--`; verified live: 0% at idle, 99.9% during a VLM
   request matching `tegrastats GR3D_FREQ 99%`); platform = `/proc/device-tree/model` short name
   (e.g. `Jetson Orin Nano`, full string in `title`).
-- Info grid rows (under Platform): `STT` (`faster-whisper <model> / <device> / <compute>`), `VLM`, `TTS`
+- Info grid rows (under Platform): `STT` (`tinyasr <model> / cpu / int4 (or faster-whisper <model> / <device> / <compute>)`), `VLM`, `TTS`
  (`Piper <voice>` or `off`), `VAD` (`Silero VAD <idle|speaking>`). The old `Status` row was removed; the top Controls status pill now shows live pipeline/STT stages pushed by the server (`listening / recording (Hearing speech...) / transcribing / thinking / speaking / muted`).
 - Speaker selector shows real PulseAudio sink descriptions (`pactl list sinks` → `Description`), or always one
   fallback entry (`Stub output (null sink)` / `Default output`) so it is never empty; selection uses the
@@ -400,6 +405,14 @@ pipeline waits for playback. The mic is never paused: VAD runs on its own thread
   (`textContent += msg.text`); rendered `static/index.html` with three sentence tokens and it showed the full
   concatenated answer in one bubble (no frontend change needed). Numbers and derivation are in
   `docs/Web-Vision-Chat-Documentation.md` §4.
+
+## tinyasr Russian STT backend (Dec 30 2026)
+
+- Integrated `https://github.com/dkaraush/tinyasr` (Rust INT4 Zipformer, Apache-2.0) as default STT for direct Russian. Built `libtinyasr.so` from source (Rust 1.97.1 via rustup; Cargo.toml crate-type rlib/staticlib/cdylib; `cargo build --release --features c-api`, ~36 s) and installed library + headers in `/opt/tinyasr/`. Models downloaded from repo `models/` into `~/models/tinyasr/`: `en-ru-uk.tzf` (37 MB unpacked; languages en/ru/uk), `silero_vad.onnx` (2.2 MB), `tinypar.tpar` (791 KB punctuation/paragraphs).
+- New `app/tinyasr.py`: ctypes wrapper for C API v10 (`tinyasr_load_file`, `tinyasr_set_threads`, `tinyasr_set_para_file`, `tinyasr_file_new/push/finish/next/free`); input mono float32 16 kHz [-1,1], whole-utterance `tinyasr_file_*` pass, returns `{text, language, duration, elapsed}`. `app/stt.py` adds `STT_BACKEND` (auto = tinyasr for `ru*`, faster-whisper otherwise; explicit `tinyasr` / `faster-whisper`) with warning + faster-whisper fallback if tinyasr library/model/language fails; `task="translate"` is rejected on tinyasr (Cosmos sandwich uses Whisper via launcher default). `STT.get_info()` reports backend tinyasr, model en-ru-uk.tzf, device cpu, compute_type int4; `run_web_vision_chat_audio.py` info label/config now show `tinyasr en-ru-uk.tzf / cpu / int4` and add `stt_backend`.
+- Launcher `scripts/start_minimal_audio.sh` defaults for `ASSISTANT_LANG=ru` + `VLM_DIRECT_RU=1`: `STT_BACKEND=tinyasr`, `TINYASR_LIB=/opt/tinyasr/libtinyasr.so`, `TINYASR_MODEL_DIR=$HOME/models/tinyasr`, `TINYASR_MODEL_FILE=en-ru-uk.tzf`, `TINYASR_VAD_FILE=silero_vad.onnx`, `TINYASR_PARA_FILE=tinypar.tpar`, `TINYASR_BEAM=4`, `TINYASR_THREADS=4`. English and `VLM_DIRECT_RU=0` default to `STT_BACKEND=faster-whisper`. Rollback Russian STT to Whisper: `STT_BACKEND=faster-whisper` (e.g. in the golova-audio systemd drop-in); `TINYASR_BEAM=1` = faster greedy pass, 4 = higher-accuracy second pass.
+- Tests: new `scripts/test_tinyasr.py` 3/3 (backend resolution/env; missing-library TinyASRUnavailable; live boot WAV `assets/boot_golova.wav` -> «Голова включается.» in ~0.10 s plus STT-wrapper numeric array/translate-error checks); `scripts/test_stt_config.py` still passes.
+- Live verification (Dec 30 2026): restarted golova-audio; log `[stt] tinyasr v10 loaded: model=en-ru-uk.tzf vad=silero_vad.onnx langs=en,ru,uk beam=4 threads=4`, warmup 0.0 s, Config `stt=tinyasr/en-ru-uk.tzf/cpu/int4`; no `stt_cuda_worker` process; MemAvailable ~2.77 GB (CUDA Whisper worker's ~1.5 GB freed). Live Russian mic turns: «Расскажи что-нибудь о черепахах.» stt_time **0.11 s**; «Хорошо, ты очень качественно распознаёшь речь.» **0.15 s**; «Три корабля лавировали, лавировали, да не вылавировали.» **0.15 s** (Whisper was ~1.5 s). User confirmed live: working fine and much better than Whisper. Very short/noisy overlapping segment still yielded empty/one mishear as before; overall STT time ~0.06–0.16 s.
 
 ## Audio pipeline: AEC, thinking filler, barge-in (Dec 24 2026)
 

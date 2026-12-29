@@ -16,7 +16,7 @@
 | VLM server (lightweight/fast profile) | `lfm3-vl-2b.service` | **8090** | LFM3-VL-2B Q4_K_M + mmproj Q8_0 served by upstream llama.cpp b13805; direct Russian; 24-layer hybrid (6 global attn) with small KV; profile `lfm3` |
 | VLM server (revert) | `cosmos-llama.service` | **8090** | Cosmos-Reason2-2B Q4_K_M + mmproj served by llama.cpp; EN->RU sandwich (`VLM_DIRECT_RU=0`) |
 | Minimal Web Vision Chat | `run_web_vision_chat_minimal.py` | **8091** | Web UI + live camera feed + periodic VLM queries (no audio) |
-| Web Vision Chat + Audio | `run_web_vision_chat_audio.py` | **8092** | Web UI + mic + Silero VAD + faster-whisper STT + VLM (Qwen3.5-4B direct Russian default; Qwen3.5-2B/Qwen3-VL-2B switchable; Cosmos + CT2 sandwich revert) + Piper TTS (static head, no Reachy motors) |
+| Web Vision Chat + Audio | `run_web_vision_chat_audio.py` | **8092** | Web UI + mic + Silero VAD + tinyasr Russian STT (faster-whisper fallback) + VLM (Qwen3.5-4B direct Russian default; Qwen3.5-2B/Qwen3-VL-2B switchable; Cosmos + CT2 sandwich revert) + Piper TTS (static head, no Reachy motors) |
 | A2 presence / auto-enrollment | `app/presence.py`, `app/recognition.py` | — | ONNX UltraFace detector, InsightFace w600k_mbf face embedder (512-d), WeSpeaker ResNet34 voice embedder (256-d, NumPy Kaldi fbank); presence trigger, look description, name learning |
 
 **Data flow (audio version, default Russian mode `ASSISTANT_LANG=ru`):**
@@ -24,7 +24,7 @@
 I2S2 mics (2x INMP441: left ch0 L/R->GND, right ch1 L/R->3.3V) -> stereo PipeWire AEC/raw (channels=2) or ALSA S32_LE 2ch 48k -> app/mic_array.py stereo_to_mono (MIC_DOWNMIX=avg default) + band-pass FIR (ALSA fallback) -> 16k mono -> MIC_VAD_GAIN / MIC_GAIN (tanh) -> Silero VAD (adaptive noise floor; webrtc AEC default AEC_ENABLED=1 channels=2, 0 opts out to raw I2S)
     |  (VAD on its own thread; mic never paused; speech_start during THINKING/SPEAKING -> barge-in)
     v
-faster-whisper small (CUDA fp16 worker; CPU fallback)
+tinyasr en-ru-uk.tzf INT4 Zipformer CPU (stt_time ~0.1 s; default for direct Russian) / faster-whisper small CUDA fp16 worker (fallback + translate)
     |  direct_ru (VLM_DIRECT_RU=1, default): task="transcribe" -> Russian transcript
     |  sandwich (VLM_DIRECT_RU=0, Cosmos revert): task="translate" -> English transcript
     v
@@ -139,6 +139,14 @@ English mode (`ASSISTANT_LANG=en`) runs the original path: English STT (base.en)
 - **Architecture / memory:** 24-layer LFM3 backbone = 13 gated short convolutions + 5 sliding-window attention + 6 global attention; per model card 128K context needs ~1.6 GB KV at 16-bit; Golova runs 4096 ctx + q8_0 KV (tiny). Measured llama-server RSS ~2.63 GB, MemAvailable ~2.17–2.37 GB (Qwen3.5-4B: RSS ~3.99 GB / ~300–785 MB).
 - **Profile / live:** profile `lfm3` (aliases lfm3/lfm3-vl/lfm3-vl-2b/lfm3-vl-2b-q4) in control/runtime/helper/`switch_vlm.sh`; switch sets `VLM_DIRECT_RU=1`, `VLM_REPEAT_PENALTY=1.1` (model card: temperature 0.1, top_k 50, top_p 1.0, min_p 0, repeat_penalty 1.1). Live switch verified: `lfm3-vl-2b` active, VLM/chat 200, runtime `vlm_profile=lfm3`, profile API lists lfm3 active; reasoning empty (no `<think>`).
 - **Speed / quality:** text 45 tokens in 1.20 s (decode ~44 tok/s); 640×480 frame (359 prompt tokens) 17 tokens in ~1.05–1.20 s (prompt eval ~554–780 tok/s). Caveat: Russian scene answer called the man «женщина» at temp 0 and recommended sampling; text answer confused Jetson Orin Nano with Intel. Model card warns not recommended for multi-turn/complex reasoning. Rollback: `bash scripts/switch_vlm.sh qwen35-4b` (or qwen35/qwen/cosmos).
+
+### tinyasr Russian STT backend (Dec 30 2026)
+
+- Integrated `https://github.com/dkaraush/tinyasr` (Rust INT4 Zipformer, Apache-2.0) as default STT for direct Russian. Built `libtinyasr.so` from source (Rust 1.97.1 via rustup; Cargo.toml crate-type rlib/staticlib/cdylib; `cargo build --release --features c-api`, ~36 s) and installed library + headers in `/opt/tinyasr/`. Models downloaded from repo `models/` into `~/models/tinyasr/`: `en-ru-uk.tzf` (37 MB unpacked; languages en/ru/uk), `silero_vad.onnx` (2.2 MB), `tinypar.tpar` (791 KB punctuation/paragraphs).
+- New `app/tinyasr.py`: ctypes wrapper for C API v10 (`tinyasr_load_file`, `tinyasr_set_threads`, `tinyasr_set_para_file`, `tinyasr_file_new/push/finish/next/free`); input mono float32 16 kHz [-1,1], whole-utterance `tinyasr_file_*` pass, returns `{text, language, duration, elapsed}`. `app/stt.py` adds `STT_BACKEND` (auto = tinyasr for `ru*`, faster-whisper otherwise; explicit `tinyasr` / `faster-whisper`) with warning + faster-whisper fallback if tinyasr library/model/language fails; `task="translate"` is rejected on tinyasr (Cosmos sandwich uses Whisper via launcher default). `STT.get_info()` reports backend tinyasr, model en-ru-uk.tzf, device cpu, compute_type int4; `run_web_vision_chat_audio.py` info label/config now show `tinyasr en-ru-uk.tzf / cpu / int4` and add `stt_backend`.
+- Launcher `scripts/start_minimal_audio.sh` defaults for `ASSISTANT_LANG=ru` + `VLM_DIRECT_RU=1`: `STT_BACKEND=tinyasr`, `TINYASR_LIB=/opt/tinyasr/libtinyasr.so`, `TINYASR_MODEL_DIR=$HOME/models/tinyasr`, `TINYASR_MODEL_FILE=en-ru-uk.tzf`, `TINYASR_VAD_FILE=silero_vad.onnx`, `TINYASR_PARA_FILE=tinypar.tpar`, `TINYASR_BEAM=4`, `TINYASR_THREADS=4`. English and `VLM_DIRECT_RU=0` default to `STT_BACKEND=faster-whisper`. Rollback Russian STT to Whisper: `STT_BACKEND=faster-whisper` (e.g. in the golova-audio systemd drop-in); `TINYASR_BEAM=1` = faster greedy pass, 4 = higher-accuracy second pass.
+- Tests: new `scripts/test_tinyasr.py` 3/3 (backend resolution/env; missing-library TinyASRUnavailable; live boot WAV `assets/boot_golova.wav` -> «Голова включается.» in ~0.10 s plus STT-wrapper numeric array/translate-error checks); `scripts/test_stt_config.py` still passes.
+- Live verification (Dec 30 2026): restarted golova-audio; log `[stt] tinyasr v10 loaded: model=en-ru-uk.tzf vad=silero_vad.onnx langs=en,ru,uk beam=4 threads=4`, warmup 0.0 s, Config `stt=tinyasr/en-ru-uk.tzf/cpu/int4`; no `stt_cuda_worker` process; MemAvailable ~2.77 GB (CUDA Whisper worker's ~1.5 GB freed). Live Russian mic turns: «Расскажи что-нибудь о черепахах.» stt_time **0.11 s**; «Хорошо, ты очень качественно распознаёшь речь.» **0.15 s**; «Три корабля лавировали, лавировали, да не вылавировали.» **0.15 s** (Whisper was ~1.5 s). User confirmed live: working fine and much better than Whisper. Very short/noisy overlapping segment still yielded empty/one mishear as before; overall STT time ~0.06–0.16 s.
 
 ### Model files
 - `/home/enochroot/models/Cosmos-Reason2-2B-GGUF/Cosmos-Reason2-2B-Q4_K_M.gguf`
@@ -550,6 +558,9 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8092/   # -> 200
 | `STT_MODEL` | `small` (ru) / `base.en` (en) | faster-whisper model id (multilingual required for ru / translate) |
 | `STT_LANG` | `ru` (ru) / `en` (en) | Whisper source language |
 | `STT_DEVICE` | launcher sets `cuda` | `cuda` = resident CUDA Whisper worker, `cpu` = in-process CPU path (revert) |
+| `STT_BACKEND` | tinyasr (ru direct) / faster-whisper (en, translate) | `auto` picks tinyasr for ru, faster-whisper otherwise; tinyasr failure falls back to faster-whisper |
+| `TINYASR_LIB` / `TINYASR_MODEL_DIR` / `TINYASR_MODEL_FILE` / `TINYASR_VAD_FILE` / `TINYASR_PARA_FILE` | /opt/tinyasr/libtinyasr.so / ~/models/tinyasr / en-ru-uk.tzf / silero_vad.onnx / tinypar.tpar | tinyasr library + model/VAD/paragraph paths |
+| `TINYASR_BEAM` / `TINYASR_THREADS` | 4 / 4 | tinyasr second-pass beam width (1 faster greedy) / threads |
 | `STT_COMPUTE` | `auto` → `float16` on cuda / `int8` on cpu | CTranslate2 compute type |
 | `STT_COMPUTE_TYPE` | unset | legacy alias used only if `STT_COMPUTE` is unset/`auto` |
 | `STT_CUDA_SITE` | `~/golova-cuda/ct2` | isolated CUDA CTranslate2 directory used by the worker |
