@@ -807,6 +807,12 @@ def process_utterance(
                     f"forced_tool={forced_tool} pre_tool={pre_tool_done} followup={followup} vision={vision_intent}",
                     flush=True,
                 )
+                print(
+                    f"[vision] frame_attached={attach_frame is not None} "
+                    f"bytes={len(attach_frame) if isinstance(attach_frame, (str, bytes)) else 0} "
+                    f"intent={vision_intent} forced_tool={forced_tool}",
+                    flush=True,
+                )
             except Exception as e:
                 print(f"[conv] history build error: {e}")
                 use_history = False
@@ -876,16 +882,18 @@ def process_utterance(
             if tc is not None:
                 tc.attach_pipeline(pipeline)
         cancel_ev = tc.cancel_event if tc is not None else None
+        llm_final_meta: dict = {}
+        tool_events = 0
         try:
             try:
                 if use_history and history_messages is not None:
                     def _execute_tool_call(tool_name, tool_args):
                         return execute_tool(tool_name, tool_args, memory=memory)
 
-                    # Forced pre-tool already ran (tools=None for final answer); pure
-                    # vision turns get no tools at all so the model cannot spend
-                    # rounds on spurious calls and answers from the image.
-                    loop_tools = [] if (pre_tool_done or vision_intent) else tool_defs
+                    # Keep the request shape constant (same tools array every turn)
+                    # so the llama.cpp prompt prefix stays cache-stable. Vision
+                    # turns rely on the system-prompt rule to avoid spurious calls.
+                    loop_tools = tool_defs
                     loop_forced = None if pre_tool_done else forced_tool
                     for kind, payload in _iter_tool_loop_cancellable(
                         llm, history_messages, loop_tools, _execute_tool_call, cancel_ev,
@@ -903,7 +911,13 @@ def process_utterance(
                             if pipeline is not None:
                                 pipeline.feed(content)
                             console.print(content, end="")
+                        elif kind == "final":
+                            try:
+                                llm_final_meta = (payload or {}).get("meta") or {}
+                            except Exception:
+                                pass
                         elif kind == "tool":
+                            tool_events += 1
                             try:
                                 print(
                                     f"\n[tools] {payload.get('name')}({payload.get('arguments')}) "
@@ -919,6 +933,8 @@ def process_utterance(
                         on_thread=(tc.track_thread if tc is not None else None),
                         few_shot=few_shot_arg,
                     ):
+                        if meta:
+                            llm_final_meta = meta
                         if _cancelled():
                             break
                         if content:
@@ -933,6 +949,17 @@ def process_utterance(
                 print(f"VLM query error: {e}")
             vlm_time = time.perf_counter() - t_vlm
             console.print()
+            try:
+                _timings = llm_final_meta.get("timings") or {}
+                print(
+                    f"[llm] rounds={tool_events + 1} tool_events={tool_events} "
+                    f"prompt_tokens={llm_final_meta.get('prompt_tokens')} "
+                    f"cache_n={_timings.get('cache_n')} prompt_n={_timings.get('prompt_n')} "
+                    f"frame_attached={bool(frame)} vision={vision_intent} forced_tool={forced_tool}",
+                    flush=True,
+                )
+            except Exception:
+                pass
 
             if _cancelled():
                 if filler is not None:
@@ -1092,10 +1119,23 @@ def process_utterance(
 
             if use_history and conversation is not None and history_messages is not None:
                 try:
-                    new_msgs = history_messages[history_prefix_len:]
-                    if new_msgs and new_msgs[-1].get("role") != "assistant":
-                        new_msgs = list(new_msgs) + [{"role": "assistant", "content": en_answer or answer}]
-                    conversation.extend(new_msgs)
+                    clean_answer = sanitize_assistant_text(en_answer or answer)
+                    degenerate = (
+                        len(clean_answer) < 8
+                        or clean_answer.strip(" .") in ("Голова не знает", "Голова не помнит")
+                    )
+                    if degenerate:
+                        print(f"[conv] skipped degenerate answer in history: {clean_answer!r}", flush=True)
+                        new_msgs = []
+                    else:
+                        new_msgs = history_messages[history_prefix_len:]
+                        if new_msgs and new_msgs[-1].get("role") == "assistant":
+                            new_msgs = list(new_msgs)
+                            new_msgs[-1] = {**new_msgs[-1], "content": clean_answer}
+                        elif new_msgs:
+                            new_msgs = list(new_msgs) + [{"role": "assistant", "content": clean_answer}]
+                    if new_msgs:
+                        conversation.extend(new_msgs)
                     print(
                         f"[conv] committed messages={len(new_msgs)} turns={len(conversation)} tokens={conversation.tokens()}",
                         flush=True,

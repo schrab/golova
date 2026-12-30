@@ -69,8 +69,8 @@ class ConversationHistory:
     """In-memory chat history with oldest-turn trimming and last-image retention."""
 
     def __init__(self, max_turns: Optional[int] = None, max_tokens: Optional[int] = None):
-        self.max_turns = int(max_turns if max_turns is not None else _env_int("CONVERSATION_MAX_TURNS", 6))
-        self.max_tokens = int(max_tokens if max_tokens is not None else _env_int("CONVERSATION_MAX_TOKENS", 1500))
+        self.max_turns = int(max_turns if max_turns is not None else _env_int("CONVERSATION_MAX_TURNS", 4))
+        self.max_tokens = int(max_tokens if max_tokens is not None else _env_int("CONVERSATION_MAX_TOKENS", 700))
         self.messages: list[dict[str, Any]] = []
 
     @staticmethod

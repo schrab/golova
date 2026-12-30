@@ -212,6 +212,8 @@ class LLM:
                 saw_content = False
                 tool_calls_acc: dict[int, dict] = {}
                 finish_reason = None
+                last_timings: dict = {}
+                prompt_tokens_seen = None
 
                 def _tool_calls_list() -> list[dict]:
                     out = []
@@ -235,6 +237,10 @@ class LLM:
                     calls = _tool_calls_list()
                     if calls:
                         meta["tool_calls"] = calls
+                    if last_timings:
+                        meta["timings"] = dict(last_timings)
+                    if prompt_tokens_seen is not None:
+                        meta["prompt_tokens"] = prompt_tokens_seen
                     if extra:
                         meta.update(extra)
                     return meta
@@ -265,7 +271,11 @@ class LLM:
                             return
                         try:
                             data = json.loads(line[5:])
+                            if isinstance(data.get("timings"), dict):
+                                last_timings.update(data["timings"])
                             usage = data.get("usage")
+                            if isinstance(usage, dict) and usage.get("prompt_tokens") is not None:
+                                prompt_tokens_seen = usage.get("prompt_tokens")
                             choice = (data.get("choices") or [{}])[0]
                             if choice.get("finish_reason"):
                                 finish_reason = choice.get("finish_reason")

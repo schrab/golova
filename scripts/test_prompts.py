@@ -103,7 +103,9 @@ def test_default_pack_v2_loads(_tmp=None):
                    "only the value", "55,7 градуса,", "no special symbols", "recall_memory first",
                    "look at the camera", "«Голова не знает»"):
         assert needle in pack.system_prompt, needle
-    assert len(pack.system_prompt) <= 1600, len(pack.system_prompt)
+    assert len(pack.system_prompt) <= 1750, len(pack.system_prompt)
+    assert "Не добавляй в конец ответа" in pack.system_prompt
+    assert "Не вызывай инструменты для вопросов о том, что видно в камере" in pack.system_prompt
     assert "°C" not in pack.system_prompt and "℃" not in pack.system_prompt
     assert "Цельсия" not in pack.system_prompt
     assert list(pack.tools) == ["get_time", "get_date", "get_system_stats", "recall_memory"], pack.tools

@@ -811,7 +811,7 @@ class MemoryStore:
         labels = pack.memory_labels
         persona_limit = PERSONA_MAX_TOKENS
         if getattr(pack, "schema_version", 1) >= 2 and persona == (pack.system_prompt or ""):
-            persona_limit = 400  # v2 universal rules prompt (~382 tokens) must not truncate
+            persona_limit = 430  # v2 universal rules prompt (~405 tokens) must not truncate
         parts = [clamp_text(persona, persona_limit)]
         if mode == "recall":
             day_start = local_day_start(now)

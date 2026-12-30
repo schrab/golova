@@ -23,7 +23,7 @@ Env overrides (read at import, and overridable per PresenceLoop instance):
   PRESENCE_SUSTAINED_SECS=3.0    sustained face threshold
   PRESENCE_ABSENT_RESET_SECS=5.0 face-absent reset threshold
   SILENT_TIMEOUT_SECS=12.0       silence before one re-engagement follow-up
-  PRESENCE_FOLLOWUP_ENABLED=1    gate for silent follow-ups (1 = on)
+  PRESENCE_FOLLOWUP_ENABLED=0    gate for silent follow-ups (default off until main path stable; 1 = on)
   PRESENCE_FOLLOWUP_IDLE_SECS=30 no follow-up this soon after a user utterance
   PRESENCE_FOLLOWUP_MIN_GAP_SECS=30 min gap between follow-ups
   PRESENCE_FRAME_DELTA_THRESHOLD=0.02 coarse 8x8 frame-delta threshold for signature change
@@ -72,7 +72,7 @@ PRESENCE_POLL_SECS = _env_float("PRESENCE_POLL_SECS", 2.5)
 SUSTAINED_LOOK_SECS = _env_float("PRESENCE_SUSTAINED_SECS", 3.0)
 FACE_ABSENT_RESET_SECS = _env_float("PRESENCE_ABSENT_RESET_SECS", 5.0)
 SILENT_TIMEOUT_SECS = _env_float("SILENT_TIMEOUT_SECS", 12.0)
-PRESENCE_FOLLOWUP_ENABLED = os.getenv("PRESENCE_FOLLOWUP_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+PRESENCE_FOLLOWUP_ENABLED = os.getenv("PRESENCE_FOLLOWUP_ENABLED", "0").strip().lower() not in ("0", "false", "no", "off")
 PRESENCE_FOLLOWUP_IDLE_SECS = _env_float("PRESENCE_FOLLOWUP_IDLE_SECS", 30.0)
 PRESENCE_FOLLOWUP_MIN_GAP_SECS = _env_float("PRESENCE_FOLLOWUP_MIN_GAP_SECS", 30.0)
 PRESENCE_FRAME_DELTA_THRESHOLD = _env_float("PRESENCE_FRAME_DELTA_THRESHOLD", 0.02)

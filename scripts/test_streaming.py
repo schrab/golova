@@ -143,6 +143,17 @@ def test_sanitize_assistant_text():
     assert sanitize_assistant_text("Я не помню") == "Голова не помнит"
     assert "°" not in sanitize_assistant_text("60°C и 21℃")
     assert sanitize_assistant_text("  Обычный ответ.  ") == "Обычный ответ."
+    # Trailing degenerate tail after a complete sentence is stripped.
+    assert sanitize_assistant_text("Сейчас 12:35. Голова не помнит.") == "Сейчас 12:35."
+    assert sanitize_assistant_text("Вижу стол. Голова не знает") == "Вижу стол."
+    # Leading see/know prefixes stripped only before fact markers.
+    assert sanitize_assistant_text("Голова видит, что тебя зовут Александр.") == "тебя зовут Александр."
+    assert sanitize_assistant_text("Голова знает, что сейчас 12:35.") == "сейчас 12:35."
+    assert sanitize_assistant_text("Голова видит: на столе чашка.") == "Голова видит: на столе чашка."
+    # Remaining first-person slips rewritten.
+    assert sanitize_assistant_text("Я вижу стол") == "Голова видит стол"
+    assert sanitize_assistant_text("Это верно. Сейчас 12:35.") == "Сейчас 12:35."
+    assert "°" not in sanitize_assistant_text("Температура 60 градусов.")
 
 
 def test_process_utterance_streaming_ru():

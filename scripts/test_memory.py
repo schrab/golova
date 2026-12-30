@@ -249,8 +249,8 @@ def test_prompt_over_budget_clamps(tmp):
 
 def test_persona_length(_tmp=None):
     # v2 neutral prompt carries universal rules; budget raised from legacy 480 chars.
-    assert len(HOST_PERSONA_RU) <= 1600
-    assert memory_mod.estimate_tokens(HOST_PERSONA_RU) <= 400
+    assert len(HOST_PERSONA_RU) <= 1750
+    assert memory_mod.estimate_tokens(HOST_PERSONA_RU) <= 430
 
 
 def test_persona_third_person_rule(_tmp=None):
@@ -551,9 +551,9 @@ def test_process_utterance_logging(tmp):
             DUMMY_AUDIO, stt=FakeSTT(), llm=llm, cam=FakeCam(), broadcaster=bc,
             ru_mode=True, memory=mem,
         )
-        assert ans == "Я вижу флаг на стене."
+        assert ans == "Голова видит флаг на стене."  # sanitizer: Я вижу -> Голова видит
         assert [m["type"] for m in bc.msgs] == ["transcript", "token", "done"]
-        assert bc.msgs[2]["ru"] == "Я вижу флаг на стене."
+        assert bc.msgs[2]["ru"] == "Голова видит флаг на стене."
         assert llm.calls[0]["system_prompt"].startswith("You are Golova")
         assert "Собеседник: незнакомец." in llm.calls[0]["system_prompt"]
         assert "Today so far:" not in llm.calls[0]["system_prompt"]
@@ -563,7 +563,7 @@ def test_process_utterance_logging(tmp):
         assert ev["kind"] == "utterance"
         assert ev["text_en"] == "What is on the camera?"
         assert ev["answer_en"] == "I see a flag on the wall."
-        assert ev["answer_ru"] == "Я вижу флаг на стене."
+        assert ev["answer_ru"] == "Голова видит флаг на стене."
         assert ev["speaker_id"] is None
         assert ev["frame_b64_ref"] is None
     finally:

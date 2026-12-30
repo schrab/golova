@@ -95,9 +95,11 @@ def infer_forced_tool(text: str) -> Optional[str]:
 
 
 _VISION_INTENT_RE = re.compile(
-    r"(?:видишь|вижу|видит|кадр|картинк|изображени|цвет|покажи|посмотри|глянь|"
+    r"(?:видишь|вижу|видит|кадр|картинк|изображени|цвет|покажи|показываю|показываешь|"
+    r"посмотри|глянь|видно|на экране|держу|держишь|держит|пальц|палец|"
+    r"прочти|прочитай|прочитать|текст|надпис|"
     r"что это|что там|что на|что вокруг|"
-    r"\b(?:look|see|image|picture|frame|color|colour)\b)",
+    r"\b(?:look|see|image|picture|frame|color|colour|fingers?)\b)",
     re.IGNORECASE,
 )
 

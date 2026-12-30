@@ -20,6 +20,7 @@ from app.tools import (
     get_system_stats,
     get_time,
     infer_forced_tool,
+    is_vision_intent,
     parse_lfm3_tool_call,
     recall_memory,
     tools_for_names,
@@ -119,6 +120,10 @@ def test_execute_tool_errors_and_xml_parser():
     assert infer_forced_tool("Как меня зовут?") == "recall_memory"
     assert infer_forced_tool("Назови моё имя") == "recall_memory"
     assert infer_forced_tool("Что ты видишь на кадре?") is None
+    assert is_vision_intent("Сколько пальцев я показываю?")
+    assert is_vision_intent("Прочти текст на экране")
+    assert is_vision_intent("Что я держу в руке?")
+    assert infer_forced_tool("Сколько пальцев я показываю?") is None
     assert infer_forced_tool("А подробнее?") is None
     print("  tools:", TOOL_NAMES)
 

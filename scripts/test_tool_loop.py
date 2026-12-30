@@ -174,12 +174,8 @@ class _RecordingLLM:
                            "tool_names": [m.get("name") for m in messages if m.get("role") == "tool"]})
         if any(m.get("role") == "tool" for m in messages):
             yield ("Ответ по инструменту.", {"done": True})
-        elif tools:
-            yield ("", {"done": True, "tool_calls": [{
-                "id": "c1", "type": "function",
-                "function": {"name": "get_time", "arguments": "{}"},
-            }]})
         else:
+            # Compliant model: prompt rule prevents spurious calls on vision turns.
             yield ("Вижу стол.", {"done": True})
 
 
@@ -210,17 +206,19 @@ def test_vision_intent_helper():
     assert not is_vision_intent("Сколько свободной памяти?")
 
 
-def test_vision_turn_passes_no_tools():
+def test_vision_turn_passes_tools_no_spurious_calls():
+    # Constant request shape: tools are always sent (cache-stable prefix);
+    # a compliant model answers from the image without calling any tool.
     ans, llm, _bc, _tts = _run_turn("Что ты видишь?")
     assert ans == "Вижу стол.", ans
-    assert llm.calls and llm.calls[0]["tools"] is None, llm.calls
-    assert all(c["tools"] is None for c in llm.calls)
+    assert llm.calls and llm.calls[0]["tools"], llm.calls
+    assert all(not c["tool_names"] for c in llm.calls), llm.calls
 
 
 def test_vision_plus_time_forces_tool_first():
     ans, llm, _bc, _tts = _run_turn("Который час и что видишь?")
     assert ans == "Ответ по инструменту.", ans
-    assert llm.calls and llm.calls[0]["tools"] is None, llm.calls
+    assert llm.calls and llm.calls[0]["tools"], llm.calls  # constant tools shape
     assert "get_time" in llm.calls[0]["tool_names"], llm.calls
 
 
@@ -238,7 +236,7 @@ def main():
         test_loop_cap_forces_final_without_tools,
         test_repeated_tool_call_nudges_and_forces_final,
         test_vision_intent_helper,
-        test_vision_turn_passes_no_tools,
+        test_vision_turn_passes_tools_no_spurious_calls,
         test_vision_plus_time_forces_tool_first,
         test_nonvision_turn_passes_tools,
     ]
