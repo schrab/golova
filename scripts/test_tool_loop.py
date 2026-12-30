@@ -9,7 +9,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from app.tools import run_tool_loop, parse_lfm3_tool_call
+from app.tools import run_tool_loop, parse_lfm3_tool_call, is_vision_intent
 
 
 def test_openai_tool_calls_then_final():
@@ -128,12 +128,119 @@ def test_repeated_tool_call_nudges_and_forces_final():
     assert any("уже вызывался" in str(m.get("content")) for m in messages)
 
 
+
+
+class _FakeSTT:
+    def __init__(self, text):
+        self.text = text
+
+    def transcribe(self, audio, sample_rate=16000, task=None, language=None):
+        return {"text": self.text, "duration": 1.0}
+
+
+class _FakeCam:
+    def read_live(self):
+        return "AAAA"
+
+
+class _FakeBC:
+    def __init__(self):
+        self.msgs = []
+
+    def send(self, m):
+        self.msgs.append(dict(m))
+
+
+class _FakeTTS:
+    def __init__(self):
+        self.spoken = []
+
+    def speak(self, text):
+        self.spoken.append(text)
+
+    def stop_playback(self):
+        pass
+
+
+class _RecordingLLM:
+    system_prompt = "You are Golova."
+
+    def __init__(self):
+        self.calls = []
+
+    def generate_stream_messages(self, messages, tools=None, tool_choice="auto", **kw):
+        self.calls.append({"tools": tools, "tool_choice": tool_choice,
+                           "roles": [m.get("role") for m in messages],
+                           "tool_names": [m.get("name") for m in messages if m.get("role") == "tool"]})
+        if any(m.get("role") == "tool" for m in messages):
+            yield ("Ответ по инструменту.", {"done": True})
+        elif tools:
+            yield ("", {"done": True, "tool_calls": [{
+                "id": "c1", "type": "function",
+                "function": {"name": "get_time", "arguments": "{}"},
+            }]})
+        else:
+            yield ("Вижу стол.", {"done": True})
+
+
+def _run_turn(text):
+    import numpy as np
+    import run_web_vision_chat_audio as chat
+    from app.conversation import ConversationHistory
+
+    llm = _RecordingLLM()
+    bc = _FakeBC()
+    tts = _FakeTTS()
+    ans = chat.process_utterance(
+        np.zeros(1600, dtype=np.float32),
+        stt=_FakeSTT(text), llm=llm, cam=_FakeCam(), broadcaster=bc,
+        ru_mode=True, direct_ru=True, tts=tts, memory=None,
+        conversation=ConversationHistory(),
+    )
+    return ans, llm, bc, tts
+
+
+def test_vision_intent_helper():
+    assert is_vision_intent("Что ты видишь?")
+    assert is_vision_intent("Что это на картинке?")
+    assert is_vision_intent("Какого цвета стена в кадре?")
+    assert is_vision_intent("Покажи изображение")
+    assert not is_vision_intent("Который сейчас час?")
+    assert not is_vision_intent("Расскажи про черепах")
+    assert not is_vision_intent("Сколько свободной памяти?")
+
+
+def test_vision_turn_passes_no_tools():
+    ans, llm, _bc, _tts = _run_turn("Что ты видишь?")
+    assert ans == "Вижу стол.", ans
+    assert llm.calls and llm.calls[0]["tools"] is None, llm.calls
+    assert all(c["tools"] is None for c in llm.calls)
+
+
+def test_vision_plus_time_forces_tool_first():
+    ans, llm, _bc, _tts = _run_turn("Который час и что видишь?")
+    assert ans == "Ответ по инструменту.", ans
+    assert llm.calls and llm.calls[0]["tools"] is None, llm.calls
+    assert "get_time" in llm.calls[0]["tool_names"], llm.calls
+
+
+def test_nonvision_turn_passes_tools():
+    ans, llm, _bc, _tts = _run_turn("Расскажи про черепах")
+    # Tools are offered on non-vision turns; the fake model answers directly here.
+    assert llm.calls and llm.calls[0]["tools"], llm.calls
+    names = [t["function"]["name"] for t in llm.calls[0]["tools"]]
+    assert "get_time" in names and "recall_memory" in names, names
+
 def main():
     tests = [
         test_openai_tool_calls_then_final,
         test_xml_tool_call_fallback,
         test_loop_cap_forces_final_without_tools,
         test_repeated_tool_call_nudges_and_forces_final,
+        test_vision_intent_helper,
+        test_vision_turn_passes_no_tools,
+        test_vision_plus_time_forces_tool_first,
+        test_nonvision_turn_passes_tools,
     ]
     ok = True
     for fn in tests:

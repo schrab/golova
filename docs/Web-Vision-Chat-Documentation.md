@@ -1226,3 +1226,12 @@ Prompts/persona/few-shot/examples and templates live in JSON packs under `prompt
   **Decision:** switched live default to **qwen35 (Qwen3.5-2B)** — clearly better Russian grammar, brevity and identity with tools intact; slower decode accepted. Rollback: `bash scripts/switch_vlm.sh lfm3`. Qwen3.5-4B not used (too tight).
 - **Tests:** `test_presence.py` gains gating tests (recent utterance blocks; unchanged signature blocks then frame change fires; min-gap + `PRESENCE_FOLLOWUP_ENABLED=0`; text-turn face-set gate) with legacy follow-up tests using permissive gate params; `test_prompts.py` asserts universal rules; `test_tools.py` asserts compact stats format + name/location hints; existing suites pass.
 
+
+## Vision-turn tool fix (Dec 30 2026)
+
+- Regression: Qwen3.5-2B vision turn took 8.11 s with spurious get_date/get_time/get_system_stats/recall_memory calls prepended. Root cause: tools are sent on every request with tool_choice="auto" and the system prompt says ALWAYS call tools.
+- Fix: `app/tools.py::is_vision_intent()` (видишь/вижу/кадр/картинк/изображени/цвет/покажи/что это/...); in `process_utterance` forced_tool is computed first (obvious time/date/stats/memory still pre-execute deterministically), then pure vision turns pass `tools=None` so the model cannot spend rounds on spurious calls. System prompt gained: «Не вызывай инструменты для вопросов о том, что видно в камере — отвечай по изображению. Инструменты — только когда спрашивают про время, дату, состояние системы или память.»
+- Tests: `test_tool_loop.py` adds is_vision_intent helper, vision turn passes no tools, vision+time fires forced get_time first, non-vision turn passes tools.
+- Live re-test (Qwen3.5-2B, real frame): «Что ты видишь?» 2.85 s (was 8.11 s), no [tools] calls, answer from image; combined «Который час и что видишь?» still pre-executes get_time. Note: in a multi-turn sim the model sometimes repeats the scene description after a tool result (history anchoring) — watch in real use.
+- Presence follow-up still uses legacy _query_vlm when the gate fires; gating keeps it rare (30 s idle + 30 s gap + changed signature). Live check pending: sit idle 30 s, then move significantly / new person enters; confirm observation is grounded. If disconnected commentary persists, route follow-up through history+tools later.
+

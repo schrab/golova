@@ -94,6 +94,25 @@ def infer_forced_tool(text: str) -> Optional[str]:
     return None
 
 
+_VISION_INTENT_RE = re.compile(
+    r"(?:видишь|вижу|видит|кадр|картинк|изображени|цвет|покажи|посмотри|глянь|"
+    r"что это|что там|что на|что вокруг|"
+    r"\b(?:look|see|image|picture|frame|color|colour)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_vision_intent(text: str) -> bool:
+    """True for camera/scene questions that should not carry tool schemas.
+
+    Checked AFTER infer_forced_tool() in the chat flow: obvious tool questions
+    (time/date/stats/memory) keep the forced pre-tool path even if they also
+    mention the picture.
+    """
+    low = (text or "").lower().replace("ё", "е")
+    return bool(_VISION_INTENT_RE.search(low))
+
+
 def tools_for_names(names) -> list[dict[str, Any]]:
     """Return canonical OpenAI-style schemas for the allowed tool names."""
     if not names:

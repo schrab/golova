@@ -70,7 +70,7 @@ from app.control import ControlPlane, detect_active_vlm_profile
 from app.memory import HOST_FEW_SHOT_RU, MemoryStore, SummaryWorker, _detect_recall_mode, few_shot_enabled
 from app.conversation import ConversationHistory
 from app.prompts import get_prompt_pack
-from app.tools import TOOLS, execute_tool, infer_forced_tool, run_tool_loop, tools_for_names
+from app.tools import TOOLS, execute_tool, infer_forced_tool, is_vision_intent, run_tool_loop, tools_for_names
 from app.runtime_settings import RuntimeSettings
 from app.pipeline import (
     PipelineState, PipelineStateMachine, TurnControl, SAMPLE_RATE, MicRecorder,
@@ -743,6 +743,7 @@ def process_utterance(
         history_prefix_len = 0
         forced_tool = None
         followup = False
+        vision_intent = False
         pre_tool_done = False
         pack = get_prompt_pack()
         if (
@@ -764,6 +765,7 @@ def process_utterance(
                 candidate = infer_forced_tool(question)
                 if candidate in allowed_tool_names:
                     forced_tool = candidate
+                vision_intent = is_vision_intent(question)
                 history_messages = conversation_obj.snapshot(system_prompt, few_shot=list(pack.few_shot) or None)
                 history_prefix_len = len(history_messages)
                 followup = is_followup_question(question, has_history=len(conversation_obj) > 0)
@@ -802,7 +804,7 @@ def process_utterance(
                 print(
                     f"[conv] turns={len(conversation_obj)} tools={[t['function']['name'] for t in tool_defs]} "
                     f"max_tool_rounds={tool_max_rounds} max_tokens={conversation_obj.max_tokens} "
-                    f"forced_tool={forced_tool} pre_tool={pre_tool_done} followup={followup}",
+                    f"forced_tool={forced_tool} pre_tool={pre_tool_done} followup={followup} vision={vision_intent}",
                     flush=True,
                 )
             except Exception as e:
@@ -880,7 +882,10 @@ def process_utterance(
                     def _execute_tool_call(tool_name, tool_args):
                         return execute_tool(tool_name, tool_args, memory=memory)
 
-                    loop_tools = [] if pre_tool_done else tool_defs
+                    # Forced pre-tool already ran (tools=None for final answer); pure
+                    # vision turns get no tools at all so the model cannot spend
+                    # rounds on spurious calls and answers from the image.
+                    loop_tools = [] if (pre_tool_done or vision_intent) else tool_defs
                     loop_forced = None if pre_tool_done else forced_tool
                     for kind, payload in _iter_tool_loop_cancellable(
                         llm, history_messages, loop_tools, _execute_tool_call, cancel_ev,
