@@ -84,7 +84,11 @@ def test_recall_memory_searches_db():
                 answer_en="A man at a computer.",
                 ts=now - 60,
             )
+            # Unnamed persons must never leak their look description as a user name.
+            unnamed_id = mem.create_person(__import__("numpy").array([0.0, 1.0, 0.0, 0.0], dtype="float32"), first_seen=now)
+            mem.update_person_look_description(unnamed_id, "Shirtless man at desk with keyboard")
             out = execute_tool("recall_memory", {"query": "мастерская"}, memory=mem)
+            assert "Имя пользователя: Shirtless" not in out and "Shirtless man at desk" not in out, out
             assert "мастерская" in out.lower(), out
             out2 = execute_tool("recall_memory", {"query": "Александр"}, memory=mem)
             assert "Александр" in out2, out2
@@ -119,6 +123,10 @@ def test_execute_tool_errors_and_xml_parser():
     assert infer_forced_tool("Ты помнишь, как моё имя?") == "recall_memory"
     assert infer_forced_tool("Как меня зовут?") == "recall_memory"
     assert infer_forced_tool("Назови моё имя") == "recall_memory"
+    assert infer_forced_tool("Меня зовут Александр, запомни это") == "recall_memory"
+    assert infer_forced_tool("Но ты только что сказал, что меня зовут Александр") == "recall_memory"
+    assert infer_forced_tool("Назови меня") == "recall_memory"
+    assert infer_forced_tool("Как моё имя?") == "recall_memory"
     assert infer_forced_tool("Что ты видишь на кадре?") is None
     assert is_vision_intent("Сколько пальцев я показываю?")
     assert is_vision_intent("Прочти текст на экране")

@@ -141,9 +141,12 @@ def test_sanitize_assistant_text():
     assert "Цельсия" not in sanitize_assistant_text("60°C")
     assert "°" not in sanitize_assistant_text("60°C и 21℃")
     assert sanitize_assistant_text("  Обычный ответ.  ") == "Обычный ответ."
-    # Wording left untouched (no autoreplacement of preamble/tails/pronouns):
+    # Only first-person enforcement is rewritten (no preamble/tail stripping):
     assert sanitize_assistant_text("Сейчас 12:35. Голова не помнит.") == "Сейчас 12:35. Голова не помнит."
-    assert sanitize_assistant_text("Я вижу стол") == "Я вижу стол"
+    assert sanitize_assistant_text("Я вижу стол") == "Голова видит стол"
+    assert sanitize_assistant_text("Я не знаю, как тебя зовут.") == "Голова не знает, как тебя зовут."
+    assert sanitize_assistant_text("Я не помню твоё имя") == "Голова не помнит твоё имя"
+    assert sanitize_assistant_text("Я помню, что тебя зовут Александр") == "Голова помнит, что тебя зовут Александр"
     assert sanitize_assistant_text("Вот данные: 12:09") == "Вот данные: 12:09"
 
 

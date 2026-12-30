@@ -633,3 +633,12 @@ Quick reference (full copy: `C:\Users\schra\jetson\CONNECTION.md`):
 - Log audit showed «Голова видит» x170, «Голова не помнит» x29, «Голова не знает» x10, e.g. «Голова видит, голова видит, голова не помнит.». Root cause was the system prompt itself: quoted templates («Голова видит», «Голова не помнит», «Голова не знает») taught the model to copy them, presence greetings amplified the style, and history stored those answers for imitation. The regex sanitizer papered over symptoms with autoreplacement.
 - Fix at the source: those quoted template phrases were removed from `prompts/golova.json` system_prompt (third-person/honesty/tail rules reworded without reusable templates; test asserts they are absent). `sanitize_assistant_text` was reduced to TTS-only degree-symbol conversion (градуса/градусов); all preamble/tail/lead/я-rewrites were removed — the model generates the text itself. Degenerate-answer history skip remains.
 
+
+## First-person enforcement restored + recall fixes (Dec 30 2026)
+
+- Removing all sanitizer rewrites went too far: Qwen3.5-2B returned to first person («Я не помню твоё имя», «Я вижу человека»). Restored **only** the я→Голова rewrite in `sanitize_assistant_text` (Я не знаю/не помню → Голова не знает/не помнит; Я вижу/знаю/помню/держу/показываю/смотрю/думаю → Голова видит/знает/...; remaining standalone я → Голова). Preamble/tail/lead stripping stays removed; degree-symbol conversion unchanged.
+- `recall_memory` bug fixed: unnamed persons leaked their look description as «Имя пользователя: A man with a bun...». Now only named persons contribute, with a deduped «Имя пользователя: Александр» line.
+- `infer_forced_tool` recall hints broadened: bare «меня зовут», «назови меня», «как зовут» (covers «Но ты только что сказал, что меня зовут Александр»). Name persistence verified live: `persons.name=Александр` stored for matched faces #46/#27/#29; when no face matches, the name statement is still in events and recall finds it.
+- Greeting path confirmed: presence uses the same v2 system prompt (`loop.persona=HOST_PERSONA_RU` = pack.system_prompt); post-fix greeting was clean («В камере есть человек без рубашки...»), pre-fix greetings used the old template prompt.
+- Live re-test: recall fires on «Ты помнишь моё имя?», «Как меня зовут?», correction turn — all return Александр; no first-person «я» in answers. Vision turn this run spontaneously called recall_memory once and answered poorly (model variance; prompt rule present).
+

@@ -78,7 +78,8 @@ _TOOL_INTENT_HINTS = (
         "что было вчера", "что ты помнишь", "ты помнишь", "помнишь", "кто я",
         "вспомни", "что мы говорили", "что я говорил", "что я тебе говорил",
         "где ты", "где комната", "где находится", "какое это место", "где мы",
-        "как меня зовут", "как меня звать", "моё имя", "мое имя", "твоё имя", "назови моё имя", "назови мое имя",
+        "как меня зовут", "как меня звать", "меня зовут", "назови меня", "как зовут",
+        "моё имя", "мое имя", "твоё имя", "назови моё имя", "назови мое имя",
         "remember", "recall", "what happened yesterday", "do you remember", "where are you",
     )),
 )
@@ -202,20 +203,24 @@ def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[
         persons = memory.list_persons()
     except Exception:
         persons = []
-    matched_people = []
+    named_people = []
     for p in persons:
-        blob = " ".join(str(p.get(k) or "") for k in ("name", "look_description")).lower()
-        if blob.strip() and (broad or any(t in blob for t in tokens)) and blob.strip() not in matched_people:
-            nm = (p.get("name") or "").strip()
-            look = " ".join((p.get("look_description") or "").split())
-            matched_people.append((nm + (": " if nm and look else "") + look).strip())
-    if matched_people:
-        named = next((x for x in matched_people if x.strip()), "")
-        # Compact label used by the model prompt: "Имя пользователя: Александр"
-        name_only = named.split(":", 1)[0].strip() if named else ""
-        if name_only:
-            lines.append(f"Имя пользователя: {name_only}")
-        lines.append("Люди: " + "; ".join(x[:120] for x in matched_people[:3]))
+        nm = (p.get("name") or "").strip()
+        if not nm:
+            continue  # unnamed rows must never be reported as the user's name
+        look = " ".join((p.get("look_description") or "").split())
+        blob = (nm + " " + look).lower()
+        if broad or any(t in blob for t in tokens):
+            named_people.append((nm, look))
+    if named_people:
+        unique_names = []
+        for nm, _look in named_people:
+            if nm not in unique_names:
+                unique_names.append(nm)
+        lines.append("Имя пользователя: " + ", ".join(unique_names[:3]))
+        lines.append("Люди: " + "; ".join(
+            (f"{nm}: {look}" if look else nm)[:120] for nm, look in named_people[:3]
+        ))
 
     events = []
     try:

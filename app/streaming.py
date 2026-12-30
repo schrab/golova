@@ -25,13 +25,26 @@ _BOUNDARY_RE = re.compile(r'[.!?…]+["\')\]\]]*(?=\s)|\n+')
 _TEMP_SYMBOL_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:°\s*[CcСс]\b|℃)")
 
 
-def sanitize_assistant_text(text: str) -> str:
-    """TTS-only cleanup: spell the degree symbol out (градуса/градусов).
+_SELF_VERB_RE = re.compile(r"\b[Яя] (вижу|знаю|помню|держу|показываю|смотрю|думаю)\b")
+_SELF_VERB_MAP = {
+    "вижу": "видит", "знаю": "знает", "помню": "помнит", "держу": "держит",
+    "показываю": "показывает", "смотрю": "смотрит", "думаю": "думает",
+}
 
-    No wording rewrites: the model generates the answer itself (prompt rules
-    are primary); this only prevents Piper glitching on the degree symbol.
+
+def sanitize_assistant_text(text: str) -> str:
+    """First-person enforcement + degree symbol spelling for TTS.
+
+    Only grammatical rewrites (the model doesn't reliably keep third person
+    itself): «Я не знаю/не помню» and «Я вижу/знаю/...» → third person, any
+    remaining standalone «я» → «Голова». No preamble/tail/lead stripping.
+    Degree symbol is spelled градуса/градусов for Piper TTS.
     """
     out = (text or "").strip()
+    out = re.sub(r"\bЯ не знаю\b", "Голова не знает", out)
+    out = re.sub(r"\bЯ не помню\b", "Голова не помнит", out)
+    out = _SELF_VERB_RE.sub(lambda m: "Голова " + _SELF_VERB_MAP.get(m.group(1).lower(), m.group(1)), out)
+    out = re.sub(r"\b[Яя]\b", "Голова", out)
 
     def _temp_word(m):
         num = m.group(1)
