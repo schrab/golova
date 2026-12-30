@@ -22,44 +22,17 @@ import time
 from typing import Callable, Optional
 
 _BOUNDARY_RE = re.compile(r'[.!?…]+["\')\]\]]*(?=\s)|\n+')
-_PREAMBLE_RE = re.compile(r"^\s*(?:Вот данные:|Данные:|Итак[,.]?|Купим:|Это верно\.\s+(?=\S))\s*", re.IGNORECASE)
-_TAIL_NOT_KNOW_RE = re.compile(r"(.+[.!?])\s*Голова не (?:помнит|знает)\.?\s*$")
-_LEAD_SEE_RE = re.compile(
-    r"^\s*Голова (?:видит|знает),?\s+(?:что\s+)?"
-    r"(?=(?:сейчас|сегодня|тебя зовут|твоё имя|твое имя|температура|свободная память|свободной памяти|аптайм|сколько|это)\b)",
-    re.IGNORECASE,
-)
-_SELF_VERB_RE = re.compile(
-    r"\b[Яя] (вижу|знаю|помню|держу|показываю|смотрю|думаю)\b"
-)
-_SELF_VERB_MAP = {
-    "вижу": "видит", "знаю": "знает", "помню": "помнит", "держу": "держит",
-    "показываю": "показывает", "смотрю": "смотрит", "думаю": "думает",
-}
 _TEMP_SYMBOL_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:°\s*[CcСс]\b|℃)")
 
 
 def sanitize_assistant_text(text: str) -> str:
-    """Minimal belt-and-braces post-processing for small-model answer slips.
+    """TTS-only cleanup: spell the degree symbol out (градуса/градусов).
 
-    Strips a leading preamble (repeatedly) and rewrites only the common
-    self-first-person patterns. The universal prompt rules are primary.
+    No wording rewrites: the model generates the answer itself (prompt rules
+    are primary); this only prevents Piper glitching on the degree symbol.
     """
     out = (text or "").strip()
-    while True:
-        stripped = _PREAMBLE_RE.sub("", out, count=1).strip()
-        if stripped == out:
-            break
-        out = stripped
-    out = re.sub(r"\bЯ не знаю\b", "Голова не знает", out)
-    out = re.sub(r"\bЯ не помню\b", "Голова не помнит", out)
-    out = _LEAD_SEE_RE.sub("", out, count=1).lstrip()
-    out = _SELF_VERB_RE.sub(lambda m: "Голова " + _SELF_VERB_MAP.get(m.group(1).lower(), m.group(1)), out)
-    out = re.sub(r"\b[Яя]\b", "Голова", out)
-    m_tail = _TAIL_NOT_KNOW_RE.match(out)
-    if m_tail:
-        out = m_tail.group(1).strip()
-    # TTS cannot pronounce the degree symbol; spell just градуса/градусов.
+
     def _temp_word(m):
         num = m.group(1)
         if "." in num or "," in num:
@@ -74,7 +47,6 @@ def sanitize_assistant_text(text: str) -> str:
 
     out = _TEMP_SYMBOL_RE.sub(_temp_word, out)
     return out
-
 
 def extract_sentences(text: str) -> tuple[list[str], str]:
     """Return (complete_sentences, remainder) from *text*.

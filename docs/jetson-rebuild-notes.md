@@ -627,3 +627,9 @@ Quick reference (full copy: `C:\Users\schra\jetson\CONNECTION.md`):
 - Presence follow-up now defaults OFF: `PRESENCE_FOLLOWUP_ENABLED=0` (presence.py + launcher) until main path is clean; gating itself unchanged.
 - Live re-test (Qwen3.5-2B, same 8-turn script): vision first sentence 2.75 s (one spontaneous recall_memory round, cache_n=1304 prompt_n=25 on final round); time 0.67 s (cache_n=1273), memory 1.04 s, name/location ~1.0-1.5 s — cache hits confirmed in [llm] debug logs; answers clean of «Голова не помнит» tails and «Голова видит, что» prefixes; name answers «Тебя зовут Александр.» / «Твое имя Александр.»; temperature spelled «63,6 градусов» with no degree symbol. Known trade-off: «А подробнее?» returns only the memory value.
 
+
+## Sanitizer removal / prompt-template fix (Dec 30 2026)
+
+- Log audit showed «Голова видит» x170, «Голова не помнит» x29, «Голова не знает» x10, e.g. «Голова видит, голова видит, голова не помнит.». Root cause was the system prompt itself: quoted templates («Голова видит», «Голова не помнит», «Голова не знает») taught the model to copy them, presence greetings amplified the style, and history stored those answers for imitation. The regex sanitizer papered over symptoms with autoreplacement.
+- Fix at the source: those quoted template phrases were removed from `prompts/golova.json` system_prompt (third-person/honesty/tail rules reworded without reusable templates; test asserts they are absent). `sanitize_assistant_text` was reduced to TTS-only degree-symbol conversion (градуса/градусов); all preamble/tail/lead/я-rewrites were removed — the model generates the text itself. Degenerate-answer history skip remains.
+

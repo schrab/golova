@@ -98,16 +98,18 @@ def test_default_pack_v2_loads(_tmp=None):
     assert pack.system_prompt and "get_time" in pack.system_prompt
     assert "третьем лице" not in pack.system_prompt
     # Universal behavioural rules (written once, not per-bug patches).
-    for needle in ("third person", "«Голова»", "never use «я»", "Address the user as «ты»",
+    for needle in ("third person", "never use first-person pronouns", "Address the user as «ты»",
                    "never «вы»", "тебя зовут X", "never «меня зовут X»", "Вот данные:",
                    "only the value", "55,7 градуса,", "no special symbols", "recall_memory first",
-                   "look at the camera", "«Голова не знает»"):
+                   "Do not add a trailing sentence",
+                   "look at the camera"):
         assert needle in pack.system_prompt, needle
     assert len(pack.system_prompt) <= 1750, len(pack.system_prompt)
-    assert "Не добавляй в конец ответа" in pack.system_prompt
+    assert "Do not add a trailing sentence" in pack.system_prompt
     assert "Не вызывай инструменты для вопросов о том, что видно в камере" in pack.system_prompt
     assert "°C" not in pack.system_prompt and "℃" not in pack.system_prompt
     assert "Цельсия" not in pack.system_prompt
+    assert "Голова видит" not in pack.system_prompt and "Голова не помнит" not in pack.system_prompt and "Голова не знает" not in pack.system_prompt
     assert list(pack.tools) == ["get_time", "get_date", "get_system_stats", "recall_memory"], pack.tools
     for tool in pack.tools:
         assert tool in pack.system_prompt, (tool, pack.system_prompt)

@@ -132,28 +132,19 @@ def test_translate_fallback_and_shutdown():
 
 
 def test_sanitize_assistant_text():
-    # TTS glitch guard: degree symbol -> spelled units, no preamble, Я -> Голова for known patterns.
+    # TTS-only cleanup: degree symbol -> spelled градуса/градусов.
+    # No wording rewrites: the model generates the text itself.
     assert sanitize_assistant_text("55,7°C") == "55,7 градуса"
     assert sanitize_assistant_text("Температура 60.9°C.") == "Температура 60.9 градуса."
     assert sanitize_assistant_text("60°C") == "60 градусов"
     assert sanitize_assistant_text("1°C") == "1 градус"
     assert "Цельсия" not in sanitize_assistant_text("60°C")
-    assert sanitize_assistant_text("Вот данные: 12:09") == "12:09"
-    assert sanitize_assistant_text("Я не знаю") == "Голова не знает"
-    assert sanitize_assistant_text("Я не помню") == "Голова не помнит"
     assert "°" not in sanitize_assistant_text("60°C и 21℃")
     assert sanitize_assistant_text("  Обычный ответ.  ") == "Обычный ответ."
-    # Trailing degenerate tail after a complete sentence is stripped.
-    assert sanitize_assistant_text("Сейчас 12:35. Голова не помнит.") == "Сейчас 12:35."
-    assert sanitize_assistant_text("Вижу стол. Голова не знает") == "Вижу стол."
-    # Leading see/know prefixes stripped only before fact markers.
-    assert sanitize_assistant_text("Голова видит, что тебя зовут Александр.") == "тебя зовут Александр."
-    assert sanitize_assistant_text("Голова знает, что сейчас 12:35.") == "сейчас 12:35."
-    assert sanitize_assistant_text("Голова видит: на столе чашка.") == "Голова видит: на столе чашка."
-    # Remaining first-person slips rewritten.
-    assert sanitize_assistant_text("Я вижу стол") == "Голова видит стол"
-    assert sanitize_assistant_text("Это верно. Сейчас 12:35.") == "Сейчас 12:35."
-    assert "°" not in sanitize_assistant_text("Температура 60 градусов.")
+    # Wording left untouched (no autoreplacement of preamble/tails/pronouns):
+    assert sanitize_assistant_text("Сейчас 12:35. Голова не помнит.") == "Сейчас 12:35. Голова не помнит."
+    assert sanitize_assistant_text("Я вижу стол") == "Я вижу стол"
+    assert sanitize_assistant_text("Вот данные: 12:09") == "Вот данные: 12:09"
 
 
 def test_process_utterance_streaming_ru():
