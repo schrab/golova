@@ -22,6 +22,24 @@ import time
 from typing import Callable, Optional
 
 _BOUNDARY_RE = re.compile(r'[.!?…]+["\')\]\]]*(?=\s)|\n+')
+_PREAMBLE_RE = re.compile(r'^\s*(?:Вот данные:|Данные:|Итак[,.]?|Купим:)\s*', re.IGNORECASE)
+
+
+def sanitize_assistant_text(text: str) -> str:
+    """Minimal belt-and-braces post-processing for small-model answer slips.
+
+    Strips a leading preamble (repeatedly) and rewrites only the common
+    self-first-person patterns. The universal prompt rules are primary.
+    """
+    out = (text or "").strip()
+    while True:
+        stripped = _PREAMBLE_RE.sub("", out, count=1).strip()
+        if stripped == out:
+            break
+        out = stripped
+    out = re.sub(r"\bЯ не знаю\b", "Голова не знает", out)
+    out = re.sub(r"\bЯ не помню\b", "Голова не помнит", out)
+    return out
 
 
 def extract_sentences(text: str) -> tuple[list[str], str]:
@@ -156,7 +174,7 @@ class StreamingRuPipeline:
                     print(f"[trans] en2ru failed: {exc}; passing through raw text")
                     ru = sentence
                 elapsed = time.perf_counter() - t0
-                ru = (ru or "").strip()
+                ru = sanitize_assistant_text(ru or "")
                 if not ru:
                     continue
                 with self._lock:

@@ -137,7 +137,9 @@ class FakeClock:
 
 
 def make_loop(tmp, name, embedding=(1.0, 0.0, 0.0, 0.0), ru_mode=False, translator=None,
-              clock=None, silent_timeout_secs=None, max_follow_ups=None, vlm=None):
+              clock=None, silent_timeout_secs=None, max_follow_ups=None, vlm=None,
+              followup_enabled=True, followup_idle_secs=0.0, followup_min_gap_secs=0.0,
+              followup_require_change=False, frame_delta_threshold=0.02):
     db = os.path.join(tmp, name)
     mem = MemoryStore(db)
     vlm = vlm or FakeVLM()
@@ -154,6 +156,10 @@ def make_loop(tmp, name, embedding=(1.0, 0.0, 0.0, 0.0), ru_mode=False, translat
         camera, ScriptedRecognizer(face), vlm, tts, mem, busy, state, stop_event,
         mic=mic, ru_mode=ru_mode, translator=translator, persona=vlm.system_prompt,
         silent_timeout_secs=silent_timeout_secs, max_follow_ups=max_follow_ups,
+        followup_enabled=followup_enabled, followup_idle_secs=followup_idle_secs,
+        followup_min_gap_secs=followup_min_gap_secs,
+        followup_require_change=followup_require_change,
+        frame_delta_threshold=frame_delta_threshold,
         broadcaster=broadcaster, clock=clock, log=logs.append,
     )
     return {
@@ -542,6 +548,97 @@ def test_follow_up_prompt_includes_previous_greeting(tmp):
         c["mem"].close()
 
 
+def test_followup_blocked_recent_utterance(tmp):
+    clock = FakeClock(12000.0)
+    c = make_loop(tmp, "p_gate1.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1,
+                  followup_idle_secs=30.0, followup_min_gap_secs=0.0, followup_require_change=False)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        with c["state"].lock:
+            c["state"].last_utterance_at = clock.t
+            c["state"].last_turn_kind = "vision"
+        clock.advance(13.0)  # silent timeout met, idle gate (30s) not met
+        loop._handle_face_present(face, frame, clock.t)
+        assert c["vlm"].follow_up_calls() == [] and c["state"].follow_up_count == 0
+        clock.advance(18.0)  # 31s after utterance
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1 and c["state"].follow_up_count == 1
+    finally:
+        c["mem"].close()
+
+
+def test_followup_blocked_unchanged_signature_then_frame_change(tmp):
+    clock = FakeClock(13000.0)
+    c = make_loop(tmp, "p_gate2.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1,
+                  followup_idle_secs=0.0, followup_min_gap_secs=0.0, followup_require_change=True)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        clock.advance(13.0)
+        loop._handle_face_present(face, frame, clock.t)
+        assert c["vlm"].follow_up_calls() == [] and c["state"].follow_up_count == 0
+        frame[:] = 255  # new face/scene after idle: coarse frame signature changed
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1 and c["state"].follow_up_count == 1
+    finally:
+        c["mem"].close()
+
+
+def test_followup_min_gap_and_disabled(tmp):
+    clock = FakeClock(14000.0)
+    c = make_loop(tmp, "p_gate3.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=5,
+                  followup_idle_secs=0.0, followup_min_gap_secs=30.0, followup_require_change=False)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        clock.advance(12.1)
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1
+        with c["state"].lock:
+            c["state"].follow_up_count = 0
+        clock.advance(12.1)  # silent met, but <30s since last follow-up
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1
+        clock.advance(19.0)  # 31.1s since last follow-up
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 2
+    finally:
+        c["mem"].close()
+    clock2 = FakeClock(15000.0)
+    c2 = make_loop(tmp, "p_gate3_off.db", clock=clock2, silent_timeout_secs=12.0, max_follow_ups=1,
+                   followup_enabled=False, followup_idle_secs=0.0,
+                   followup_min_gap_secs=0.0, followup_require_change=False)
+    try:
+        trigger_greeting(c2, clock2)
+        clock2.advance(60.0)
+        c2["loop"]._handle_face_present(c2["face"], c2["frame"], clock2.t)
+        assert c2["vlm"].follow_up_calls() == [] and c2["state"].follow_up_count == 0
+    finally:
+        c2["mem"].close()
+
+
+def test_followup_text_turn_face_set_unchanged_blocks(tmp):
+    clock = FakeClock(16000.0)
+    c = make_loop(tmp, "p_gate4.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1,
+                  followup_idle_secs=0.0, followup_min_gap_secs=0.0, followup_require_change=True)
+    loop, frame, face = c["loop"], c["frame"], c["face"]
+    try:
+        trigger_greeting(c, clock)
+        clock.advance(13.0)
+        with c["state"].lock:
+            c["state"].last_turn_kind = "text"
+        frame[:] = 255  # frame changed, but face set unchanged after a text turn
+        loop._handle_face_present(face, frame, clock.t)
+        assert c["vlm"].follow_up_calls() == []
+        with c["state"].lock:
+            c["state"].last_turn_kind = "vision"
+        loop._handle_face_present(face, frame, clock.t)
+        assert len(c["vlm"].follow_up_calls()) == 1
+    finally:
+        c["mem"].close()
+
+
 def test_max_follow_ups_zero_never_follows(tmp):
     clock = FakeClock(8000.0)
     c = make_loop(tmp, "p15.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=0)
@@ -679,7 +776,7 @@ def test_prompt_strings_no_banned_location_words(tmp):
         for word in banned:
             assert word not in low, f"banned word {word!r} in prompt string: {s!r}"
     # Direct-Russian prompt strings: same guards (length clamp + no location words).
-    assert len(HOST_PERSONA_RU) <= PERSONA_MAX_TOKENS * 4 and memory_mod_tokens(HOST_PERSONA_RU) <= PERSONA_MAX_TOKENS, (
+    assert len(HOST_PERSONA_RU) <= 1600 and memory_mod_tokens(HOST_PERSONA_RU) <= 400, (
         len(HOST_PERSONA_RU), memory_mod_tokens(HOST_PERSONA_RU))
     ru_banned = ("выставк", "галере", "музе", "посетител")
     ru_strings = [HOST_PERSONA_RU, FOLLOW_UP_TEMPLATE_RU, RETURN_VISIT_HINT_RU, *GREETING_VARIANTS_RU]
@@ -912,6 +1009,10 @@ def main():
         test_absent_resets_follow_up_state,
         test_busy_during_silent_window_skips_then_fires,
         test_follow_up_prompt_includes_previous_greeting,
+        test_followup_blocked_recent_utterance,
+        test_followup_blocked_unchanged_signature_then_frame_change,
+        test_followup_min_gap_and_disabled,
+        test_followup_text_turn_face_set_unchanged_blocks,
         test_max_follow_ups_zero_never_follows,
         test_greeting_variant_rotation_new_person,
         test_return_visit_uses_return_hint,

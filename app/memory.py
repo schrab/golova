@@ -45,7 +45,7 @@ from app.prompts import get_prompt_pack
 
 DEFAULT_DB_PATH = "~/golova-memory.db"
 CHARS_PER_TOKEN = 4
-PERSONA_MAX_TOKENS = 140
+PERSONA_MAX_TOKENS = 140  # legacy v1 clamp; full v2 system prompt gets a wider clamp in build_prompt
 SUMMARY_MAX_TOKENS = 150
 SUMMARY_TODAY_MAX_TOKENS = 95
 SUMMARY_YESTERDAY_MAX_TOKENS = 45
@@ -809,7 +809,10 @@ class MemoryStore:
         # ConversationHistory and recall_memory(). build_prompt remains for
         # legacy v1 packs and presence/prompt-budget helpers.
         labels = pack.memory_labels
-        parts = [clamp_text(persona, PERSONA_MAX_TOKENS)]
+        persona_limit = PERSONA_MAX_TOKENS
+        if getattr(pack, "schema_version", 1) >= 2 and persona == (pack.system_prompt or ""):
+            persona_limit = 350  # v2 universal rules prompt (~303 tokens) must not truncate
+        parts = [clamp_text(persona, persona_limit)]
         if mode == "recall":
             day_start = local_day_start(now)
             today = self.get_day_summary(day_start=day_start)

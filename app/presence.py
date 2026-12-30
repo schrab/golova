@@ -23,6 +23,10 @@ Env overrides (read at import, and overridable per PresenceLoop instance):
   PRESENCE_SUSTAINED_SECS=3.0    sustained face threshold
   PRESENCE_ABSENT_RESET_SECS=5.0 face-absent reset threshold
   SILENT_TIMEOUT_SECS=12.0       silence before one re-engagement follow-up
+  PRESENCE_FOLLOWUP_ENABLED=1    gate for silent follow-ups (1 = on)
+  PRESENCE_FOLLOWUP_IDLE_SECS=30 no follow-up this soon after a user utterance
+  PRESENCE_FOLLOWUP_MIN_GAP_SECS=30 min gap between follow-ups
+  PRESENCE_FRAME_DELTA_THRESHOLD=0.02 coarse 8x8 frame-delta threshold for signature change
   MAX_FOLLOW_UPS=1               follow-up attempts per presence (1 = one retry)
   PRESENCE_CONVERSATION_HOLD_SECS=20.0  no new greeting this soon after any host/user turn
   FACE_MATCH_THRESHOLD=0.5       cosine face match threshold (recognition.py)
@@ -68,6 +72,10 @@ PRESENCE_POLL_SECS = _env_float("PRESENCE_POLL_SECS", 2.5)
 SUSTAINED_LOOK_SECS = _env_float("PRESENCE_SUSTAINED_SECS", 3.0)
 FACE_ABSENT_RESET_SECS = _env_float("PRESENCE_ABSENT_RESET_SECS", 5.0)
 SILENT_TIMEOUT_SECS = _env_float("SILENT_TIMEOUT_SECS", 12.0)
+PRESENCE_FOLLOWUP_ENABLED = os.getenv("PRESENCE_FOLLOWUP_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+PRESENCE_FOLLOWUP_IDLE_SECS = _env_float("PRESENCE_FOLLOWUP_IDLE_SECS", 30.0)
+PRESENCE_FOLLOWUP_MIN_GAP_SECS = _env_float("PRESENCE_FOLLOWUP_MIN_GAP_SECS", 30.0)
+PRESENCE_FRAME_DELTA_THRESHOLD = _env_float("PRESENCE_FRAME_DELTA_THRESHOLD", 0.02)
 MAX_FOLLOW_UPS = _env_int("MAX_FOLLOW_UPS", 1)
 PRESENCE_CONVERSATION_HOLD_SECS = _env_float("PRESENCE_CONVERSATION_HOLD_SECS", 20.0)
 
@@ -255,6 +263,10 @@ class RuntimeState:
         self.last_utterance_at: Optional[float] = None
         self.follow_up_count: int = 0
         self.last_greeting_en: Optional[str] = None
+        self.last_turn_kind: Optional[str] = None  # "vision" | "text" | None
+        self.last_followup_at: Optional[float] = None
+        self.last_presence_signature = None  # (person_id, face_count, 8x8 grid tuple)
+        self.last_face_set: Optional[tuple] = None  # (sorted person ids, face_count)
         # Survives face-absent resets: suppresses unsolicited greetings right after a turn.
         self.last_interaction_at: Optional[float] = None
 
@@ -477,6 +489,11 @@ class PresenceLoop(threading.Thread):
         sustained_secs: Optional[float] = None,
         absent_reset_secs: Optional[float] = None,
         silent_timeout_secs: Optional[float] = None,
+        followup_enabled: Optional[bool] = None,
+        followup_idle_secs: Optional[float] = None,
+        followup_min_gap_secs: Optional[float] = None,
+        frame_delta_threshold: Optional[float] = None,
+        followup_require_change: bool = True,
         max_follow_ups: Optional[int] = None,
         conversation_hold_secs: Optional[float] = None,
         face_threshold: Optional[float] = None,
@@ -506,6 +523,17 @@ class PresenceLoop(threading.Thread):
         self.sustained_secs = SUSTAINED_LOOK_SECS if sustained_secs is None else float(sustained_secs)
         self.absent_reset_secs = FACE_ABSENT_RESET_SECS if absent_reset_secs is None else float(absent_reset_secs)
         self.silent_timeout_secs = SILENT_TIMEOUT_SECS if silent_timeout_secs is None else float(silent_timeout_secs)
+        self.followup_enabled = PRESENCE_FOLLOWUP_ENABLED if followup_enabled is None else bool(followup_enabled)
+        self.followup_idle_secs = (
+            PRESENCE_FOLLOWUP_IDLE_SECS if followup_idle_secs is None else float(followup_idle_secs)
+        )
+        self.followup_min_gap_secs = (
+            PRESENCE_FOLLOWUP_MIN_GAP_SECS if followup_min_gap_secs is None else float(followup_min_gap_secs)
+        )
+        self.frame_delta_threshold = (
+            PRESENCE_FRAME_DELTA_THRESHOLD if frame_delta_threshold is None else float(frame_delta_threshold)
+        )
+        self.followup_require_change = bool(followup_require_change)
         self.max_follow_ups = MAX_FOLLOW_UPS if max_follow_ups is None else int(max_follow_ups)
         self.conversation_hold_secs = (
             PRESENCE_CONVERSATION_HOLD_SECS if conversation_hold_secs is None else float(conversation_hold_secs)
@@ -572,7 +600,7 @@ class PresenceLoop(threading.Thread):
                     faces = self.face_recognizer.detect(frame)
                     best = self.face_recognizer.pick_best(faces, frame.shape) if faces else None
                     if best is not None:
-                        self._handle_face_present(best, frame, now)
+                        self._handle_face_present(best, frame, now, face_count=len(faces))
                     else:
                         self._handle_face_absent(now)
             except Exception as exc:
@@ -583,7 +611,102 @@ class PresenceLoop(threading.Thread):
         ev = getattr(self.mic, "speech_active", None)
         return bool(ev is not None and ev.is_set())
 
-    def _handle_face_present(self, face, frame, now: float) -> None:
+    @staticmethod
+    def _frame_grid(frame) -> tuple:
+        """Coarse 8x8 grayscale mean grid signature for a camera frame."""
+        if frame is None:
+            return ()
+        try:
+            arr = frame
+            if isinstance(arr, str):
+                return (float(len(arr) % 997),)
+            if not isinstance(arr, np.ndarray) or arr.size == 0:
+                return ()
+            if arr.ndim == 3:
+                gray = arr.mean(axis=2) if arr.shape[2] >= 3 else arr[:, :, 0]
+            else:
+                gray = arr
+            gray = np.asarray(gray, dtype=np.float64)
+            if gray.size == 0:
+                return ()
+            # Resize/crop to 8x8 block means without cv2 dependency on size.
+            h, w = gray.shape
+            gh = max(1, h // 8)
+            gw = max(1, w // 8)
+            cropped = gray[: gh * 8, : gw * 8]
+            if cropped.shape[0] < 8 or cropped.shape[1] < 8:
+                gray2 = np.resize(gray, (8, 8))
+                return tuple(float(round(float(v) / 255.0, 4)) for v in gray2.ravel())
+            blocks = cropped.reshape(8, gh, 8, gw).mean(axis=(1, 3))
+            scale = 255.0 if float(blocks.max(initial=0) or 0) > 2.0 else 1.0
+            return tuple(float(round(float(v) / scale, 4)) for v in blocks.ravel())
+        except Exception:
+            return ()
+
+    def _presence_signature(self, face, frame, person_id=None, face_count: int = 1):
+        try:
+            pid = int(person_id) if person_id is not None else None
+        except Exception:
+            pid = None
+        try:
+            fc = int(face_count or 1)
+        except Exception:
+            fc = 1
+        return (pid, fc, self._frame_grid(frame))
+
+    def _signature_face_set(self, sig) -> tuple:
+        if not sig:
+            return ((), 0)
+        pid, fc = sig[0], sig[1]
+        return (((pid,) if pid is not None else ()), int(fc or 0))
+
+    def _signature_changed(self, old, new) -> bool:
+        if old is None:
+            return True
+        if not new:
+            return False
+        if old[0] != new[0] or old[1] != new[1]:
+            return True
+        old_grid, new_grid = old[2] if len(old) > 2 else (), new[2] if len(new) > 2 else ()
+        if not old_grid or not new_grid or len(old_grid) != len(new_grid):
+            return True
+        delta = sum(abs(float(a) - float(b)) for a, b in zip(old_grid, new_grid)) / float(len(new_grid))
+        return delta > float(self.frame_delta_threshold)
+
+    def _followup_gate(self, face, frame, now: float, face_count: int = 1) -> tuple[bool, str]:
+        """Return (allowed, reason) for a silent presence follow-up."""
+        if not self.followup_enabled:
+            return False, "disabled"
+        if self.pipeline_busy.is_set():
+            return False, "pipeline_busy"
+        sm = getattr(self, "state_machine", None)
+        if sm is not None:
+            try:
+                if getattr(sm, "state", None) != PipelineState.IDLE:
+                    return False, "state_not_idle"
+            except Exception:
+                pass
+        if self._user_speaking():
+            return False, "vad_speaking"
+        with self.runtime_state.lock:
+            last_utt = self.runtime_state.last_utterance_at
+            last_follow = self.runtime_state.last_followup_at
+            last_sig = self.runtime_state.last_presence_signature
+            last_kind = self.runtime_state.last_turn_kind
+            person_id = self.runtime_state.current_person_id
+        if last_utt is not None and 0 <= (now - float(last_utt)) < float(self.followup_idle_secs):
+            return False, f"recent_utterance({now - float(last_utt):.1f}s<{self.followup_idle_secs:.1f}s)"
+        if last_follow is not None and 0 <= (now - float(last_follow)) < float(self.followup_min_gap_secs):
+            return False, f"min_gap({now - float(last_follow):.1f}s<{self.followup_min_gap_secs:.1f}s)"
+        sig = self._presence_signature(face, frame, person_id=person_id, face_count=face_count)
+        if self.followup_require_change and last_sig is not None and not self._signature_changed(last_sig, sig):
+            return False, "signature_unchanged"
+        if last_kind not in (None, "vision") and last_sig is not None:
+            if self._signature_face_set(sig) == self._signature_face_set(last_sig):
+                return False, "text_turn_face_set_unchanged"
+        return True, "ok"
+
+    def _handle_face_present(self, face, frame, now: float, face_count: int = 1) -> None:
         self.last_face_seen = now
         if self.face_present_since is None:
             self.face_present_since = now
@@ -629,6 +752,10 @@ class PresenceLoop(threading.Thread):
                     f"(silent={now - reference:.1f}s)"
                 )
                 return
+            allowed, reason = self._followup_gate(face, frame, now, face_count=face_count)
+            if not allowed:
+                audio_debug(f"presence skipped: followup_gate {reason}")
+                return
             self._send_follow_up(face, frame, now, last_greeting)
 
     def _handle_face_absent(self, now: float) -> None:
@@ -642,6 +769,10 @@ class PresenceLoop(threading.Thread):
                 self.runtime_state.last_utterance_at = None
                 self.runtime_state.follow_up_count = 0
                 self.runtime_state.last_greeting_en = None
+                self.runtime_state.last_followup_at = None
+                self.runtime_state.last_presence_signature = None
+                self.runtime_state.last_face_set = None
+                self.runtime_state.last_turn_kind = None
 
     def _broadcast_presence(self, response_en: str, spoken: str, kind: str, person_id, person=None, timings=None):
         """Mirror a presence greeting/follow-up into the Web UI chat log."""
@@ -868,6 +999,9 @@ class PresenceLoop(threading.Thread):
                 self.runtime_state.last_utterance_at = None
                 self.runtime_state.follow_up_count = 0
                 self.runtime_state.last_greeting_en = None
+                self.runtime_state.last_followup_at = None
+                self.runtime_state.last_presence_signature = None
+                self.runtime_state.last_face_set = None
 
             system_prompt = self.persona or ""
             if self.memory is not None and person_id is not None:
@@ -937,14 +1071,24 @@ class PresenceLoop(threading.Thread):
                 self.runtime_state.conversation_active = False
                 self.runtime_state.greeting_finished_at = finished
                 self.runtime_state.last_interaction_at = finished
+                try:
+                    sig = self._presence_signature(face, frame, person_id=person_id)
+                    self.runtime_state.last_presence_signature = sig
+                    self.runtime_state.last_face_set = self._signature_face_set(sig)
+                except Exception:
+                    pass
             self._release_busy()
 
     def _send_follow_up(self, face, frame, now: float, last_greeting: Optional[str]) -> bool:
-        """A2.5: one short curious follow-up after post-greeting silence."""
+        """A2.5: gated short follow-up after post-greeting silence (see _followup_gate)."""
         if self.pipeline_busy.is_set():
             return False
         if self._user_speaking():
             audio_debug("presence skipped: vad_speaking follow-up (pre-check)")
+            return False
+        allowed, reason = self._followup_gate(face, frame, now)
+        if not allowed:
+            audio_debug(f"presence skipped: followup_gate {reason}")
             return False
         self.pipeline_busy.set()
         if self._user_speaking():
@@ -1002,6 +1146,15 @@ class PresenceLoop(threading.Thread):
                     self.runtime_state.follow_up_count = int(self.runtime_state.follow_up_count or 0) + 1
                     self.runtime_state.greeting_finished_at = finished
                     self.runtime_state.last_interaction_at = finished
+                    self.runtime_state.last_followup_at = finished
+                    try:
+                        sig = self._presence_signature(
+                            face, frame, person_id=self.runtime_state.current_person_id
+                        )
+                        self.runtime_state.last_presence_signature = sig
+                        self.runtime_state.last_face_set = self._signature_face_set(sig)
+                    except Exception:
+                        pass
             self._release_busy()
 
     def join_description_workers(self, timeout: Optional[float] = None) -> None:

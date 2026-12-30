@@ -61,8 +61,10 @@ def test_time_and_date_formats():
 
 def test_system_stats_tool():
     out = execute_tool("get_system_stats")
-    assert "memory_free_mb=" in out and "cpu_temp_c=" in out and "uptime=" in out, out
-    assert "unknown" in out or re.search(r"memory_free_mb=\d+", out), out
+    assert "mem_free_mb=" in out and "cpu_temp_c=" in out and "uptime=" in out, out
+    assert "unknown" in out or re.search(r"mem_free_mb=\d+", out), out
+    # Compact machine-readable form only: key=value pairs, no prose words.
+    assert re.fullmatch(r"cpu_temp_c=[^;]+; mem_free_mb=[^;]+; uptime=[^;]+", out), out
 
 
 def test_recall_memory_searches_db():
@@ -114,6 +116,8 @@ def test_execute_tool_errors_and_xml_parser():
     assert infer_forced_tool("Сколько свободной памяти?") == "get_system_stats"
     assert infer_forced_tool("Какая сегодня дата?") == "get_date"
     assert infer_forced_tool("Ты помнишь, как моё имя?") == "recall_memory"
+    assert infer_forced_tool("Как меня зовут?") == "recall_memory"
+    assert infer_forced_tool("Назови моё имя") == "recall_memory"
     assert infer_forced_tool("Что ты видишь на кадре?") is None
     assert infer_forced_tool("А подробнее?") is None
     print("  tools:", TOOL_NAMES)

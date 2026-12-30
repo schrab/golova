@@ -87,7 +87,7 @@ from app.presence import (
 )
 from app.recognition import FaceRecognizer, VoiceEmbedder
 from app.stt import STT, resolve_stt_config
-from app.streaming import StreamingRuPipeline
+from app.streaming import StreamingRuPipeline, sanitize_assistant_text
 from app.translate import tr_en2ru, tr_en2ru_safe  # re-exported for tests
 from app.web import Broadcaster, platform_names, start_web_server
 
@@ -742,6 +742,7 @@ def process_utterance(
         history_messages = None
         history_prefix_len = 0
         forced_tool = None
+        followup = False
         pre_tool_done = False
         pack = get_prompt_pack()
         if (
@@ -960,11 +961,12 @@ def process_utterance(
                 done_sent = True
                 return partial_ru if ru_mode and partial_ru else partial_en
 
-            en_answer = full.strip()
+            en_answer = sanitize_assistant_text(full.strip())
             if pipeline is not None:
                 answer, translate_time, first_ru_time = pipeline.finish_translation()
+                answer = sanitize_assistant_text(answer)
             else:
-                answer = en_answer
+                answer = sanitize_assistant_text(en_answer)
                 translate_time = 0.0
                 first_ru_time = None
 
@@ -1177,6 +1179,13 @@ def process_utterance(
                     runtime_state.last_utterance_at = now_done
                     runtime_state.last_interaction_at = now_done
                     runtime_state.follow_up_count = 0
+                    try:
+                        runtime_state.last_turn_kind = (
+                            "text" if (forced_tool or followup)
+                            else ("vision" if frame else "text")
+                        )
+                    except Exception:
+                        runtime_state.last_turn_kind = "text"
             except Exception:
                 pass
 

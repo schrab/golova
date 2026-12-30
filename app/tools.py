@@ -77,7 +77,9 @@ _TOOL_INTENT_HINTS = (
     ("recall_memory", (
         "что было вчера", "что ты помнишь", "ты помнишь", "помнишь", "кто я",
         "вспомни", "что мы говорили", "что я говорил", "что я тебе говорил",
-        "remember", "recall", "what happened yesterday", "do you remember",
+        "где ты", "где комната", "где находится", "какое это место", "где мы",
+        "как меня зовут", "как меня звать", "моё имя", "мое имя", "твоё имя", "назови моё имя", "назови мое имя",
+        "remember", "recall", "what happened yesterday", "do you remember", "where are you",
     )),
 )
 
@@ -137,16 +139,16 @@ def get_system_stats() -> str:
         uptime_s = float(open("/proc/uptime", encoding="utf-8").read().split()[0])
     except Exception:
         pass
-    parts = []
-    parts.append(f"memory_free_mb={mem_mb}" if mem_mb is not None else "memory_free_mb=unknown")
-    parts.append(f"cpu_temp_c={temp_c:.1f}" if temp_c is not None else "cpu_temp_c=unknown")
+    # Compact machine-readable form only (no prose): cpu_temp_c=55.7; mem_free_mb=2480; uptime=21h47m
+    cpu = f"cpu_temp_c={temp_c:.1f}" if temp_c is not None else "cpu_temp_c=unknown"
+    mem = f"mem_free_mb={mem_mb}" if mem_mb is not None else "mem_free_mb=unknown"
     if uptime_s is not None:
         h = int(uptime_s // 3600)
         m = int((uptime_s % 3600) // 60)
-        parts.append(f"uptime={h}h{m:02d}m")
+        up = f"uptime={h}h{m:02d}m"
     else:
-        parts.append("uptime=unknown")
-    return "; ".join(parts)
+        up = "uptime=unknown"
+    return f"{cpu}; {mem}; {up}"
 
 
 _DEFAULT_PERSONA_TOKENS = {
@@ -187,6 +189,11 @@ def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[
             look = " ".join((p.get("look_description") or "").split())
             matched_people.append((nm + (": " if nm and look else "") + look).strip())
     if matched_people:
+        named = next((x for x in matched_people if x.strip()), "")
+        # Compact label used by the model prompt: "Имя пользователя: Александр"
+        name_only = named.split(":", 1)[0].strip() if named else ""
+        if name_only:
+            lines.append(f"Имя пользователя: {name_only}")
         lines.append("Люди: " + "; ".join(x[:120] for x in matched_people[:3]))
 
     events = []
