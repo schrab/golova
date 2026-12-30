@@ -133,8 +133,11 @@ def test_translate_fallback_and_shutdown():
 
 def test_sanitize_assistant_text():
     # TTS glitch guard: degree symbol -> spelled units, no preamble, Я -> Голова for known patterns.
-    assert sanitize_assistant_text("55,7°C") == "55,7 градуса Цельсия"
-    assert sanitize_assistant_text("Температура 60.9°C.") == "Температура 60.9 градуса Цельсия."
+    assert sanitize_assistant_text("55,7°C") == "55,7 градуса"
+    assert sanitize_assistant_text("Температура 60.9°C.") == "Температура 60.9 градуса."
+    assert sanitize_assistant_text("60°C") == "60 градусов"
+    assert sanitize_assistant_text("1°C") == "1 градус"
+    assert "Цельсия" not in sanitize_assistant_text("60°C")
     assert sanitize_assistant_text("Вот данные: 12:09") == "12:09"
     assert sanitize_assistant_text("Я не знаю") == "Голова не знает"
     assert sanitize_assistant_text("Я не помню") == "Голова не помнит"

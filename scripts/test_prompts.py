@@ -100,11 +100,12 @@ def test_default_pack_v2_loads(_tmp=None):
     # Universal behavioural rules (written once, not per-bug patches).
     for needle in ("third person", "«Голова»", "never use «я»", "Address the user as «ты»",
                    "never «вы»", "тебя зовут X", "never «меня зовут X»", "Вот данные:",
-                   "only the value", "55,7 градуса Цельсия", "no special symbols", "recall_memory first",
+                   "only the value", "55,7 градуса,", "no special symbols", "recall_memory first",
                    "look at the camera", "«Голова не знает»"):
         assert needle in pack.system_prompt, needle
     assert len(pack.system_prompt) <= 1600, len(pack.system_prompt)
     assert "°C" not in pack.system_prompt and "℃" not in pack.system_prompt
+    assert "Цельсия" not in pack.system_prompt
     assert list(pack.tools) == ["get_time", "get_date", "get_system_stats", "recall_memory"], pack.tools
     for tool in pack.tools:
         assert tool in pack.system_prompt, (tool, pack.system_prompt)
