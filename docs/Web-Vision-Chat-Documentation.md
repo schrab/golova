@@ -1301,3 +1301,16 @@ Prompts/persona/few-shot/examples and templates live in JSON packs under `prompt
 - Face duplicates: same-person cosines at desk distance measured 0.356–0.498, straddling the old 0.42 threshold and creating duplicate `persons` rows (43 rows for ~2 real people; three rows named Александр). `FACE_MATCH_THRESHOLD` default lowered 0.42 → 0.35 (recognition.py, run_web_vision_chat_audio.py, launcher) so 0.36–0.41 same-person matches reuse the existing row instead of enrolling a new one. Duplicate named rows #46/#27 merged into #29 via `--merge-person` (backup written by CLI).
 
 - DB cleanup follow-up (Dec 30 2026, user-approved): merged duplicate named rows #46/#27 (and later #56) into #29 Александр (72 encounters), backed up DB (`~/golova-memory.db.pre-merge.bak`, `~/golova-memory.db.pre-purge-unnamed.bak`), purged 40 unnamed duplicate persons and their events. Live DB now has exactly 1 person row; recall answers: Имена: Александр; Известно 1 персон: Александр; с именем: 1; Лимита нет; сейчас в памяти 1 персон (с именами 1).
+
+## Russian date format + prompt-example numbers removed (Dec 30 2026)
+
+- `get_date` now returns Russian genitive format: «30 декабря 2026-го года, среда» (was ISO `2026-12-30, Wednesday`), so answers echo the spoken form.
+- Removed concrete example numbers from the v2 system prompt («11:54», «55,7...2480...») — the model was copying them as hallucinated answers (time/stats questions answered with the example values). The brevity rule now describes formats without digits and explicitly forbids inventing/copying example numbers.
+- Location self-questions («где я нахожусь», «где я», «я нахожусь») added to recall_memory forced hints; place facts stated by the user (`я нахожусь в...`) are learned via the existing facts-extraction hook and found by recall.
+
+
+## Prompt-cache RAM bound after OOM (Dec 30 2026)
+
+- Kernel OOM killed qwen35-2b llama-server (anon-rss 5.9 GB): after enabling prompt cache (removing `--cache-ram 0 --no-cache-prompt`), the cache grew to 2538 MiB / 28 prompts against the default 8192 MiB limit, on top of the ~3.3 GB model on an 8 GB unified-memory Jetson. systemd auto-restarted the service (`NRestarts=1`).
+- Fix: `--cache-ram 512` (MiB) on both `deploy/qwen35-2b.service` and `deploy/lfm3-vl-2b.service` — prompt cache stays enabled for prefix reuse but bounded to ~5 recent prompts instead of growing toward 8 GB.
+

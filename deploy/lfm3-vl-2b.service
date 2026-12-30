@@ -15,7 +15,7 @@ Environment=LD_LIBRARY_PATH=/opt/jetson-gemma4-assistant/bin-lfm3:/opt/jetson-ge
 # -ngl 99 offloads all LLM layers + mmproj to GPU; -t 4 leaves 2 of 6 Orin cores free for camera/VAD/STT/TTS.
 # Q4_K_M language model (~1.10 GB) + mmproj Q8_0 vision projector (~203 MB) from LiquidAI/LFM3-VL-2B-GGUF.
 # Thinking disabled for fast voice replies: --reasoning off + enable_thinking=false + --no-reasoning-preserve.
-ExecStart=/opt/jetson-gemma4-assistant/bin-lfm3/llama-server -m /home/enochroot/models/LFM3-VL-2B-GGUF/LFM3-VL-2B-Q4_K_M.gguf --mmproj /home/enochroot/models/LFM3-VL-2B-GGUF/mmproj-LFM3-VL-2B-Q8_0.gguf --host 0.0.0.0 --port 8090 -t 4 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 8192 -np 1 --jinja --no-reasoning-preserve --reasoning off --chat-template-kwargs '{"enable_thinking":false}'
+ExecStart=/opt/jetson-gemma4-assistant/bin-lfm3/llama-server -m /home/enochroot/models/LFM3-VL-2B-GGUF/LFM3-VL-2B-Q4_K_M.gguf --mmproj /home/enochroot/models/LFM3-VL-2B-GGUF/mmproj-LFM3-VL-2B-Q8_0.gguf --host 0.0.0.0 --port 8090 -t 4 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 8192 -np 1 --jinja --no-reasoning-preserve --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 512
 Restart=on-failure
 RestartSec=15
 
