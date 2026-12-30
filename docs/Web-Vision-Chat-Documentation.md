@@ -1286,3 +1286,11 @@ Prompts/persona/few-shot/examples and templates live in JSON packs under `prompt
 - **Recall capacity:** «сколько персон ты можешь запомнить» → «Лимита нет; сейчас в памяти N персон (с именами M).» plus forced-tool hints; `get_date` returns Russian weekday (среда, ...).
 - **Greeting prompts:** RU/EN variants now start with an explicit greeting, one detail, one simple situational question, «ты» address; unknown persons are greeted by name question («Как тебя зовут?»).
 
+
+## Presence-path sanitization + identity/list fixes (Dec 30 2026)
+
+- Presence greeting/follow-up output now goes through `sanitize_assistant_text` before TTS/WS/history; on a new greeting the chat history is reset and the greeting is appended as an assistant message (follow-ups append too). History also age-expires after `CONVERSATION_MAX_AGE_SECS=600`.
+- Sanitizer additions: strip `<think>...</think>` blocks/tags, collapse consecutively duplicated sentences, identity fallback (`Голову/Голова зовут X -> Тебя зовут X`, except bot's own name), feminine verb agreement for Голова, formal вы→ты for common address forms, рядом с ним→рядом с тобой, в моей памяти→в памяти Головы, negated first-person verbs (я не описываю→Голова не описывает, ...). Leak filter expanded: В памяти нет информации, информация/в памяти отсутствует variants, в котором нет данных, после вызова инструмента.
+- Return-visit greeting hints (RU+EN) now mandate greeting-first + «ты» address; greeting variants likewise.
+- `recall_memory`: name-list questions («назови имена...», «каких персон», «имена, которые ты знаешь») use the count branch («Известно N персон: <names>; с именем: M») instead of repeating the count sentence; capacity questions («можешь запомнить») → «Лимита нет; сейчас в памяти N персон (с именами M).»
+

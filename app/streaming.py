@@ -26,12 +26,13 @@ _TEMP_SYMBOL_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:°\s*[CcСс]\b|℃)")
 _LEAK_RE = re.compile(
     r"[^.!?\n]*?(?:Пользователь спросил|Это фактическая информация|не требующая поиска|"
     r"В памяти нет данных|В памяти нет совпадений|В памяти нет информации|"
-    r"информация в памяти отсутствует|в моей памяти отсутствует)[^.!?\n]*[.!?]?\s*",
+    r"информация в памяти отсутствует|в моей памяти отсутствует|"
+    r"в котором нет данных|после вызова инструмента|вызова инструмента)[^.!?\n]*[.!?]?\s*",
     re.IGNORECASE,
 )
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
-_IDENTITY_INVERSION_RE = re.compile(r"\bГолов[ау] зовут\b")
+_IDENTITY_INVERSION_RE = re.compile(r"\bГолов[ау] зовут\b(?!\s+Голова\b)")
 _GENDER_VERB_RE = re.compile(
     r"\bГолова (не )?(знал|сказал|увидел|понял|запомнил|ответил|говорил|видел|помнил|мог|хотел)\b"
 )
@@ -81,8 +82,15 @@ def sanitize_assistant_text(text: str) -> str:
     out = re.sub(r"\b[Яя] не могу\b", "Голова не может", out)
     out = re.sub(r"\b[Яя] не вижу\b", "Голова не видит", out)
     out = re.sub(r"\b[Яя] не имею\b", "Голова не имеет", out)
+    out = re.sub(
+        r"\b[Яя] не (вижу|знаю|помню|держу|показываю|смотрю|думаю|нахожусь|описываю|говорю|отвечаю|отвечу|могу|использую|храню|наблюдаю|понимаю|имею|хочу)\b",
+        lambda m: "Голова не " + _SELF_VERB_MAP.get(m.group(1).lower(), m.group(1)),
+        out,
+    )
     out = _SELF_VERB_RE.sub(lambda m: "Голова " + _SELF_VERB_MAP.get(m.group(1).lower(), m.group(1)), out)
     out = re.sub(r"\b[Яя]\b", "Голова", out)
+    # Multiword first: в моей памяти -> в памяти Головы (before single-word моей).
+    out = re.sub(r"\bв моей памяти\b", "в памяти Головы", out, flags=re.IGNORECASE)
     # First-person case forms -> third person (у меня -> у Головы, меня -> Голову, ...).
     def _u_golovy(m):
         return "У Головы" if m.group(0)[:1].isupper() else "у Головы"
@@ -92,7 +100,7 @@ def sanitize_assistant_text(text: str) -> str:
     out = re.sub(r"\bменя\b", "Голову", out, flags=re.IGNORECASE)
     out = re.sub(r"\bмне\b", "Голове", out, flags=re.IGNORECASE)
     out = re.sub(r"\bмной\b", "Головой", out, flags=re.IGNORECASE)
-    out = re.sub(r"\b(?:мой|моя|моё|мое|мои)\b", "Головы", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b(?:мой|моя|моё|мое|мои|моей|моему|моём|моем)\b", "Головы", out, flags=re.IGNORECASE)
     # Identity/gender fallbacks (most frequent slips):
     out = _IDENTITY_INVERSION_RE.sub("Тебя зовут", out)
     out = _GENDER_VERB_RE.sub(

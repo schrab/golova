@@ -573,6 +573,7 @@ def test_greeting_sanitizes_and_resets_history(tmp):
         assert not any("старый" in str(m.get("content")) for m in msgs), msgs
         for variant in GREETING_VARIANTS_RU:
             assert "поздоров" in variant.lower(), variant
+        assert "поприветствуй" in RETURN_VISIT_HINT_RU.lower() and "Привет" in RETURN_VISIT_HINT_RU, RETURN_VISIT_HINT_RU
     finally:
         mem.close()
 
@@ -714,10 +715,10 @@ def test_return_visit_uses_return_hint(tmp):
         calls = c["vlm"].greeting_calls()
         assert len(calls) == 1
         prompt = calls[0]["prompt"]
-        assert prompt.startswith("You remember them as "), prompt
+        assert prompt.startswith("Greet them first"), prompt
         assert "a person in a blue coat" in prompt
         assert "named Alexander" in prompt
-        assert "Pick up naturally." in prompt
+        assert "address them as you" in prompt
         for variant in GREETING_VARIANTS:
             assert variant not in prompt
         assert "curious talking head" in calls[0]["system_prompt"]

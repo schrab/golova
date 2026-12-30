@@ -106,8 +106,9 @@ FOLLOW_UP_TEMPLATE = (
 )
 
 RETURN_VISIT_HINT = (
-    "You remember them as {look}{name_part}. Pick up naturally. "
-    "If you still don't know where you are, you may ask."
+    "Greet them first, starting with a greeting word. You remember them as {look}{name_part}. "
+    "Mention one detail, ask one simple situational question, and address them as you (never as 'that person'). "
+    "If you still don't know where you are, you may ask simply."
 )
 
 
@@ -135,8 +136,10 @@ FOLLOW_UP_TEMPLATE_RU = (
 )
 
 RETURN_VISIT_HINT_RU = (
-    "Ты помнишь этого человека: {look}{name_part}. Продолжи естественно. "
-    "Если всё ещё не знаешь, где ты, можешь спросить."
+    "Сначала поприветствуй собеседника, начиная со слова «Привет» или «Здравствуй». "
+    "Ты помнишь собеседника: {look}{name_part}. Упомяни одну деталь и задай один простой вопрос. "
+    "Обращайся к собеседнику на «ты», не называй его человеком в кадре. "
+    "Если всё ещё не знаешь, где ты, можешь спросить просто."
 )
 
 def _find_context_trigger(question: str, *, include_en: bool = True, include_ru: bool = True):

@@ -148,6 +148,10 @@ def test_sanitize_assistant_text():
     assert sanitize_assistant_text("я не могу показать") == "Голова не может показать"
     assert sanitize_assistant_text("я понимаю тебя") == "Голова понимает тебя"
     assert sanitize_assistant_text("я не имею памяти") == "Голова не имеет памяти"
+    assert sanitize_assistant_text("я не описываю свои мысли") == "Голова не описывает свои мысли"
+    assert sanitize_assistant_text("В моей памяти сейчас 43 персон.") == "в памяти Головы сейчас 43 персон."
+    assert sanitize_assistant_text("Меня зовут Голова") == "Голову зовут Голова"
+    assert "нет данных" not in sanitize_assistant_text("После вызова инструмента, в котором нет данных, опишу кадр.")
     assert sanitize_assistant_text("Я не знаю, как тебя зовут.") == "Голова не знает, как тебя зовут."
     assert sanitize_assistant_text("Я не помню твоё имя") == "Голова не помнит твоё имя"
     assert sanitize_assistant_text("Я помню, что тебя зовут Александр") == "Голова помнит, что тебя зовут Александр"
