@@ -80,6 +80,7 @@ def sanitize_assistant_text(text: str) -> str:
     out = re.sub(r"\b[Яя] не помню\b", "Голова не помнит", out)
     out = re.sub(r"\b[Яя] не могу\b", "Голова не может", out)
     out = re.sub(r"\b[Яя] не вижу\b", "Голова не видит", out)
+    out = re.sub(r"\b[Яя] не имею\b", "Голова не имеет", out)
     out = _SELF_VERB_RE.sub(lambda m: "Голова " + _SELF_VERB_MAP.get(m.group(1).lower(), m.group(1)), out)
     out = re.sub(r"\b[Яя]\b", "Голова", out)
     # First-person case forms -> third person (у меня -> у Головы, меня -> Голову, ...).
