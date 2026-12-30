@@ -87,7 +87,7 @@ HOST_PERSONA = _EN_PACK.persona
 # One of these is chosen per new-person greeting (user prompt, not system persona).
 GREETING_VARIANTS = [
     # look-focused
-    "Look at the person in the frame. Notice one specific detail — clothing, "
+    "Greet the person briefly first. Look at the person in the frame. Notice one specific detail — clothing, "
     "an accessory, a distinctive feature — and mention it in a light friendly "
     "way. Then ask one short question about them.",
     # space-focused
@@ -118,10 +118,10 @@ RETURN_VISIT_HINT = (
 
 GREETING_VARIANTS_RU = [
     # look-focused
-    "Посмотри на человека в кадре. Заметь одну конкретную деталь — одежду, аксессуар, "
+    "Сначала коротко поздоровайся. Посмотри на человека в кадре. Заметь одну конкретную деталь — одежду, аксессуар, "
     "заметную черту — и легко упомяни её. Затем задай один короткий вопрос о нём.",
     # space-focused
-    "Посмотри на кадр. Прокомментируй один конкретный предмет рядом с человеком — вещь, "
+    "Сначала коротко поздоровайся. Посмотри на кадр. Прокомментируй один конкретный предмет рядом с человеком — вещь, "
     "знак, цвет, что-то на стене — и задай один лёгкий вопрос.",
     # self-curious
     "Коротко поздоровайся. Если не знаешь, где ты или зачем ты здесь, спроси об этом "

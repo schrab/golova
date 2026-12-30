@@ -116,6 +116,26 @@ def is_vision_intent(text: str) -> bool:
     return bool(_VISION_INTENT_RE.search(low))
 
 
+_META_SELF_INTENT_RE = re.compile(
+    r"(?:системн\w*\s+промпт|твои\s+правила|у\s+тебя\s+правила|правила\s+поведения|"
+    r"твои\s+инструкции|у\s+тебя\s+инструкции|\bинструкции\b|"
+    r"твои\s+настройки|у\s+тебя\s+настройки|как\s+ты\s+устроен|"
+    r"твои\s+возможности|что\s+ты\s+умеешь|что\s+ты\s+такое|"
+    r"кто\s+ты\s+такой|опиши\s+себя)",
+    re.IGNORECASE,
+)
+
+
+def is_meta_self_intent(text: str) -> bool:
+    """True for questions about the bot's own rules/prompt/settings/capabilities.
+
+    Memory-content questions («что в твоей памяти», «сколько персон ты помнишь»)
+    are NOT meta-self questions and keep the normal tool path.
+    """
+    low = (text or "").lower().replace("ё", "е")
+    return bool(_META_SELF_INTENT_RE.search(low))
+
+
 def tools_for_names(names) -> list[dict[str, Any]]:
     """Return canonical OpenAI-style schemas for the allowed tool names."""
     if not names:
@@ -184,6 +204,32 @@ def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[
     if memory is None:
         return "memory unavailable"
     q = str(query or "").strip()
+    low_q = q.lower()
+    # Count / overview branches (real answers instead of "нет совпадений").
+    try:
+        _stats = memory.stats() if hasattr(memory, "stats") else {}
+    except Exception:
+        _stats = {}
+    try:
+        _persons = memory.list_persons()
+    except Exception:
+        _persons = []
+    _named = [(p.get("name") or "").strip() for p in _persons if (p.get("name") or "").strip()]
+    _total_persons = int(_stats.get("persons", len(_persons)) or 0)
+    _facts_n = int(_stats.get("facts", 0) or 0)
+    _events_n = int(_stats.get("events", 0) or 0)
+    if re.search(r"сколько персон|сколько людей|сколько человек|какие персоны|список людей", low_q):
+        names = ", ".join(dict.fromkeys(_named))
+        return f"Известно {_total_persons} персон: {names or 'без имён'}; с именем: {len(_named)}"
+    if re.search(r"что в твоей памяти|что находится в твоей памяти|что у тебя в памяти|что ты помнишь вообще|обзор памяти", low_q):
+        return (
+            f"Персон: {_total_persons} (с именем: {len(_named)}); "
+            f"фактов: {_facts_n}; событий: {_events_n}"
+        )
+    if re.search(r"сколько событий", low_q):
+        return f"Событий: {_events_n}"
+    if re.search(r"сколько фактов", low_q):
+        return f"Фактов: {_facts_n}"
     tokens = [w for w in re.findall(r"[0-9a-zA-ZА-Яа-яЁё_-]{3,}", q.lower())]
     broad = (not tokens) or any(t in _DEFAULT_PERSONA_TOKENS for t in tokens)
     lines: list[str] = []

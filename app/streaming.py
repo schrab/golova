@@ -23,12 +23,20 @@ from typing import Callable, Optional
 
 _BOUNDARY_RE = re.compile(r'[.!?…]+["\')\]\]]*(?=\s)|\n+')
 _TEMP_SYMBOL_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:°\s*[CcСс]\b|℃)")
+_LEAK_RE = re.compile(
+    r"[^.!?\n]*?(?:Пользователь спросил|Это фактическая информация|не требующая поиска|"
+    r"В памяти нет данных|В памяти нет совпадений|в моей памяти отсутствует)[^.!?\n]*[.!?]?\s*",
+    re.IGNORECASE,
+)
 
 
-_SELF_VERB_RE = re.compile(r"\b[Яя] (вижу|знаю|помню|держу|показываю|смотрю|думаю)\b")
+_SELF_VERB_RE = re.compile(r"\b[Яя] (вижу|знаю|помню|держу|показываю|смотрю|думаю|нахожусь|описываю|говорю|отвечаю|отвечу|могу|использую|храню|наблюдаю)\b")
 _SELF_VERB_MAP = {
     "вижу": "видит", "знаю": "знает", "помню": "помнит", "держу": "держит",
     "показываю": "показывает", "смотрю": "смотрит", "думаю": "думает",
+    "нахожусь": "находится", "описываю": "описывает", "говорю": "говорит",
+    "отвечаю": "отвечает", "отвечу": "ответит", "могу": "может",
+    "использую": "использует", "храню": "хранит", "наблюдаю": "наблюдает",
 }
 
 
@@ -41,10 +49,28 @@ def sanitize_assistant_text(text: str) -> str:
     Degree symbol is spelled градуса/градусов for Piper TTS.
     """
     out = (text or "").strip()
-    out = re.sub(r"\bЯ не знаю\b", "Голова не знает", out)
-    out = re.sub(r"\bЯ не помню\b", "Голова не помнит", out)
+    out = re.sub(r"\b[Яя] не знаю\b", "Голова не знает", out)
+    out = re.sub(r"\b[Яя] не помню\b", "Голова не помнит", out)
+    out = re.sub(r"\b[Яя] не могу\b", "Голова не может", out)
+    out = re.sub(r"\b[Яя] не вижу\b", "Голова не видит", out)
     out = _SELF_VERB_RE.sub(lambda m: "Голова " + _SELF_VERB_MAP.get(m.group(1).lower(), m.group(1)), out)
     out = re.sub(r"\b[Яя]\b", "Голова", out)
+    # First-person case forms -> third person (у меня -> у Головы, меня -> Голову, ...).
+    def _u_golovy(m):
+        return "У Головы" if m.group(0)[:1].isupper() else "у Головы"
+
+    out = re.sub(r"\bу меня\b", _u_golovy, out, flags=re.IGNORECASE)
+    out = re.sub(r"\bу него\b", _u_golovy, out, flags=re.IGNORECASE)
+    out = re.sub(r"\bменя\b", "Голову", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bмне\b", "Голове", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bмной\b", "Головой", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b(?:мой|моя|моё|мое|мои)\b", "Головы", out, flags=re.IGNORECASE)
+    # Narrow leak filter: drop whole sentences containing reasoning/status
+    # leaks; honest answers about rules/prompt/settings are never filtered.
+    cleaned = _LEAK_RE.sub("", out).strip()
+    if cleaned != out:
+        print("[sanitize] leaked reasoning/status stripped", flush=True)
+        out = cleaned
 
     def _temp_word(m):
         num = m.group(1)

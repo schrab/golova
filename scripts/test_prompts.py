@@ -104,7 +104,11 @@ def test_default_pack_v2_loads(_tmp=None):
                    "Do not add a trailing sentence",
                    "look at the camera"):
         assert needle in pack.system_prompt, needle
-    assert len(pack.system_prompt) <= 1750, len(pack.system_prompt)
+    assert len(pack.system_prompt) <= 3200, len(pack.system_prompt)
+    for needle in ("Не описывай свои мысли", "На вопросы о твоих правилах",
+                   "программа с камерой, микрофоном и памятью", "не видно чётко",
+                   "привет, голова"):
+        assert needle in pack.system_prompt, needle
     assert "Do not add a trailing sentence" in pack.system_prompt
     assert "Не вызывай инструменты для вопросов о том, что видно в камере" in pack.system_prompt
     assert "°C" not in pack.system_prompt and "℃" not in pack.system_prompt

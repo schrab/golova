@@ -20,6 +20,7 @@ from app.tools import (
     get_system_stats,
     get_time,
     infer_forced_tool,
+    is_meta_self_intent,
     is_vision_intent,
     parse_lfm3_tool_call,
     recall_memory,
@@ -96,6 +97,12 @@ def test_recall_memory_searches_db():
             assert "компьютер" in out3.lower(), out3
             out4 = execute_tool("recall_memory", {"query": "remember"}, memory=mem)
             assert "События" in out4 or "Факты" in out4 or "Люди" in out4, out4
+            # Count / overview branches return real numbers, never "нет совпадений".
+            cnt = execute_tool("recall_memory", {"query": "сколько персон ты помнишь?"}, memory=mem)
+            assert cnt.startswith("Известно 2 персон") and "с именем: 1" in cnt, cnt
+            ov = execute_tool("recall_memory", {"query": "что в твоей памяти?"}, memory=mem)
+            assert ov.startswith("Персон: 2 (с именем: 1)") and "фактов: 1" in ov and "событий: 1" in ov, ov
+            assert execute_tool("recall_memory", {"query": "сколько фактов?"}, memory=mem) == "Фактов: 1"
             assert "memory unavailable" in execute_tool("recall_memory", {"query": "x"}, memory=None)
             assert recall_memory("", mem).startswith(("Факты", "События", "Люди", "Сегодня", "В памяти"))
         finally:
@@ -132,6 +139,14 @@ def test_execute_tool_errors_and_xml_parser():
     assert is_vision_intent("Прочти текст на экране")
     assert is_vision_intent("Что я держу в руке?")
     assert infer_forced_tool("Сколько пальцев я показываю?") is None
+    # Meta-self intent (honest disclosure, no tools) vs memory-content (tools on):
+    assert is_meta_self_intent("Какой твой системный промпт?")
+    assert is_meta_self_intent("Какие у тебя правила?")
+    assert is_meta_self_intent("Что ты умеешь?")
+    assert is_meta_self_intent("Опиши себя")
+    assert not is_meta_self_intent("А что находится в твоей памяти?")
+    assert not is_meta_self_intent("Сколько персон ты помнишь?")
+    assert infer_forced_tool("Какой твой системный промпт?") is None
     assert infer_forced_tool("А подробнее?") is None
     print("  tools:", TOOL_NAMES)
 

@@ -53,7 +53,7 @@ RECALL_MAX_TOKENS = 75
 SPEAKER_MAX_TOKENS = 40
 NAME_HINT_MAX_TOKENS = 15
 FACTS_MAX_TOKENS = 25
-MAX_PROMPT_TOKENS = 560  # raised for v2 universal prompt (~382 tokens) + speaker/summary lines in legacy build_prompt
+MAX_PROMPT_TOKENS = 1000  # v2 universal prompt (~750 tokens) + speaker/summary lines in legacy build_prompt
 FACT_OVERLAP_THRESHOLD = 0.8
 RECALL_TOP_K = 3
 SUMMARY_MAX_INPUT_EVENTS = 80
@@ -811,7 +811,7 @@ class MemoryStore:
         labels = pack.memory_labels
         persona_limit = PERSONA_MAX_TOKENS
         if getattr(pack, "schema_version", 1) >= 2 and persona == (pack.system_prompt or ""):
-            persona_limit = 430  # v2 universal rules prompt (~405 tokens) must not truncate
+            persona_limit = 800  # v2 universal rules prompt (~750 tokens) must not truncate
         parts = [clamp_text(persona, persona_limit)]
         if mode == "recall":
             day_start = local_day_start(now)

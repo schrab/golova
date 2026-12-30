@@ -1266,3 +1266,13 @@ Prompts/persona/few-shot/examples and templates live in JSON packs under `prompt
 - Greeting path confirmed: presence uses the same v2 system prompt (`loop.persona=HOST_PERSONA_RU` = pack.system_prompt); post-fix greeting was clean («В камере есть человек без рубашки...»), pre-fix greetings used the old template prompt.
 - Live re-test: recall fires on «Ты помнишь моё имя?», «Как меня зовут?», correction turn — all return Александр; no first-person «я» in answers. Vision turn this run spontaneously called recall_memory once and answered poorly (model variance; prompt rule present).
 
+
+## Meta-intent gate, honest disclosure, first-person cases, recall counts (Dec 30 2026)
+
+- **Prompt rules:** no reasoning out loud; no tool-status leak phrases («В памяти нет данных» etc. are prohibited, worded without planting templates); honest disclosure for rules/prompt/settings/capabilities questions (quote/paraphrase the system prompt, no tools); self-model (program with camera/mic/memory, no hands/body/fingers, located where the camera looks; user shows things, bot describes camera view for «где ты находишься»); repeat-question and greeting rules; finger/small-text honesty («не видно чётко», no guessing counts, «проверь ещё раз» → visibility unchanged).
+- **Meta gate:** `app/tools.py::is_meta_self_intent` (системный промпт/твои правила/инструкции/настройки/возможности/кто ты такой/...). Order in process_utterance: infer_forced_tool first, then meta → `tools=None` (answers from system prompt in context), vision → tools on (constant shape), else tools on. Memory-content questions («что в твоей памяти», «сколько персон») are explicitly NOT meta and keep tools.
+- **Leak filter (narrow):** `sanitize_assistant_text` strips whole sentences containing Пользователь спросил/Это фактическая информация/не требующая поиска/В памяти нет данных/В памяти нет совпадений/в моей памяти отсутствует and logs `[sanitize] leaked reasoning/status`; rules/prompt answers pass untouched.
+- **First-person case forms:** у меня→у Головы, меня→Голову, мне→Голове, мной→Головой, мой/моя/моё/мои→Головы, у него→у Головы (plus existing я→Голова verb/noun rewrites).
+- **recall_memory branches:** сколько персон/людей/человек, какие персоны, список людей → «Известно N персон: <names>; с именем: M»; что в твоей памяти/обзор памяти → «Персон: N (с именем: M); фактов: K; событий: L»; сколько событий/фактов → counts from MemoryStore.stats().
+- **Presence greetings:** RU/EN variants now start with an explicit short greeting + one detail + one question; unknown persons are still greeted.
+

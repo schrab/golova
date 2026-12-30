@@ -249,8 +249,8 @@ def test_prompt_over_budget_clamps(tmp):
 
 def test_persona_length(_tmp=None):
     # v2 neutral prompt carries universal rules; budget raised from legacy 480 chars.
-    assert len(HOST_PERSONA_RU) <= 1750
-    assert memory_mod.estimate_tokens(HOST_PERSONA_RU) <= 430
+    assert len(HOST_PERSONA_RU) <= 3200
+    assert memory_mod.estimate_tokens(HOST_PERSONA_RU) <= 800
 
 
 def test_persona_third_person_rule(_tmp=None):

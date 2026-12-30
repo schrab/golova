@@ -776,7 +776,7 @@ def test_prompt_strings_no_banned_location_words(tmp):
         for word in banned:
             assert word not in low, f"banned word {word!r} in prompt string: {s!r}"
     # Direct-Russian prompt strings: same guards (length clamp + no location words).
-    assert len(HOST_PERSONA_RU) <= 1750 and memory_mod_tokens(HOST_PERSONA_RU) <= 430, (
+    assert len(HOST_PERSONA_RU) <= 3200 and memory_mod_tokens(HOST_PERSONA_RU) <= 800, (
         len(HOST_PERSONA_RU), memory_mod_tokens(HOST_PERSONA_RU))
     ru_banned = ("выставк", "галере", "музе", "посетител")
     ru_strings = [HOST_PERSONA_RU, FOLLOW_UP_TEMPLATE_RU, RETURN_VISIT_HINT_RU, *GREETING_VARIANTS_RU]

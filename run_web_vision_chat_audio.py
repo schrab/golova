@@ -70,7 +70,7 @@ from app.control import ControlPlane, detect_active_vlm_profile
 from app.memory import HOST_FEW_SHOT_RU, MemoryStore, SummaryWorker, _detect_recall_mode, few_shot_enabled
 from app.conversation import ConversationHistory
 from app.prompts import get_prompt_pack
-from app.tools import TOOLS, execute_tool, infer_forced_tool, is_vision_intent, run_tool_loop, tools_for_names
+from app.tools import TOOLS, execute_tool, infer_forced_tool, is_meta_self_intent, is_vision_intent, run_tool_loop, tools_for_names
 from app.runtime_settings import RuntimeSettings
 from app.pipeline import (
     PipelineState, PipelineStateMachine, TurnControl, SAMPLE_RATE, MicRecorder,
@@ -744,6 +744,7 @@ def process_utterance(
         forced_tool = None
         followup = False
         vision_intent = False
+        meta_intent = False
         pre_tool_done = False
         pack = get_prompt_pack()
         if (
@@ -766,11 +767,12 @@ def process_utterance(
                 if candidate in allowed_tool_names:
                     forced_tool = candidate
                 vision_intent = is_vision_intent(question)
+                meta_intent = is_meta_self_intent(question)
                 history_messages = conversation_obj.snapshot(system_prompt, few_shot=list(pack.few_shot) or None)
                 history_prefix_len = len(history_messages)
                 followup = is_followup_question(question, has_history=len(conversation_obj) > 0)
                 attach_frame = frame
-                if forced_tool or followup:
+                if forced_tool or followup or meta_intent:
                     # Tool questions and short follow-ups do not need a fresh
                     # frame attached; the latest image stays in history for
                     # visual follow-ups, and tool answers stay concise.
@@ -804,7 +806,7 @@ def process_utterance(
                 print(
                     f"[conv] turns={len(conversation_obj)} tools={[t['function']['name'] for t in tool_defs]} "
                     f"max_tool_rounds={tool_max_rounds} max_tokens={conversation_obj.max_tokens} "
-                    f"forced_tool={forced_tool} pre_tool={pre_tool_done} followup={followup} vision={vision_intent}",
+                    f"forced_tool={forced_tool} pre_tool={pre_tool_done} followup={followup} vision={vision_intent} meta={meta_intent}",
                     flush=True,
                 )
                 print(
@@ -893,7 +895,9 @@ def process_utterance(
                     # Keep the request shape constant (same tools array every turn)
                     # so the llama.cpp prompt prefix stays cache-stable. Vision
                     # turns rely on the system-prompt rule to avoid spurious calls.
-                    loop_tools = tool_defs
+                    # Meta-self questions get tools=None (rare; answers from the
+                    # system prompt in context, no recall/status leak possible).
+                    loop_tools = [] if (meta_intent and not pre_tool_done) else tool_defs
                     loop_forced = None if pre_tool_done else forced_tool
                     for kind, payload in _iter_tool_loop_cancellable(
                         llm, history_messages, loop_tools, _execute_tool_call, cancel_ev,

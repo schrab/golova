@@ -222,6 +222,16 @@ def test_vision_plus_time_forces_tool_first():
     assert "get_time" in llm.calls[0]["tool_names"], llm.calls
 
 
+def test_meta_turn_passes_no_tools():
+    ans, llm, _bc, _tts = _run_turn("Какой твой системный промпт?")
+    assert llm.calls and llm.calls[0]["tools"] is None, llm.calls
+
+
+def test_memory_content_turn_passes_tools():
+    ans, llm, _bc, _tts = _run_turn("А что находится в твоей памяти?")
+    assert llm.calls and llm.calls[0]["tools"], llm.calls
+
+
 def test_nonvision_turn_passes_tools():
     ans, llm, _bc, _tts = _run_turn("Расскажи про черепах")
     # Tools are offered on non-vision turns; the fake model answers directly here.
@@ -239,6 +249,8 @@ def main():
         test_vision_turn_passes_tools_no_spurious_calls,
         test_vision_plus_time_forces_tool_first,
         test_nonvision_turn_passes_tools,
+        test_meta_turn_passes_no_tools,
+        test_memory_content_turn_passes_tools,
     ]
     ok = True
     for fn in tests:
