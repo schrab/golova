@@ -223,6 +223,9 @@ def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[
     _total_persons = int(_stats.get("persons", len(_persons)) or 0)
     _facts_n = int(_stats.get("facts", 0) or 0)
     _events_n = int(_stats.get("events", 0) or 0)
+    if re.search(r"назови имена|имена.*персон|имена, которые ты знаешь|имена которые ты знаешь|каких персон", low_q):
+        unique = list(dict.fromkeys(_named))
+        return ("Имена: " + ", ".join(unique)) if unique else "Имён пока нет."
     if re.search(r"можешь запомнить|можешь сохранить|лимит.*персон|сколько.*помещается", low_q):
         return f"Лимита нет; сейчас в памяти {_total_persons} персон (с именами {len(_named)})."
     if re.search(r"сколько персон|сколько людей|сколько человек|какие персоны|список людей|назови имена|имена.*персон|каких персон|имена, которые ты знаешь|имена которые ты знаешь", low_q):

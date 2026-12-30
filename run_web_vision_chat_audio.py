@@ -1642,7 +1642,7 @@ def main():
             else:
                 print(f"[presence] voice embedder model missing: {voice_path} (voice enrollment disabled)", flush=True)
             try:
-                face_threshold = float(os.getenv("FACE_MATCH_THRESHOLD", "0.42"))
+                face_threshold = float(os.getenv("FACE_MATCH_THRESHOLD", "0.35"))
             except ValueError:
                 face_threshold = 0.42
             presence_stop = threading.Event()

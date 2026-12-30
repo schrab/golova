@@ -23,7 +23,7 @@ from typing import Optional, Sequence
 import cv2
 import numpy as np
 
-FACE_MATCH_THRESHOLD = float(os.getenv("FACE_MATCH_THRESHOLD", "0.42"))
+FACE_MATCH_THRESHOLD = float(os.getenv("FACE_MATCH_THRESHOLD", "0.35"))  # same-person cosines at desk distance land at 0.36-0.50; 0.42 split them into duplicates
 VOICE_MATCH_THRESHOLD = float(os.getenv("VOICE_MATCH_THRESHOLD", "0.55"))
 MIN_FACE_WIDTH_RATIO = float(os.getenv("MIN_FACE_WIDTH_RATIO", "0.08"))  # trigger/greeting gate
 MATCH_MIN_FACE_WIDTH_RATIO = float(os.getenv("MATCH_MIN_FACE_WIDTH_RATIO", "0.09"))  # match/enroll gate (640x480 4:3 live face ratio 0.095-0.10)

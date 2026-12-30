@@ -1294,3 +1294,9 @@ Prompts/persona/few-shot/examples and templates live in JSON packs under `prompt
 - Return-visit greeting hints (RU+EN) now mandate greeting-first + «ты» address; greeting variants likewise.
 - `recall_memory`: name-list questions («назови имена...», «каких персон», «имена, которые ты знаешь») use the count branch («Известно N персон: <names>; с именем: M») instead of repeating the count sentence; capacity questions («можешь запомнить») → «Лимита нет; сейчас в памяти N персон (с именами M).»
 
+
+## Names list + face-duplicate threshold (Dec 30 2026)
+
+- `recall_memory`: explicit name-list questions («назови имена...», «имена, которые ты знаешь», «каких персон») now return only the names: «Имена: Александр» (deduped), instead of repeating the count sentence. Count/capacity branches unchanged.
+- Face duplicates: same-person cosines at desk distance measured 0.356–0.498, straddling the old 0.42 threshold and creating duplicate `persons` rows (43 rows for ~2 real people; three rows named Александр). `FACE_MATCH_THRESHOLD` default lowered 0.42 → 0.35 (recognition.py, run_web_vision_chat_audio.py, launcher) so 0.36–0.41 same-person matches reuse the existing row instead of enrolling a new one. Duplicate named rows #46/#27 merged into #29 via `--merge-person` (backup written by CLI).
+

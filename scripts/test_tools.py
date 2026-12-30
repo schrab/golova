@@ -106,9 +106,10 @@ def test_recall_memory_searches_db():
             assert execute_tool("recall_memory", {"query": "сколько фактов?"}, memory=mem) == "Фактов: 1"
             cap = execute_tool("recall_memory", {"query": "сколько персон ты можешь запомнить?"}, memory=mem)
             assert cap.startswith("Лимита нет; сейчас в памяти 2 персон (с именами 1)"), cap
+            assert execute_tool("recall_memory", {"query": "Назови имена, которые ты знаешь."}, memory=mem) == "Имена: Александр"
             assert infer_forced_tool("Сколько персон ты можешь запомнить?") == "recall_memory"
             lst = execute_tool("recall_memory", {"query": "Назови имена трёх персон."}, memory=mem)
-            assert lst.startswith("Известно 2 персон") and "Александр" in lst, lst
+            assert lst == "Имена: Александр", lst
             assert "memory unavailable" in execute_tool("recall_memory", {"query": "x"}, memory=None)
             assert recall_memory("", mem).startswith(("Факты", "События", "Люди", "Сегодня", "В памяти"))
         finally:
