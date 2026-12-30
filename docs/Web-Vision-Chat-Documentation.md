@@ -1276,3 +1276,13 @@ Prompts/persona/few-shot/examples and templates live in JSON packs under `prompt
 - **recall_memory branches:** сколько персон/людей/человек, какие персоны, список людей → «Известно N персон: <names>; с именем: M»; что в твоей памяти/обзор памяти → «Персон: N (с именем: M); фактов: K; событий: L»; сколько событий/фактов → counts from MemoryStore.stats().
 - **Presence greetings:** RU/EN variants now start with an explicit short greeting + one detail + one question; unknown persons are still greeted.
 
+
+## Presence session isolation + sanitizer coverage (Dec 30 2026)
+
+- **Presence session:** on a new greeting, `PresenceLoop` clears `ConversationHistory` before generating, sanitizes the greeting/follow-up text, and appends the greeting as an assistant message (follow-ups append too). Presence output now goes through `sanitize_assistant_text` before TTS/WS.
+- **History age expiry:** `CONVERSATION_MAX_AGE_SECS=600` — turns older than the window are dropped in trim() even under the 4-turn cap; internal `_ts` fields are stripped from snapshots sent to the model.
+- **Sanitizer additions:** strip `<think>...</think>` blocks and stray think tags; collapse consecutively duplicated sentences; identity fallback `Голову/Голова зовут X -> Тебя зовут X`; feminine agreement for Голова (не знал→не знала, сказал→сказала, увидел→увидела, ...); formal вы→ты for common address verbs/words (вас→тебя, вам→тебе, ваш→твой, спрашиваете→спрашиваешь, ...); рядом с ним→рядом с тобой; leak filter expanded (В памяти нет информации, информация в памяти отсутствует).
+- **Prompt:** identity/gender block (Голова is not a person, feminine verbs, user addressed only as ты/тебя/тобой/твой) and correction-reply rule (no tools for «да, верно»/«я не спрашивал» repairs).
+- **Recall capacity:** «сколько персон ты можешь запомнить» → «Лимита нет; сейчас в памяти N персон (с именами M).» plus forced-tool hints; `get_date` returns Russian weekday (среда, ...).
+- **Greeting prompts:** RU/EN variants now start with an explicit greeting, one detail, one simple situational question, «ты» address; unknown persons are greeted by name question («Как тебя зовут?»).
+

@@ -146,15 +146,32 @@ def test_sanitize_assistant_text():
     assert sanitize_assistant_text("Я вижу стол") == "Голова видит стол"
     assert sanitize_assistant_text("я нахожусь здесь, я описываю кадр") == "Голова находится здесь, Голова описывает кадр"
     assert sanitize_assistant_text("я не могу показать") == "Голова не может показать"
+    assert sanitize_assistant_text("я понимаю тебя") == "Голова понимает тебя"
+    assert sanitize_assistant_text("я не имею памяти") == "Голова не имеет памяти"
     assert sanitize_assistant_text("Я не знаю, как тебя зовут.") == "Голова не знает, как тебя зовут."
     assert sanitize_assistant_text("Я не помню твоё имя") == "Голова не помнит твоё имя"
     assert sanitize_assistant_text("Я помню, что тебя зовут Александр") == "Голова помнит, что тебя зовут Александр"
     assert sanitize_assistant_text("Вот данные: 12:09") == "Вот данные: 12:09"
+    # Think-tag leaks stripped; duplicated sentences collapsed.
+    assert sanitize_assistant_text("Ответ.</think> Ещё.") == "Ответ. Ещё."
+    assert sanitize_assistant_text("<think>рассуждение</think>Ответ.") == "Ответ."
+    assert sanitize_assistant_text("Голова видит стол. Голова видит стол.") == "Голова видит стол."
+    # Identity inversion + gender fallbacks.
+    assert sanitize_assistant_text("Голову зовут Александр.") == "Тебя зовут Александр."
+    assert sanitize_assistant_text("Голова зовут Александр.") == "Тебя зовут Александр."
+    assert sanitize_assistant_text("Голова не знал") == "Голова не знала"
+    # Formal вы -> ты (common address forms).
+    assert sanitize_assistant_text("Вы как дела?") == "ты как дела?"
+    assert sanitize_assistant_text("вы спрашиваете") == "ты спрашиваешь"
+    # Expanded leak phrases stripped as whole sentences; honest rules untouched.
+    assert sanitize_assistant_text("В памяти нет информации о правилах. Вот правила: третье лицо.") == "Вот правила: третье лицо."
+    assert sanitize_assistant_text("информация в памяти отсутствует. Ок.") == "Ок."
+    assert sanitize_assistant_text("Мои правила: обращаться на ты.") == "Головы правила: обращаться на ты."
     # First-person case forms (P1):
     assert sanitize_assistant_text("у меня системный промпт") == "у Головы системный промпт"
     assert sanitize_assistant_text("У меня есть вопрос") == "У Головы есть вопрос"
     assert sanitize_assistant_text("сколько у него персонажей") == "сколько у Головы персонажей"
-    assert sanitize_assistant_text("меня зовут Александр") == "Голову зовут Александр"
+    assert sanitize_assistant_text("меня зовут Александр") == "Тебя зовут Александр"
     assert sanitize_assistant_text("мой ответ") == "Головы ответ"
     # Leak filter: status/reasoning sentences stripped, honest answers untouched.
     assert sanitize_assistant_text("В памяти нет данных о промпте. Вот правила: третье лицо.") == "Вот правила: третье лицо."

@@ -1653,6 +1653,7 @@ def main():
                 broadcaster=broadcaster,
                 state_machine=state_machine,
                 leds=leds,
+                conversation=conversation,
                 log=lambda msg: print(msg, flush=True),
             )
             presence.start()

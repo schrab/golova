@@ -93,6 +93,18 @@ def test_tool_messages_extend_and_trim():
     assert len([m for m in h.messages if m["role"] == "user"]) == 2
 
 
+def test_age_expiry():
+    import time as _time
+    h = ConversationHistory(max_turns=10, max_tokens=10000, max_age_secs=600)
+    h.add_user("старый вопрос")
+    h.add_assistant("старый ответ")
+    for m in h.messages:
+        m["_ts"] = _time.time() - 601
+    h.add_user("новый вопрос")
+    texts = [str(m.get("content")) for m in h.snapshot_messages()]
+    assert texts == ["новый вопрос"], texts
+
+
 def test_env_defaults_and_clear():
     old_t = __import__("os").environ.get("CONVERSATION_MAX_TURNS")
     old_k = __import__("os").environ.get("CONVERSATION_MAX_TOKENS")
@@ -127,6 +139,7 @@ def main():
         test_trim_token_budget,
         test_images_kept_only_on_latest_turn,
         test_tool_messages_extend_and_trim,
+        test_age_expiry,
         test_env_defaults_and_clear,
         test_image_token_estimate,
     ]

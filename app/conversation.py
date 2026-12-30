@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import os
+import time
 from typing import Any, Optional
 
 CHARS_PER_TOKEN = 4
@@ -68,9 +69,11 @@ def estimate_message_tokens(msg: dict[str, Any]) -> int:
 class ConversationHistory:
     """In-memory chat history with oldest-turn trimming and last-image retention."""
 
-    def __init__(self, max_turns: Optional[int] = None, max_tokens: Optional[int] = None):
+    def __init__(self, max_turns: Optional[int] = None, max_tokens: Optional[int] = None,
+                 max_age_secs: Optional[int] = None):
         self.max_turns = int(max_turns if max_turns is not None else _env_int("CONVERSATION_MAX_TURNS", 4))
         self.max_tokens = int(max_tokens if max_tokens is not None else _env_int("CONVERSATION_MAX_TOKENS", 700))
+        self.max_age_secs = int(max_age_secs if max_age_secs is not None else _env_int("CONVERSATION_MAX_AGE_SECS", 600))
         self.messages: list[dict[str, Any]] = []
 
     @staticmethod
@@ -88,12 +91,13 @@ class ConversationHistory:
 
     def add_user(self, text: str, image_b64: Optional[str] = None) -> dict[str, Any]:
         msg = self._user_message(text, image_b64)
+        msg["_ts"] = time.time()
         self.messages.append(msg)
         self.trim()
         return msg
 
     def add_assistant(self, text: str) -> dict[str, Any]:
-        msg = {"role": "assistant", "content": str(text or "").strip()}
+        msg = {"role": "assistant", "content": str(text or "").strip(), "_ts": time.time()}
         self.messages.append(msg)
         self.trim()
         return msg
@@ -104,8 +108,27 @@ class ConversationHistory:
                 continue
             role = m.get("role")
             if role in ("user", "assistant", "tool"):
-                self.messages.append(copy.deepcopy(m))
+                item = copy.deepcopy(m)
+                item.setdefault("_ts", time.time())
+                self.messages.append(item)
         self.trim()
+
+    def reset(self) -> None:
+        self.clear()
+
+    def _expire_old(self) -> None:
+        if not self.max_age_secs or self.max_age_secs <= 0:
+            return
+        cutoff = time.time() - float(self.max_age_secs)
+        while self.messages:
+            ts = self.messages[0].get("_ts")
+            if ts is None or float(ts) >= cutoff:
+                break
+            starts = self._turn_starts()
+            if len(starts) >= 2:
+                del self.messages[starts[0]:starts[1]]
+            else:
+                del self.messages[0]
 
     def tokens(self) -> int:
         return sum(estimate_message_tokens(m) for m in self.messages)
@@ -130,6 +153,7 @@ class ConversationHistory:
         return out
 
     def trim(self, max_turns: Optional[int] = None, max_tokens: Optional[int] = None) -> None:
+        self._expire_old()
         mt = self.max_turns if max_turns is None else int(max_turns)
         mk = self.max_tokens if max_tokens is None else int(max_tokens)
         # Drop oldest complete turns until turn/token budgets fit.
@@ -179,7 +203,7 @@ class ConversationHistory:
 
     def snapshot_messages(self) -> list[dict[str, Any]]:
         self.trim()
-        return copy.deepcopy(self.messages)
+        return [{k: copy.deepcopy(v) for k, v in m.items() if not str(k).startswith("_")} for m in self.messages]
 
     def snapshot(self, system_prompt: str, few_shot: Optional[list[dict[str, Any]]] = None) -> list[dict[str, Any]]:
         """Stable system prompt (+ optional static few-shot) followed by trimmed history."""
@@ -189,7 +213,7 @@ class ConversationHistory:
             out.append({"role": "system", "content": system_prompt})
         if few_shot:
             out.extend(copy.deepcopy(few_shot))
-        out.extend(copy.deepcopy(self.messages))
+        out.extend({k: copy.deepcopy(v) for k, v in m.items() if not str(k).startswith("_")} for m in self.messages)
         return out
 
     def __len__(self) -> int:

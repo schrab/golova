@@ -59,6 +59,7 @@ def test_time_and_date_formats():
     assert d.startswith("2026-12-30") and len(d) > 10, d
     assert re.fullmatch(r"\d{2}:\d{2}", execute_tool("get_time"))
     assert execute_tool("get_date").startswith(str(datetime.now().year))
+    assert get_date(datetime(2026, 12, 30)) == "2026-12-30, среда", get_date(datetime(2026, 12, 30))
 
 
 def test_system_stats_tool():
@@ -103,6 +104,9 @@ def test_recall_memory_searches_db():
             ov = execute_tool("recall_memory", {"query": "что в твоей памяти?"}, memory=mem)
             assert ov.startswith("Персон: 2 (с именем: 1)") and "фактов: 1" in ov and "событий: 1" in ov, ov
             assert execute_tool("recall_memory", {"query": "сколько фактов?"}, memory=mem) == "Фактов: 1"
+            cap = execute_tool("recall_memory", {"query": "сколько персон ты можешь запомнить?"}, memory=mem)
+            assert cap.startswith("Лимита нет; сейчас в памяти 2 персон (с именами 1)"), cap
+            assert infer_forced_tool("Сколько персон ты можешь запомнить?") == "recall_memory"
             assert "memory unavailable" in execute_tool("recall_memory", {"query": "x"}, memory=None)
             assert recall_memory("", mem).startswith(("Факты", "События", "Люди", "Сегодня", "В памяти"))
         finally:

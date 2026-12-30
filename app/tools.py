@@ -80,6 +80,7 @@ _TOOL_INTENT_HINTS = (
         "где ты", "где комната", "где находится", "какое это место", "где мы",
         "как меня зовут", "как меня звать", "меня зовут", "назови меня", "как зовут",
         "моё имя", "мое имя", "твоё имя", "назови моё имя", "назови мое имя",
+        "сколько персон", "сколько людей", "сколько человек", "можешь запомнить",
         "remember", "recall", "what happened yesterday", "do you remember", "where are you",
     )),
 )
@@ -148,8 +149,12 @@ def get_time(now: Optional[datetime] = None) -> str:
     return (now or datetime.now()).strftime("%H:%M")
 
 
+_WEEKDAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+
 def get_date(now: Optional[datetime] = None) -> str:
-    return (now or datetime.now()).strftime("%Y-%m-%d, %A")
+    dt = now or datetime.now()
+    return dt.strftime("%Y-%m-%d") + ", " + _WEEKDAYS_RU[dt.weekday()]
 
 
 def get_system_stats() -> str:
@@ -218,6 +223,8 @@ def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[
     _total_persons = int(_stats.get("persons", len(_persons)) or 0)
     _facts_n = int(_stats.get("facts", 0) or 0)
     _events_n = int(_stats.get("events", 0) or 0)
+    if re.search(r"можешь запомнить|можешь сохранить|лимит.*персон|сколько.*помещается", low_q):
+        return f"Лимита нет; сейчас в памяти {_total_persons} персон (с именами {len(_named)})."
     if re.search(r"сколько персон|сколько людей|сколько человек|какие персоны|список людей", low_q):
         names = ", ".join(dict.fromkeys(_named))
         return f"Известно {_total_persons} персон: {names or 'без имён'}; с именем: {len(_named)}"

@@ -50,6 +50,7 @@ import numpy as np
 from app.memory import HOST_FEW_SHOT_RU, HOST_PERSONA_RU, facts_enabled, few_shot_enabled
 from app.prompts import available_packs_dir, get_prompt_pack, load_prompt_pack
 from app.pipeline import PipelineState, audio_debug
+from app.streaming import sanitize_assistant_text
 from app.recognition import FACE_MATCH_THRESHOLD, MATCH_MIN_FACE_WIDTH_RATIO
 from app.translate import tr_en2ru_safe
 
@@ -502,6 +503,7 @@ class PresenceLoop(threading.Thread):
         broadcaster=None,
         state_machine=None,
         leds=None,
+        conversation=None,
         log=print,
     ):
         super().__init__(daemon=True, name="presence")
@@ -546,6 +548,7 @@ class PresenceLoop(threading.Thread):
         self.broadcaster = broadcaster
         self.state_machine = state_machine
         self.leds = leds
+        self.conversation = conversation
         self._log = log
 
         self.last_face_seen: Optional[float] = None
@@ -870,6 +873,9 @@ class PresenceLoop(threading.Thread):
                     translate_elapsed = time.perf_counter() - t_tr
                 else:
                     spoken = response_en
+                spoken = sanitize_assistant_text(spoken or "")
+                if self.direct_ru:
+                    response_en = spoken
                 if cancel_ev.is_set():
                     return None, "", _timings()
                 if self.tts is not None:
@@ -940,6 +946,11 @@ class PresenceLoop(threading.Thread):
             self._release_busy()
             return False
         try:
+            if self.conversation is not None:
+                try:
+                    self.conversation.clear()
+                except Exception:
+                    pass
             wall = time.time()
             person_id: Optional[int] = None
             is_new = False
@@ -1036,6 +1047,11 @@ class PresenceLoop(threading.Thread):
             )
             if response_en:
                 self._last_greeting = (response_en, spoken)
+                if self.conversation is not None:
+                    try:
+                        self.conversation.add_assistant(spoken or response_en)
+                    except Exception:
+                        pass
                 self._broadcast_presence(response_en, spoken, "greeting", person_id, person, gen_timings)
                 self._log(
                     f"[presence] greeting person=#{person_id} new={is_new} "
@@ -1119,6 +1135,11 @@ class PresenceLoop(threading.Thread):
             )
             fired = True
             self._last_follow_up = (response_en, spoken)
+            if response_en and self.conversation is not None:
+                try:
+                    self.conversation.add_assistant(spoken or response_en)
+                except Exception:
+                    pass
             if response_en:
                 person = None
                 if self.memory is not None and person_id is not None:

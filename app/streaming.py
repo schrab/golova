@@ -25,18 +25,45 @@ _BOUNDARY_RE = re.compile(r'[.!?…]+["\')\]\]]*(?=\s)|\n+')
 _TEMP_SYMBOL_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:°\s*[CcСс]\b|℃)")
 _LEAK_RE = re.compile(
     r"[^.!?\n]*?(?:Пользователь спросил|Это фактическая информация|не требующая поиска|"
-    r"В памяти нет данных|В памяти нет совпадений|в моей памяти отсутствует)[^.!?\n]*[.!?]?\s*",
+    r"В памяти нет данных|В памяти нет совпадений|В памяти нет информации|"
+    r"информация в памяти отсутствует|в моей памяти отсутствует)[^.!?\n]*[.!?]?\s*",
     re.IGNORECASE,
+)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+_IDENTITY_INVERSION_RE = re.compile(r"\bГолов[ау] зовут\b")
+_GENDER_VERB_RE = re.compile(
+    r"\bГолова (не )?(знал|сказал|увидел|понял|запомнил|ответил|говорил|видел|помнил|мог|хотел)\b"
+)
+_GENDER_VERB_MAP = {
+    "знал": "знала", "сказал": "сказала", "увидел": "увидела", "понял": "поняла",
+    "запомнил": "запомнила", "ответил": "ответила", "говорил": "говорила",
+    "видел": "видела", "помнил": "помнила", "мог": "могла", "хотел": "хотела",
+}
+_VY_VERB_MAP = {
+    "спрашиваете": "спрашиваешь", "видите": "видишь", "держите": "держишь",
+    "показываете": "показываешь", "думаете": "думаешь", "знаете": "знаешь",
+    "можете": "можешь", "хотите": "хочешь", "слышите": "слышишь",
+}
+_VY_WORDS = (
+    (re.compile(r"\bвас\b", re.IGNORECASE), "тебя"),
+    (re.compile(r"\bвам\b", re.IGNORECASE), "тебе"),
+    (re.compile(r"\bвами\b", re.IGNORECASE), "тобой"),
+    (re.compile(r"\bваш\b", re.IGNORECASE), "твой"),
+    (re.compile(r"\bваша\b", re.IGNORECASE), "твоя"),
+    (re.compile(r"\bваше\b", re.IGNORECASE), "твоё"),
+    (re.compile(r"\bваши\b", re.IGNORECASE), "твои"),
 )
 
 
-_SELF_VERB_RE = re.compile(r"\b[Яя] (вижу|знаю|помню|держу|показываю|смотрю|думаю|нахожусь|описываю|говорю|отвечаю|отвечу|могу|использую|храню|наблюдаю)\b")
+_SELF_VERB_RE = re.compile(r"\b[Яя] (вижу|знаю|помню|держу|показываю|смотрю|думаю|нахожусь|описываю|говорю|отвечаю|отвечу|могу|использую|храню|наблюдаю|понимаю|имею|хочу)\b")
 _SELF_VERB_MAP = {
     "вижу": "видит", "знаю": "знает", "помню": "помнит", "держу": "держит",
     "показываю": "показывает", "смотрю": "смотрит", "думаю": "думает",
     "нахожусь": "находится", "описываю": "описывает", "говорю": "говорит",
     "отвечаю": "отвечает", "отвечу": "ответит", "могу": "может",
     "использую": "использует", "храню": "хранит", "наблюдаю": "наблюдает",
+    "понимаю": "понимает", "имею": "имеет", "хочу": "хочет",
 }
 
 
@@ -65,6 +92,28 @@ def sanitize_assistant_text(text: str) -> str:
     out = re.sub(r"\bмне\b", "Голове", out, flags=re.IGNORECASE)
     out = re.sub(r"\bмной\b", "Головой", out, flags=re.IGNORECASE)
     out = re.sub(r"\b(?:мой|моя|моё|мое|мои)\b", "Головы", out, flags=re.IGNORECASE)
+    # Identity/gender fallbacks (most frequent slips):
+    out = _IDENTITY_INVERSION_RE.sub("Тебя зовут", out)
+    out = _GENDER_VERB_RE.sub(
+        lambda m: "Голова " + (m.group(1) or "") + _GENDER_VERB_MAP.get(m.group(2), m.group(2)), out
+    )
+    out = re.sub(r"\bрядом с ним\b", "рядом с тобой", out, flags=re.IGNORECASE)
+    # Formal вы -> ты for common address forms.
+    for _vy_word, _verb in _VY_VERB_MAP.items():
+        out = re.sub(r"\b" + _vy_word + r"\b", _verb, out, flags=re.IGNORECASE)
+    out = re.sub(r"\bвы\b", "ты", out, flags=re.IGNORECASE)
+    for _pat, _repl in _VY_WORDS:
+        out = _pat.sub(_repl, out)
+    # Reasoning-tag leaks: drop <think> blocks/tags, collapse duplicated sentences.
+    out = _THINK_BLOCK_RE.sub("", out)
+    out = _THINK_TAG_RE.sub("", out)
+    out = re.sub(r"[ \t]{2,}", " ", out).strip()
+    _sentences = re.split(r"(?<=[.!?])\s+", out)
+    _deduped: list[str] = []
+    for _sent in _sentences:
+        if _sent.strip() and _sent not in _deduped:
+            _deduped.append(_sent)
+    out = " ".join(_deduped).strip()
     # Narrow leak filter: drop whole sentences containing reasoning/status
     # leaks; honest answers about rules/prompt/settings are never filtered.
     cleaned = _LEAK_RE.sub("", out).strip()

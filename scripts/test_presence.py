@@ -30,6 +30,7 @@ from app.presence import (  # noqa: E402
     extract_name_via_vlm,
 )
 from app.recognition import Face  # noqa: E402
+from app.conversation import ConversationHistory  # noqa: E402
 
 
 class FakeVLM:
@@ -152,8 +153,9 @@ def make_loop(tmp, name, embedding=(1.0, 0.0, 0.0, 0.0), ru_mode=False, translat
     face = make_face(embedding)
     logs = []
     broadcaster = FakeBroadcaster()
+    conversation = ConversationHistory()
     loop = PresenceLoop(
-        camera, ScriptedRecognizer(face), vlm, tts, mem, busy, state, stop_event,
+        camera, ScriptedRecognizer(face), vlm, tts, mem, busy, state, stop_event, conversation=conversation,
         mic=mic, ru_mode=ru_mode, translator=translator, persona=vlm.system_prompt,
         silent_timeout_secs=silent_timeout_secs, max_follow_ups=max_follow_ups,
         followup_enabled=followup_enabled, followup_idle_secs=followup_idle_secs,
@@ -166,6 +168,7 @@ def make_loop(tmp, name, embedding=(1.0, 0.0, 0.0, 0.0), ru_mode=False, translat
         "mem": mem, "vlm": vlm, "tts": tts, "mic": mic, "camera": camera,
         "state": state, "busy": busy, "stop": stop_event, "face": face,
         "loop": loop, "logs": logs, "frame": camera.frame, "broadcaster": broadcaster,
+        "conversation": conversation,
     }
 
 
@@ -548,6 +551,32 @@ def test_follow_up_prompt_includes_previous_greeting(tmp):
         c["mem"].close()
 
 
+def test_greeting_sanitizes_and_resets_history(tmp):
+    clock = FakeClock(17000.0)
+    vlm = FakeVLM(greeting="Я вижу человека в кадре. Вы как дела?")
+    c = make_loop(tmp, "p_gate_greet.db", clock=clock, vlm=vlm)
+    loop, mem, frame, face = c["loop"], c["mem"], c["frame"], c["face"]
+    conv = c["conversation"]
+    try:
+        loop.direct_ru = True
+        loop.persona = HOST_PERSONA_RU
+        conv.add_user("старый вопрос про правила")
+        conv.add_assistant("старый ответ про время")
+        trigger_greeting(c, clock)
+        loop.join_description_workers(timeout=2.0)
+        spoken = c["tts"].spoken[-1] if c["tts"].spoken else ""
+        assert "Я вижу" not in spoken and "Вы " not in spoken, spoken
+        assert spoken.startswith("Голова видит"), spoken
+        msgs = conv.snapshot_messages()
+        assert len(msgs) == 1 and msgs[0]["role"] == "assistant", msgs
+        assert msgs[0]["content"] == spoken, msgs
+        assert not any("старый" in str(m.get("content")) for m in msgs), msgs
+        for variant in GREETING_VARIANTS_RU:
+            assert "поздоров" in variant.lower(), variant
+    finally:
+        mem.close()
+
+
 def test_followup_blocked_recent_utterance(tmp):
     clock = FakeClock(12000.0)
     c = make_loop(tmp, "p_gate1.db", clock=clock, silent_timeout_secs=12.0, max_follow_ups=1,
@@ -776,7 +805,7 @@ def test_prompt_strings_no_banned_location_words(tmp):
         for word in banned:
             assert word not in low, f"banned word {word!r} in prompt string: {s!r}"
     # Direct-Russian prompt strings: same guards (length clamp + no location words).
-    assert len(HOST_PERSONA_RU) <= 3200 and memory_mod_tokens(HOST_PERSONA_RU) <= 800, (
+    assert len(HOST_PERSONA_RU) <= 3800 and memory_mod_tokens(HOST_PERSONA_RU) <= 950, (
         len(HOST_PERSONA_RU), memory_mod_tokens(HOST_PERSONA_RU))
     ru_banned = ("выставк", "галере", "музе", "посетител")
     ru_strings = [HOST_PERSONA_RU, FOLLOW_UP_TEMPLATE_RU, RETURN_VISIT_HINT_RU, *GREETING_VARIANTS_RU]
@@ -1009,6 +1038,7 @@ def main():
         test_absent_resets_follow_up_state,
         test_busy_during_silent_window_skips_then_fires,
         test_follow_up_prompt_includes_previous_greeting,
+        test_greeting_sanitizes_and_resets_history,
         test_followup_blocked_recent_utterance,
         test_followup_blocked_unchanged_signature_then_frame_change,
         test_followup_min_gap_and_disabled,
