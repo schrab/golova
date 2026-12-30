@@ -253,9 +253,11 @@ def test_persona_length(_tmp=None):
 
 
 def test_persona_third_person_rule(_tmp=None):
-    assert "третьем лице" in HOST_PERSONA_RU
-    assert "никогда «я»" in HOST_PERSONA_RU
-    assert "Имя собеседника — в строке «Собеседник»" in HOST_PERSONA_RU
+    # v2 neutral default pack: no third-person gimmick; short tool-oriented prompt.
+    assert "третьем лице" not in HOST_PERSONA_RU
+    assert "никогда «я»" not in HOST_PERSONA_RU
+    for tool in ("get_time", "get_date", "get_system_stats", "recall_memory"):
+        assert tool in HOST_PERSONA_RU, tool
 
 
 def test_persona_no_place_words(_tmp=None):
@@ -268,22 +270,33 @@ def test_persona_no_cast_prose(_tmp=None):
     assert not re.search(r"конь|амбар|корова", HOST_PERSONA_RU, re.IGNORECASE)
 
 
+def _legacy_character_pack():
+    from app.prompts import load_prompt_pack
+    from pathlib import Path
+    return load_prompt_pack(Path(__file__).resolve().parent.parent / "prompts" / "golova_character.json")
+
+
 def test_few_shot_shape(_tmp=None):
-    assert isinstance(HOST_FEW_SHOT_RU, list) and HOST_FEW_SHOT_RU
-    for i, msg in enumerate(HOST_FEW_SHOT_RU):
+    # v2 default has no mandatory few-shot; legacy v1 character pack keeps its pairs.
+    assert HOST_FEW_SHOT_RU == []
+    legacy = _legacy_character_pack().few_shot
+    assert isinstance(legacy, list) and legacy
+    for i, msg in enumerate(legacy):
         assert set(msg.keys()) == {"role", "content"}, msg
         assert msg["role"] == ("user" if i % 2 == 0 else "assistant"), msg
         assert isinstance(msg["content"], str) and msg["content"].strip()
-    assert HOST_FEW_SHOT_RU[0]["role"] == "user"
+    assert legacy[0]["role"] == "user"
 
 
 def test_few_shot_has_cast(_tmp=None):
-    assistant = " ".join(m["content"].lower() for m in HOST_FEW_SHOT_RU if m["role"] == "assistant")
+    legacy = _legacy_character_pack().few_shot
+    assistant = " ".join(m["content"].lower() for m in legacy if m["role"] == "assistant")
     assert "конь" in assistant and "амбар" in assistant
 
 
 def test_few_shot_no_name_collision(_tmp=None):
-    joined = " ".join(m["content"] for m in HOST_FEW_SHOT_RU)
+    legacy = _legacy_character_pack().few_shot
+    joined = " ".join(m["content"] for m in legacy)
     assert "Александр" not in joined
     assert "Иван" not in joined
     assert "тебя зовут" not in joined
@@ -388,13 +401,12 @@ def test_prompt_budget_per_mode(tmp):
 
 
 def test_recall_keyword_detection(_tmp=None):
-    assert _detect_recall_mode("", "Ты меня помнишь?")
-    assert _detect_recall_mode("", "Что было вчера?")
-    assert _detect_recall_mode("", "Кто я?")
-    assert _detect_recall_mode("Do you remember me?", "")
-    assert _detect_recall_mode("What did we talk about yesterday?", "")
-    assert not _detect_recall_mode("Что ты видишь?", "Что ты видишь?")
-    assert not _detect_recall_mode("How are you?", "")
+    # v2: memory is retrieved on demand via recall_memory tool, not keyword-injected.
+    from app.prompts import get_prompt_pack
+    assert get_prompt_pack().recall_keywords == ()
+    assert not _detect_recall_mode("", "Ты меня помнишь?")
+    legacy = _legacy_character_pack()
+    assert legacy.recall_keywords and "помнишь" in legacy.recall_keywords
 
 
 def test_repeat_penalty_default(_tmp=None):

@@ -62,7 +62,7 @@ SUMMARY_DEFAULT_MAX_TOKENS = 120
 SUMMARY_TEMPERATURE = 0.2
 
 _PACK = get_prompt_pack()
-HOST_PERSONA_RU = _PACK.persona
+HOST_PERSONA_RU = _PACK.system_prompt or _PACK.persona
 HOST_FEW_SHOT_RU = list(_PACK.few_shot)
 
 
@@ -804,6 +804,10 @@ class MemoryStore:
         """
         now = time.time() if now is None else float(now)
         pack = get_prompt_pack()
+        # NOTE: the v2 chat flow (run_web_vision_chat_audio history/tools path)
+        # does not call build_prompt per turn; it uses prompt_pack.system_prompt,
+        # ConversationHistory and recall_memory(). build_prompt remains for
+        # legacy v1 packs and presence/prompt-budget helpers.
         labels = pack.memory_labels
         parts = [clamp_text(persona, PERSONA_MAX_TOKENS)]
         if mode == "recall":

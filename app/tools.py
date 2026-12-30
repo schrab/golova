@@ -1,0 +1,501 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Allow-listed tools for Golova's vision chat.
+
+The model only sees the tools allowed by the active prompt pack and listed here.
+execute_tool() is a strict dispatcher: unknown names and bad arguments return a
+plain error string (never crash), which the tool loop feeds back verbatim.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from datetime import datetime
+from typing import Any, Optional
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_time",
+            "description": "Текущее локальное время (ЧЧ:ММ)",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_date",
+            "description": "Текущая локальная дата (ГГГГ-ММ-ДД, день недели)",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_system_stats",
+            "description": "Свободная память, температура CPU, uptime",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_memory",
+            "description": "Найти факты, события или людей из памяти по запросу",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "Что вспомнить"}},
+                "required": ["query"],
+            },
+        },
+    },
+]
+TOOL_NAMES = tuple(t["function"]["name"] for t in TOOLS)
+_TOOLS_BY_NAME = {t["function"]["name"]: t for t in TOOLS}
+
+# Deterministic first-round tool forcing for small VLMs (LFM3-VL under-calls
+# tools when an image is attached). The model still emits the tool_call and
+# composes the final answer; we only choose the allow-listed tool name.
+_TOOL_INTENT_HINTS = (
+    ("get_time", (
+        "который час", "который сейчас час", "сколько сейчас времени", "сколько времени",
+        "текущее время", "время сейчас", "what time", "current time", "time is it",
+    )),
+    ("get_date", (
+        "какая сегодня дата", "какое сегодня число", "какой сегодня день", "какая дата",
+        "текущая дата", "today's date", "what date", "what is the date", "what day is",
+    )),
+    ("get_system_stats", (
+        "свободной памяти", "свободная память", "сколько памяти", "сколько свободно",
+        "температура", "температуру", "uptime", "состояние системы", "системная статистика",
+        "статистика системы", "free memory", "how much memory", "system stats", "cpu temp",
+    )),
+    ("recall_memory", (
+        "что было вчера", "что ты помнишь", "ты помнишь", "помнишь", "кто я",
+        "вспомни", "что мы говорили", "что я говорил", "что я тебе говорил",
+        "remember", "recall", "what happened yesterday", "do you remember",
+    )),
+)
+
+
+def infer_forced_tool(text: str) -> Optional[str]:
+    """Return the allow-listed tool name for an obvious tool question, else None."""
+    low = (text or "").lower().replace("ё", "е")
+    for tool_name, hints in _TOOL_INTENT_HINTS:
+        for hint in hints:
+            if hint.replace("ё", "е") in low:
+                return tool_name
+    return None
+
+
+def tools_for_names(names) -> list[dict[str, Any]]:
+    """Return canonical OpenAI-style schemas for the allowed tool names."""
+    if not names:
+        return []
+    wanted = {str(n).strip() for n in names if str(n).strip()}
+    return [dict(t) for t in TOOLS if t["function"]["name"] in wanted]
+
+
+def get_time(now: Optional[datetime] = None) -> str:
+    return (now or datetime.now()).strftime("%H:%M")
+
+
+def get_date(now: Optional[datetime] = None) -> str:
+    return (now or datetime.now()).strftime("%Y-%m-%d, %A")
+
+
+def get_system_stats() -> str:
+    """Compact real stats from /proc/meminfo, thermal zones, and /proc/uptime."""
+    mem_mb = None
+    try:
+        for line in open("/proc/meminfo", encoding="utf-8"):
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                mem_mb = int(parts[1]) // 1024
+                break
+    except Exception:
+        pass
+    temp_c = None
+    try:
+        import glob
+        for path in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+            try:
+                t = int(open(os.path.join(path, "temp"), encoding="utf-8").read().strip())
+                val = t / 1000.0 if abs(t) > 200 else float(t)
+                if temp_c is None or val > temp_c:
+                    temp_c = val
+            except Exception:
+                continue
+    except Exception:
+        pass
+    uptime_s = None
+    try:
+        uptime_s = float(open("/proc/uptime", encoding="utf-8").read().split()[0])
+    except Exception:
+        pass
+    parts = []
+    parts.append(f"memory_free_mb={mem_mb}" if mem_mb is not None else "memory_free_mb=unknown")
+    parts.append(f"cpu_temp_c={temp_c:.1f}" if temp_c is not None else "cpu_temp_c=unknown")
+    if uptime_s is not None:
+        h = int(uptime_s // 3600)
+        m = int((uptime_s % 3600) // 60)
+        parts.append(f"uptime={h}h{m:02d}m")
+    else:
+        parts.append("uptime=unknown")
+    return "; ".join(parts)
+
+
+_DEFAULT_PERSONA_TOKENS = {
+    "помн", "вспомн", "вчера", "сегодня", "было", "кто", "меня", "remember",
+    "yesterday", "today", "memory", "what", "did", "talk", "name", "имя", "зовут",
+}
+
+
+def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[float] = None) -> str:
+    """Search memory for facts, events, people and summaries matching query tokens."""
+    if memory is None:
+        return "memory unavailable"
+    q = str(query or "").strip()
+    tokens = [w for w in re.findall(r"[0-9a-zA-ZА-Яа-яЁё_-]{3,}", q.lower())]
+    broad = (not tokens) or any(t in _DEFAULT_PERSONA_TOKENS for t in tokens)
+    lines: list[str] = []
+    try:
+        facts = memory.get_facts(limit=50)
+    except Exception:
+        facts = []
+    matched_facts = []
+    for f in facts:
+        fl = f.lower()
+        if broad or not tokens or any(t in fl for t in tokens):
+            matched_facts.append(f)
+    if matched_facts:
+        lines.append("Факты: " + "; ".join(matched_facts[:3]))
+
+    try:
+        persons = memory.list_persons()
+    except Exception:
+        persons = []
+    matched_people = []
+    for p in persons:
+        blob = " ".join(str(p.get(k) or "") for k in ("name", "look_description")).lower()
+        if blob.strip() and (broad or any(t in blob for t in tokens)) and blob.strip() not in matched_people:
+            nm = (p.get("name") or "").strip()
+            look = " ".join((p.get("look_description") or "").split())
+            matched_people.append((nm + (": " if nm and look else "") + look).strip())
+    if matched_people:
+        lines.append("Люди: " + "; ".join(x[:120] for x in matched_people[:3]))
+
+    events = []
+    try:
+        events = memory.recent_events(80)
+    except Exception:
+        events = []
+    matched_events = []
+    for ev in events:
+        blob = " ".join(str(ev.get(k) or "") for k in ("text_ru", "text_en", "answer_ru", "answer_en"))
+        if not blob.strip():
+            continue
+        if broad or any(t in blob.lower() for t in tokens):
+            ts = ev.get("ts")
+            try:
+                hhmm = datetime.fromtimestamp(float(ts)).strftime("%H:%M")
+            except Exception:
+                hhmm = "--:--"
+            qtxt = (ev.get("text_ru") or ev.get("text_en") or "").strip()
+            atxt = (ev.get("answer_ru") or ev.get("answer_en") or "").strip()
+            matched_events.append(f"[{hhmm}] В: {qtxt[:100]} | О: {atxt[:160]}")
+    if matched_events:
+        lines.append("События: " + " || ".join(matched_events[:max_items]))
+
+    try:
+        now_t = time.time() if now is None else float(now)
+        for label, summary in (("Сегодня", memory.get_day_summary(now=now_t)), ("Вчера", memory.get_yesterday_summary(now=now_t))):
+            if summary:
+                stext = (summary.get("text") or "").strip()
+                if stext and (broad or any(t in stext.lower() for t in tokens)):
+                    lines.append(f"{label}: {stext[:300]}")
+    except Exception:
+        pass
+
+    if not lines:
+        return "В памяти нет совпадений."
+    out = "\n".join(lines)
+    return out[:1200]
+
+
+def execute_tool(name: str, arguments: Any = None, *, memory=None) -> str:
+    """Whitelisted dispatcher. Returns a string result or verbatim error text."""
+    tool = str(name or "").strip()
+    if tool not in _TOOLS_BY_NAME:
+        return f"unknown tool: {tool}"
+    args: dict[str, Any]
+    if arguments is None or arguments == "":
+        args = {}
+    elif isinstance(arguments, dict):
+        args = arguments
+    elif isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+            args = parsed if isinstance(parsed, dict) else {}
+        except Exception as exc:
+            return f"tool error ({tool}): invalid arguments JSON: {exc}"
+    else:
+        return f"tool error ({tool}): arguments must be an object"
+    try:
+        if tool == "get_time":
+            return get_time()
+        if tool == "get_date":
+            return get_date()
+        if tool == "get_system_stats":
+            return get_system_stats()
+        if tool == "recall_memory":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "tool error (recall_memory): missing required argument 'query'"
+            return recall_memory(query, memory)
+    except Exception as exc:
+        return f"tool error ({tool}): {exc}"
+    return f"unknown tool: {tool}"
+
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_FUNC_RE = re.compile(r"<function=([^>\s]+)\s*>(.*?)(?:</function>|(?=<tool_call>)|$)", re.DOTALL | re.IGNORECASE)
+_PARAM_RE = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.DOTALL | re.IGNORECASE)
+
+
+def parse_lfm3_tool_call(text: str) -> list[dict[str, Any]]:
+    """Parse LFM3 XML tool calls: <tool_call><function=n><parameter=k>v</parameter></function></tool_call>.
+
+    Returns OpenAI-style tool_calls list (id, type, function{name, arguments JSON string}).
+    """
+    if not text or "<tool_call" not in text.lower():
+        return []
+    calls = []
+    idx = 0
+    for m in _TOOL_CALL_RE.finditer(text):
+        body = m.group(1)
+        fm = _FUNC_RE.search(body)
+        if not fm:
+            continue
+        name = fm.group(1).strip()
+        args = {}
+        for pm in _PARAM_RE.finditer(fm.group(2)):
+            key = pm.group(1).strip()
+            val = pm.group(2).strip()
+            # Strip matching XML-ish wrappers? Keep verbatim; scalar strings suffice for our tools.
+            args[key] = val
+        calls.append({
+            "id": f"call_lfm3_{idx}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+        })
+        idx += 1
+    return calls
+
+
+def _normalize_tool_calls(raw_calls) -> list[dict[str, Any]]:
+    out = []
+    for i, tc in enumerate(raw_calls or []):
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(fn.get("name") or tc.get("name") or "").strip()
+        if not name:
+            continue
+        raw_args = fn.get("arguments", tc.get("arguments", {}))
+        if isinstance(raw_args, str):
+            args_str = raw_args
+            try:
+                parsed = json.loads(raw_args) if raw_args.strip() else {}
+                args_obj = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                args_obj = {}
+        elif isinstance(raw_args, dict):
+            args_obj = raw_args
+            args_str = json.dumps(raw_args, ensure_ascii=False)
+        else:
+            args_obj = {}
+            args_str = "{}"
+        out.append({
+            "id": str(tc.get("id") or f"call_{i}"),
+            "type": "function",
+            "function": {"name": name, "arguments": args_str},
+            "_args_obj": args_obj,
+        })
+    return out
+
+
+def _call_signature(tc: dict[str, Any]) -> str:
+    fn = tc.get("function") or {}
+    name = fn.get("name") or ""
+    args = fn.get("arguments") or "{}"
+    try:
+        obj = json.loads(args) if isinstance(args, str) else args
+        args = json.dumps(obj, sort_keys=True, ensure_ascii=False)
+    except Exception:
+        pass
+    return f"{name}:{args}"
+
+
+def run_tool_loop(
+    stream_fn,
+    messages: list[dict[str, Any]],
+    tools: Optional[list[dict[str, Any]]],
+    execute_fn,
+    *,
+    max_tool_rounds: int = 3,
+    on_content=None,
+    on_tool_call=None,
+    buffer_first_content: bool = False,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+    """Run a bounded tool-calling loop.
+
+    stream_fn(messages, tools) yields (content_chunk, meta) like LLM.generate_stream_messages.
+    Content of the final answer is forwarded to on_content(text) as it streams.
+    messages is mutated with assistant tool_calls / tool result messages and the final assistant message.
+    Returns (final_text, final_meta, tool_records).
+    """
+    records: list[dict[str, Any]] = []
+    seen_calls: set[str] = set()
+    max_rounds = max(1, int(max_tool_rounds))
+    rounds = 0
+    force_final = False
+    call_tools = list(tools) if tools else None
+    final_meta: dict[str, Any] = {}
+
+    def _run_round(use_tools, hold_content=False):
+        round_chunks: list[str] = []
+        tool_calls_meta: list[Any] = []
+        meta_acc: dict[str, Any] = {}
+        xml_buffer: list[str] = []
+        xml_mode = False
+        streamed = False
+        for content, meta in stream_fn(messages, use_tools):
+            if meta:
+                meta_acc.update(meta)
+                if meta.get("tool_calls"):
+                    tool_calls_meta.extend(meta["tool_calls"])
+            if content:
+                round_chunks.append(content)
+                # If a non-parsed model emits XML tool calls as content, buffer it.
+                if not streamed and not xml_mode:
+                    lstripped = "".join(round_chunks).lstrip()
+                    if lstripped.startswith("<tool_call") or "<tool_call" in lstripped[:30].lower():
+                        xml_mode = True
+                if xml_mode:
+                    xml_buffer.append(content)
+                elif not hold_content:
+                    streamed = True
+                    if on_content is not None:
+                        on_content(content)
+        text = "".join(round_chunks)
+        calls = _normalize_tool_calls(tool_calls_meta)
+        if not calls and xml_mode:
+            calls = _normalize_tool_calls(parse_lfm3_tool_call("".join(xml_buffer)))
+        if hold_content and not calls and not xml_mode and on_content is not None:
+            # First tool-forced round had no tool call after all: flush held answer.
+            for chunk in round_chunks:
+                on_content(chunk)
+        return text, calls, meta_acc
+
+    while True:
+        if rounds >= max_rounds and call_tools and not force_final:
+            # cap tool rounds: one final answer call without tools
+            force_final = True
+        use_tools = call_tools if (call_tools and not force_final) else None
+        hold = bool(buffer_first_content and rounds == 0 and use_tools)
+        rounds += 1
+        text, calls, meta = _run_round(use_tools, hold_content=hold)
+        final_meta = meta
+        if not calls:
+            final_text = text.strip()
+            if messages is not None and use_tools is not None:
+                # no final assistant message appended for plain legacy fake path; append here
+                pass
+            try:
+                messages.append({"role": "assistant", "content": final_text})
+            except Exception:
+                pass
+            return final_text, final_meta, records
+
+        # Execute tool calls
+        if force_final:
+            # Should not happen without tools; avoid infinite loop.
+            final_text = text.strip()
+            try:
+                messages.append({"role": "assistant", "content": final_text})
+            except Exception:
+                pass
+            return final_text, final_meta, records
+
+        # When a round emits tool_calls, discard any preamble text so it is not
+        # spoken/kept in history; the final answer comes after tool results.
+        assistant_msg = {"role": "assistant", "content": "", "tool_calls": []}
+        repeated = False
+        results = []
+        for tc in calls:
+            fn = tc["function"]
+            name = fn["name"]
+            args_obj = tc.get("_args_obj")
+            if args_obj is None:
+                try:
+                    args_obj = json.loads(fn.get("arguments") or "{}")
+                    if not isinstance(args_obj, dict):
+                        args_obj = {}
+                except Exception:
+                    args_obj = {}
+            public_tc = {
+                "id": tc["id"], "type": "function",
+                "function": {"name": name, "arguments": fn.get("arguments") or "{}"},
+            }
+            assistant_msg["tool_calls"].append(public_tc)
+            sig = _call_signature(public_tc)
+            if sig in seen_calls:
+                repeated = True
+                result = "tool already called; use its previous result and answer the user now"
+            else:
+                seen_calls.add(sig)
+                try:
+                    result = execute_fn(name, args_obj)
+                except Exception as exc:
+                    result = f"tool error ({name}): {exc}"
+                result = str(result)
+            results.append((tc["id"], name, result, args_obj))
+        try:
+            messages.append(assistant_msg)
+        except Exception:
+            pass
+        for call_id, name, result, args_obj in results:
+            try:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": name,
+                    "content": result,
+                })
+            except Exception:
+                pass
+            rec = {"name": name, "arguments": args_obj, "result": result, "id": call_id}
+            records.append(rec)
+            if on_tool_call is not None:
+                try:
+                    on_tool_call(rec)
+                except Exception:
+                    pass
+        if repeated:
+            try:
+                messages.append({
+                    "role": "user",
+                    "content": "Инструмент уже вызывался. Используй полученный результат и ответь пользователю сейчас.",
+                })
+            except Exception:
+                pass
+            force_final = True
+            if rounds >= max_rounds + 1:
+                break
+        # continue loop for next model round
+    return "", final_meta, records

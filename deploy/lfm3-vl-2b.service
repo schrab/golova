@@ -1,5 +1,5 @@
 [Unit]
-Description=LFM3-VL-2B Q4_K_M + mmproj Q8_0 (llama.cpp b13805, direct Russian) - 4096 ctx, 4 threads, all layers GPU (-ngl 99), -fa on, KV q8_0, thinking off
+Description=LFM3-VL-2B Q4_K_M + mmproj Q8_0 (llama.cpp b13805, direct Russian) - 8192 ctx, 4 threads, all layers GPU (-ngl 99), -fa on, KV q8_0, thinking off
 After=network.target
 
 [Service]
@@ -10,11 +10,12 @@ WorkingDirectory=/home/enochroot/models/LFM3-VL-2B-GGUF
 # the older turboquant b2-60fb491 build lacks LFM3 architecture support.
 Environment=LD_LIBRARY_PATH=/opt/jetson-gemma4-assistant/bin-lfm3:/opt/jetson-gemma4-assistant/bin-turboquant:/usr/local/cuda-13.2/targets/sbsa-linux/lib
 # LFM3-VL-2B (LiquidAI) - hybrid 24-layer LFM3 backbone: 13 gated short conv + 5 sliding-window attn + 6 global attn;
-# 128K context needs only ~1.6 GB KV at 16-bit. Golova uses 4096 ctx + q8_0 KV + Flash Attention.
+# 128K context needs only ~1.6 GB KV at 16-bit. Golova uses 8192 ctx + q8_0 KV + Flash Attention.
+# Prompt cache stays enabled (default) so the stable system+tools prefix is reused across turns.
 # -ngl 99 offloads all LLM layers + mmproj to GPU; -t 4 leaves 2 of 6 Orin cores free for camera/VAD/STT/TTS.
 # Q4_K_M language model (~1.10 GB) + mmproj Q8_0 vision projector (~203 MB) from LiquidAI/LFM3-VL-2B-GGUF.
 # Thinking disabled for fast voice replies: --reasoning off + enable_thinking=false + --no-reasoning-preserve.
-ExecStart=/opt/jetson-gemma4-assistant/bin-lfm3/llama-server -m /home/enochroot/models/LFM3-VL-2B-GGUF/LFM3-VL-2B-Q4_K_M.gguf --mmproj /home/enochroot/models/LFM3-VL-2B-GGUF/mmproj-LFM3-VL-2B-Q8_0.gguf --host 0.0.0.0 --port 8090 -t 4 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 4096 -np 1 --jinja --no-reasoning-preserve --reasoning off --chat-template-kwargs '{"enable_thinking":false}' --cache-ram 0 --no-cache-prompt --no-cache-idle-slots
+ExecStart=/opt/jetson-gemma4-assistant/bin-lfm3/llama-server -m /home/enochroot/models/LFM3-VL-2B-GGUF/LFM3-VL-2B-Q4_K_M.gguf --mmproj /home/enochroot/models/LFM3-VL-2B-GGUF/mmproj-LFM3-VL-2B-Q8_0.gguf --host 0.0.0.0 --port 8090 -t 4 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 8192 -np 1 --jinja --no-reasoning-preserve --reasoning off --chat-template-kwargs '{"enable_thinking":false}'
 Restart=on-failure
 RestartSec=15
 

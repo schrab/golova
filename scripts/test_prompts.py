@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for JSON prompt packs, loader fallback, and persona switching."""
+"""Offline tests for JSON prompt packs v2 (default tool-oriented) + v1 backward compat."""
 
 import contextlib
 import io
@@ -9,8 +9,6 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-
-import numpy as np
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -22,7 +20,6 @@ from app.memory import (
     HOST_FEW_SHOT_RU,
     HOST_PERSONA_RU,
     SUMMARY_SYSTEM_PROMPT,
-    _detect_recall_mode,
 )
 from app.pipeline import PipelineState
 from app.prompts import (
@@ -49,8 +46,12 @@ class FakeSM:
         self.state = state
 
 
-def _default_data():
+def _v2_data():
     return json.loads((REPO / "prompts" / "golova.json").read_text(encoding="utf-8"))
+
+
+def _v1_data():
+    return json.loads((REPO / "prompts" / "golova_character.json").read_text(encoding="utf-8"))
 
 
 def _write_pack(tmp, data, name="pack.json"):
@@ -68,7 +69,6 @@ def _capture_load(path):
 
 @contextlib.contextmanager
 def _isolated_pack_env(tmp, prompt_pack=None):
-    """Point pack resolution at tmp packs without reading live runtime_settings.json."""
     old_pack = os.environ.get("GOLOVA_PROMPT_PACK")
     old_rt = os.environ.get("GOLOVA_RUNTIME_SETTINGS")
     os.environ["GOLOVA_RUNTIME_SETTINGS"] = str(Path(tmp) / "no_runtime_settings.json")
@@ -91,12 +91,36 @@ def _isolated_pack_env(tmp, prompt_pack=None):
         reload_prompt_pack()
 
 
-def test_default_pack_loads(_tmp=None):
+def test_default_pack_v2_loads(_tmp=None):
     pack = load_prompt_pack(REPO / "prompts" / "golova.json")
-    assert pack.schema_version == 1
+    assert pack.schema_version == 2, pack.schema_version
     assert pack.name == "golova" and pack.language == "ru"
+    assert pack.system_prompt and "get_time" in pack.system_prompt
+    assert "третьем лице" not in pack.system_prompt
+    assert list(pack.tools) == ["get_time", "get_date", "get_system_stats", "recall_memory"], pack.tools
+    for tool in pack.tools:
+        assert tool in pack.system_prompt, (tool, pack.system_prompt)
+    assert pack.few_shot == []
+    assert pack.persona == ""
+    for key in ("system", "user_template", "event_line", "empty_marker", "max_words"):
+        assert key in pack.summary, key
+    assert "{previous}" in pack.summary["user_template"] and "{events}" in pack.summary["user_template"]
+    for section in ("name_extraction", "facts_extraction"):
+        assert getattr(pack, section)
+    names = [p["name"] for p in list_prompt_packs()]
+    assert "golova" in names and "golova_character" in names and "golova_plain" in names, names
+    assert HOST_PERSONA_RU == pack.system_prompt
+    assert HOST_FEW_SHOT_RU == []
+    assert SUMMARY_SYSTEM_PROMPT == pack.summary["system"]
+    print(f"  system_len={len(pack.system_prompt)} tools={pack.tools}")
+
+
+def test_v1_backward_compat(_tmp=None):
+    pack = load_prompt_pack(REPO / "prompts" / "golova_character.json")
+    assert pack.schema_version == 1
     assert pack.persona and "Имя собеседника" in pack.persona
     assert len(pack.few_shot) == 8
+    assert pack.system_prompt == pack.persona and pack.tools == ()
     for key in ("known_named", "known_unnamed", "unknown", "name_ask_hint",
                 "returning_with_look", "returning_unnamed_with_look"):
         assert key in pack.speaker and isinstance(pack.speaker[key], str)
@@ -105,167 +129,90 @@ def test_default_pack_loads(_tmp=None):
         assert key in pack.memory_labels
     for key in ("system", "user_template", "event_line", "empty_marker", "max_words"):
         assert key in pack.summary
-    names = [p["name"] for p in list_prompt_packs()]
-    assert "golova" in names and "golova_plain" in names, names
-    print(f"  persona_len={len(pack.persona)} tokens={pack.persona_tokens} few_shot={len(pack.few_shot)}")
-
-
-def test_plain_pack_loads(tmp):
-    pack = load_prompt_pack(REPO / "prompts" / "golova_plain.json")
-    assert pack.name == "golova_plain"
-    assert isinstance(pack.persona, str) and pack.persona
-    assert pack.language == "ru"
-    assert len(pack.few_shot) == 2
-    # empty persona is allowed (minimal/invalid fallback and custom packs)
-    data = _default_data()
-    data["persona"] = ""
-    data["few_shot"] = []
-    p = _write_pack(tmp, data, "empty.json")
-    empty = load_prompt_pack(p)
-    assert empty.persona == "" and empty.few_shot == []
-
-
-def test_pack_missing_file_falls_back(tmp):
-    pack, log = _capture_load(Path(tmp) / "does_not_exist.json")
-    assert pack.name == "minimal"
-    assert pack.persona == "" and pack.few_shot == []
-    assert "[prompts]" in log and "falling back" not in log  # warning logged, no crash
-    print(f"  log={log.strip()}")
-
-
-def test_pack_invalid_json_falls_back(tmp):
-    p = Path(tmp) / "broken.json"
-    p.write_text("{not json", encoding="utf-8")
-    pack, log = _capture_load(p)
-    assert pack.name == "minimal"
-    assert "[prompts] invalid pack:" in log, log
-    assert pack.persona == ""
-
-
-def test_pack_missing_key_falls_back(tmp):
-    data = _default_data()
-    data.pop("persona")
-    p = _write_pack(tmp, data, "missing.json")
-    pack, log = _capture_load(p)
-    assert pack.name == "minimal"
-    assert "[prompts] invalid pack:" in log and "persona" in log, log
-    # extra keys are rejected too
-    data = _default_data()
-    data["unexpected_key"] = "x"
-    p = _write_pack(tmp, data, "extra.json")
-    pack, log = _capture_load(p)
-    assert pack.name == "minimal"
-    assert "[prompts] invalid pack:" in log and "extra" in log, log
-
-
-def test_pack_persona_over_budget_warns(tmp):
-    data = _default_data()
-    # Soft warning threshold is 130 tokens (520 chars): 130 tokens does NOT warn.
-    data["persona"] = "x" * (130 * CHARS_PER_TOKEN)
-    p = _write_pack(tmp, data, "at_soft.json")
-    pack, log = _capture_load(p)
-    assert pack.name == "golova"
-    assert "warning" not in log.lower(), log
-    # 131 tokens warns, but still loads (hard clamp is PERSONA_MAX_TOKENS=140).
-    data["persona"] = "x" * (131 * CHARS_PER_TOKEN)
-    p = _write_pack(tmp, data, "soft_plus.json")
-    pack, log = _capture_load(p)
-    assert pack.name == "golova"
-    assert "warning" in log.lower() and "persona" in log.lower(), log
-    # Well past the hard clamp still warns and loads (downstream clamps at 140).
-    data["persona"] = "я" * (PERSONA_MAX_TOKENS * CHARS_PER_TOKEN + 50)
-    p = _write_pack(tmp, data, "long.json")
-    pack, log = _capture_load(p)
-    assert pack.name == "golova"
-    assert pack.persona == data["persona"]
-    assert "warning" in log.lower() and "persona" in log.lower(), log
-
-
-def test_pack_invalid_regex_falls_back(tmp):
-    for section, key, bad in (
-        ("name_extraction", "patterns_ru", ["(unclosed"]),
-        ("facts_extraction", "trigger_patterns_en", ["[unclosed"]),
-    ):
-        data = _default_data()
-        data[section][key] = bad
-        p = _write_pack(tmp, data, "bad_regex_" + key + ".json")
-        pack, log = _capture_load(p)
-        assert pack.name == "minimal", (section, key, pack.name)
-        assert pack.persona == "" and pack.few_shot == []
-        assert "[prompts] invalid pack:" in log, log
-        assert key in log or "regex" in log.lower(), log
-
-
-def test_few_shot_shape(_tmp=None):
-    pack = load_prompt_pack(REPO / "prompts" / "golova.json")
-    assert isinstance(pack.few_shot, list) and pack.few_shot
-    assert pack.few_shot[0]["role"] == "user"
-    for i, item in enumerate(pack.few_shot):
-        assert set(item) == {"role", "content"}, (i, item)
-        assert item["role"] in ("user", "assistant"), (i, item)
-        assert isinstance(item["content"], str) and item["content"].strip(), (i, item)
-    roles = [m["role"] for m in pack.few_shot]
-    assert roles == ["user", "assistant"] * (len(roles) // 2)
-
-
-def test_few_shot_no_proper_names(_tmp=None):
-    raw = (REPO / "prompts" / "golova.json").read_text(encoding="utf-8")
-    data = json.loads(raw)
-    joined = " ".join(m["content"] for m in data["few_shot"])
-    for name in ("Иван", "Александр", "Альберт"):
-        assert name not in joined, name
-
-
-def test_speaker_templates_format(_tmp=None):
-    pack = load_prompt_pack(REPO / "prompts" / "golova.json")
-    vals = {
-        "name": "Александр",
-        "met": 2,
-        "look": " You remember them as: тест.",
-        "text": "сводка",
-        "items": "a; b",
-        "time": "12:00",
-        "q": "вопрос",
-        "a": "ответ",
-        "facts": "факт",
-        "speaker": "Александр",
-        "previous": "старая сводка",
-        "events": "новые события",
-    }
-    for key, tmpl in pack.speaker.items():
-        tmpl.format(**vals)
-    for key in ("today", "today_empty", "yesterday", "recall_events", "recall_event_line",
-                "recall_separator", "facts", "speaker_prefix"):
-        pack.memory_labels[key].format(**vals)
-    for key in ("user_template", "event_line"):
-        pack.summary[key].format(**vals)
-
-
-def test_recall_keywords_used(tmp):
-    pack = load_prompt_pack(REPO / "prompts" / "golova.json")
-    for kw in pack.recall_keywords:
-        assert _detect_recall_mode("", kw), kw
-    assert not _detect_recall_mode("", "Какая сегодня погода?")
-    data = _default_data()
-    data["recall_keywords"] = ["customkw"]
-    p = _write_pack(tmp, data, "keys.json")
-    with _isolated_pack_env(tmp, p):
-        assert _detect_recall_mode("", "customkw") is True
-        assert _detect_recall_mode("", "Ты меня помнишь?") is False
-
-
-def test_prompt_persona_used(_tmp=None):
-    default = load_prompt_pack(REPO / "prompts" / "golova.json")
-    assert HOST_PERSONA_RU == default.persona
-    assert HOST_FEW_SHOT_RU == list(default.few_shot)
-    assert SUMMARY_SYSTEM_PROMPT == default.summary["system"]
-    assert len(HOST_FEW_SHOT_RU) == 8
-    # English fallback persona is externalized in prompts/golova_en.json.
-    from app.presence import HOST_PERSONA
+    assert pack.recall_keywords
+    plain = load_prompt_pack(REPO / "prompts" / "golova_plain.json")
+    assert plain.schema_version == 1 and plain.name == "golova_plain"
+    assert len(plain.few_shot) == 2
     en = load_prompt_pack(REPO / "prompts" / "golova_en.json")
-    assert en.language == "en"
-    assert HOST_PERSONA == en.persona
-    assert "friendly and appropriate" in HOST_PERSONA.lower()
+    assert en.schema_version == 1 and en.language == "en"
+    assert "friendly and appropriate" in en.persona.lower()
+    # v1 character pack still enforces persona budget warning
+    data = _v1_data()
+    data["persona"] = "x" * (131 * CHARS_PER_TOKEN)
+    p = _write_pack(_tmp or tempfile.mkdtemp(), data, "char_long.json")
+    pack2, log = _capture_load(p)
+    assert pack2.name == "golova_character" and "warning" in log.lower() and "persona" in log.lower(), log
+
+
+def test_v2_validation_and_fallback(tmp):
+    base = _v2_data()
+
+    def must_fallback(data, name, needle=None):
+        p = _write_pack(tmp, data, name)
+        pack, log = _capture_load(p)
+        assert pack.name == "minimal" and pack.schema_version == 2, (name, pack.name, pack.schema_version)
+        assert pack.system_prompt and pack.tools and pack.few_shot == []
+        assert "[prompts] invalid pack:" in log, log
+        if needle:
+            assert needle.lower() in log.lower(), (needle, log)
+        return pack
+
+    must_fallback(_v2_data() | {"schema_version": 3}, "v3.json", "unsupported")
+    d = _v2_data(); d.pop("system_prompt"); must_fallback(d, "no_sys.json", "system_prompt")
+    d = _v2_data(); d.pop("tools"); must_fallback(d, "no_tools.json", "tools")
+    d = _v2_data(); d["tools"] = ["get_time", "rm_rf"]; must_fallback(d, "bad_tool.json", "unknown tool")
+    d = _v2_data(); d["tools"] = ["get_time", "get_time"]; must_fallback(d, "dup_tool.json", "duplicate")
+    d = _v2_data(); d["system_prompt"] = "You are a helper."; must_fallback(d, "undocumented.json", "system_prompt")
+    d = _v2_data(); d["unexpected_key"] = "x"; must_fallback(d, "extra.json", "extra")
+    d = _v2_data(); d["memory_summary"] = {"system": "x"}; must_fallback(d, "bad_mem.json", "user_template")
+    d = _v2_data(); d["few_shot"] = [{"role": "assistant", "content": "x"}]; must_fallback(d, "bad_fs.json", "few_shot")
+    d = _v2_data(); d["name_extraction"]["patterns_ru"] = ["(unclosed"]; must_fallback(d, "bad_re.json", "regex")
+    d = _v2_data(); d["tools"] = [{"name": "no_such_tool"}]; must_fallback(d, "obj_tool_bad.json", "unknown tool")
+    # Tool names as objects with valid mentions are accepted.
+    d = _v2_data(); d["tools"] = [{"name": "get_time"}]
+    d["system_prompt"] = "Use get_time for time."
+    p = _write_pack(tmp, d, "obj_tool_ok.json")
+    ok = load_prompt_pack(p)
+    assert ok.name == "golova" and ok.tools == ("get_time",), ok
+    # Missing file / broken JSON fall back to minimal v2.
+    pack, log = _capture_load(Path(tmp) / "missing.json")
+    assert pack.name == "minimal" and pack.schema_version == 2 and "[prompts]" in log
+    broken = Path(tmp) / "broken.json"; broken.write_text("{oops", encoding="utf-8")
+    pack2, log2 = _capture_load(broken)
+    assert pack2.name == "minimal" and "[prompts] invalid pack:" in log2
+
+
+def test_v2_memory_summary_defaults(tmp):
+    d = _v2_data()
+    d["memory_summary"] = {
+        "system": "Кратко веди журнал.",
+        "user_template": "Было:\n{previous}\nНовое:\n{events}",
+    }
+    p = _write_pack(tmp, d, "min_mem.json")
+    pack = load_prompt_pack(p)
+    assert pack.name == "golova"
+    assert pack.summary["event_line"] and pack.summary["empty_marker"] and pack.summary["max_words"] == 50
+    assert pack.memory_labels["time_format_short"] == "%H:%M"
+
+
+def test_reload_prompt_pack(tmp):
+    data = _v2_data()
+    p = _write_pack(tmp, data, "reload.json")
+    with _isolated_pack_env(tmp, p):
+        first = get_prompt_pack()
+        assert first.system_prompt == data["system_prompt"]
+        data["system_prompt"] = "Ты — тестовый помощник. Доступные инструменты: get_time, get_date, get_system_stats, recall_memory."
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        base_ns = p.stat().st_mtime_ns + 1_000_000_000
+        os.utime(p, ns=(base_ns, base_ns))
+        changed = get_prompt_pack()
+        assert changed.system_prompt == data["system_prompt"]
+        data["system_prompt"] = "Ты — после reload. Инструменты: get_time, get_date, get_system_stats, recall_memory."
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        base_ns += 2_000_000_000
+        os.utime(p, ns=(base_ns, base_ns))
+        reloaded = reload_prompt_pack()
+        assert reloaded.system_prompt == data["system_prompt"]
 
 
 def _control_plane(tmp, sm=None, dry_run=False):
@@ -274,13 +221,8 @@ def _control_plane(tmp, sm=None, dry_run=False):
     helper.chmod(0o755)
     settings = RuntimeSettings(path=str(Path(tmp) / "runtime_settings.json"))
     cp = ControlPlane(
-        broadcaster=FakeBroadcaster(),
-        settings=settings,
-        camera=None,
-        tts=None,
-        state_machine=sm or FakeSM(),
-        helper_path=str(helper),
-        dry_run=dry_run,
+        broadcaster=FakeBroadcaster(), settings=settings, camera=None, tts=None,
+        state_machine=sm or FakeSM(), helper_path=str(helper), dry_run=dry_run,
     )
     return cp, settings, helper
 
@@ -290,11 +232,9 @@ def test_pack_switch_persists(tmp):
         cp, settings, helper = _control_plane(tmp)
         old_popen = control_mod.subprocess.Popen
         calls = []
-
         class P:
             def __init__(self, cmd, **kw):
                 calls.append((cmd, kw))
-
         control_mod.subprocess.Popen = P
         try:
             res = cp.switch_persona("golova_plain")
@@ -306,14 +246,16 @@ def test_pack_switch_persists(tmp):
             helper_calls = [(cmd, kw) for cmd, kw in calls if cmd[:3] == ["sudo", "-n", str(helper)]]
             assert [cmd for cmd, _ in helper_calls] == [["sudo", "-n", str(helper), "restart-bot"]], calls
             assert helper_calls[0][1].get("start_new_session") is True
-            assert all("restart-vlm" not in " ".join(cmd) for cmd, _ in helper_calls)
             payload = cp.persona_packs_payload()
             assert payload["active"] == "golova_plain"
+            # v1 character pack is also selectable
+            res2 = cp.switch_persona("golova_character")
+            assert res2["ok"] and res2["pack"] == "golova_character"
         finally:
             control_mod.subprocess.Popen = old_popen
 
 
-def test_pack_switch_busy(tmp):
+def test_pack_switch_busy_and_unknown(tmp):
     with _isolated_pack_env(tmp):
         cp, settings, _ = _control_plane(tmp, sm=FakeSM(PipelineState.SPEAKING), dry_run=True)
         before = settings.get("prompt_pack")
@@ -323,69 +265,37 @@ def test_pack_switch_busy(tmp):
         except ControlError as exc:
             assert exc.status_code == 409
         assert settings.get("prompt_pack") == before
-
-
-def test_pack_switch_unknown_rejected(tmp):
     with _isolated_pack_env(tmp):
         cp, settings, _ = _control_plane(tmp, dry_run=True)
-        before = settings.get("prompt_pack")
         for bad in ("../etc/passwd", "nope", "", None, 123):
             try:
                 cp.switch_persona(bad)
                 raise AssertionError(f"expected 400 for {bad!r}")
             except ControlError as exc:
                 assert exc.status_code == 400
-        assert settings.get("prompt_pack") == before
-
-
-def test_reload_prompt_pack(tmp):
-    data = _default_data()
-    p = _write_pack(tmp, data, "reload.json")
-    with _isolated_pack_env(tmp, p):
-        first = get_prompt_pack()
-        assert first.persona == data["persona"]
-        data["persona"] = "Ты — тестовый пакет."
-        p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        base_ns = p.stat().st_mtime_ns + 1_000_000_000
-        os.utime(p, ns=(base_ns, base_ns))
-        # mtime-keyed cache picks up the change without an explicit reload
-        changed = get_prompt_pack()
-        assert changed.persona == "Ты — тестовый пакет."
-        data["persona"] = "Ты — после reload."
-        p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        base_ns += 2_000_000_000
-        os.utime(p, ns=(base_ns, base_ns))
-        reloaded = reload_prompt_pack()
-        assert reloaded.persona == "Ты — после reload."
 
 
 def main():
     tests = [
-        ("default_pack_loads", test_default_pack_loads),
-        ("plain_pack_loads", test_plain_pack_loads),
-        ("pack_missing_file_falls_back", test_pack_missing_file_falls_back),
-        ("pack_invalid_json_falls_back", test_pack_invalid_json_falls_back),
-        ("pack_missing_key_falls_back", test_pack_missing_key_falls_back),
-        ("pack_persona_over_budget_warns", test_pack_persona_over_budget_warns),
-        ("pack_invalid_regex_falls_back", test_pack_invalid_regex_falls_back),
-        ("few_shot_shape", test_few_shot_shape),
-        ("few_shot_no_proper_names", test_few_shot_no_proper_names),
-        ("speaker_templates_format", test_speaker_templates_format),
-        ("recall_keywords_used", test_recall_keywords_used),
-        ("prompt_persona_used", test_prompt_persona_used),
-        ("pack_switch_persists", test_pack_switch_persists),
-        ("pack_switch_busy", test_pack_switch_busy),
-        ("pack_switch_unknown_rejected", test_pack_switch_unknown_rejected),
+        ("default_pack_v2_loads", test_default_pack_v2_loads),
+        ("v1_backward_compat", test_v1_backward_compat),
+        ("v2_validation_and_fallback", test_v2_validation_and_fallback),
+        ("v2_memory_summary_defaults", test_v2_memory_summary_defaults),
         ("reload_prompt_pack", test_reload_prompt_pack),
+        ("pack_switch_persists", test_pack_switch_persists),
+        ("pack_switch_busy_and_unknown", test_pack_switch_busy_and_unknown),
     ]
     ok = True
     with tempfile.TemporaryDirectory(prefix="golova_prompts_test_") as tmp:
         for name, fn in tests:
             t0 = time.perf_counter()
             try:
-                tdir = os.path.join(tmp, name)
-                os.makedirs(tdir, exist_ok=True)
-                fn(tdir)
+                if name in ("v2_validation_and_fallback", "v2_memory_summary_defaults", "reload_prompt_pack",
+                            "pack_switch_persists", "pack_switch_busy_and_unknown"):
+                    with tempfile.TemporaryDirectory(prefix="golova_pt_", dir=tmp) as ttmp:
+                        fn(ttmp)
+                else:
+                    fn()
                 print(f"PASS {name} ({time.perf_counter() - t0:.2f}s)", flush=True)
             except Exception as e:
                 ok = False

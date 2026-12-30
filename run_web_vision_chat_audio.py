@@ -44,8 +44,10 @@ Environment variables:
 """
 
 import argparse
+import json
 import os
 import queue
+import re
 import signal
 import sys
 import threading
@@ -66,6 +68,9 @@ from app.amp_mute import AmpMute, AmpMuteUnavailable
 from app.leds import LedsUnavailable, StatusLed, led_state_for_pipeline_state
 from app.control import ControlPlane, detect_active_vlm_profile
 from app.memory import HOST_FEW_SHOT_RU, MemoryStore, SummaryWorker, _detect_recall_mode, few_shot_enabled
+from app.conversation import ConversationHistory
+from app.prompts import get_prompt_pack
+from app.tools import TOOLS, execute_tool, infer_forced_tool, run_tool_loop, tools_for_names
 from app.runtime_settings import RuntimeSettings
 from app.pipeline import (
     PipelineState, PipelineStateMachine, TurnControl, SAMPLE_RATE, MicRecorder,
@@ -127,6 +132,26 @@ def frame_broadcast(cam, broadcaster, fps=10.0):
 def capture_one_frame(cam):
     frame = cam.read_live()
     return frame
+
+
+_FOLLOWUP_RE = re.compile(
+    r"(?:^|\b)(?:а\s+)?(?:подробнее|поподробнее|ещ[её]|дальше|продолжай|почему|зачем|"
+    r"как\s+именно|а\s+что|что\s+ещ[её]|и\s+что|tell\s+me\s+more|more\s+details|"
+    r"why|how\s+so|continue|go\s+on)(?:\b|$)",
+    re.IGNORECASE,
+)
+
+
+def is_followup_question(text: str, has_history: bool = False) -> bool:
+    """Short conversational follow-up (no new camera question): keep last image in history only."""
+    if not has_history:
+        return False
+    clean = " ".join((text or "").strip().lower().replace("ё", "е").split())
+    if not clean:
+        return False
+    if len(clean.split()) > 6:
+        return False
+    return bool(_FOLLOWUP_RE.search(clean))
 
 
 def resolve_mic_input():
@@ -398,6 +423,87 @@ def _iter_llm_stream_cancellable(llm, question, system_prompt, frame, cancel_eve
             worker.join(timeout=0.05)
 
 
+def _iter_tool_loop_cancellable(
+    llm, messages, tools, execute_fn, cancel_event,
+    on_thread=None, max_tool_rounds=3, forced_tool=None,
+):
+    """Run run_tool_loop in a daemon worker and queue content/tool/final events.
+
+    Yields ("content", text), ("tool", record), ("final", meta) or raises errors;
+    allows barge-in to abandon a blocked stream promptly.
+    """
+    items: queue.Queue = queue.Queue()
+
+    def _worker():
+        try:
+            def on_content(text):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                items.put(("content", text))
+
+            def on_tool_call(rec):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                items.put(("tool", rec))
+
+            allowed_names = {
+                (t.get("function") or {}).get("name") for t in (tools or [])
+            }
+            choice_state = {"first": True}
+
+            def _stream_step(msgs, tls):
+                tc = "auto"
+                if choice_state["first"] and tls and forced_tool in allowed_names:
+                    tc = {"type": "function", "function": {"name": forced_tool}}
+                choice_state["first"] = False
+                return llm.generate_stream_messages(msgs, tools=tls, tool_choice=tc)
+
+            final_text, final_meta, _records = run_tool_loop(
+                _stream_step,
+                messages, tools, execute_fn,
+                max_tool_rounds=max_tool_rounds,
+                on_content=on_content,
+                on_tool_call=on_tool_call,
+                buffer_first_content=bool(forced_tool),
+            )
+            if not (cancel_event is not None and cancel_event.is_set()):
+                items.put(("final", {"final_text": final_text, "meta": final_meta}))
+        except Exception as exc:
+            items.put(("error", exc))
+        finally:
+            items.put(("end", None))
+
+    worker = threading.Thread(target=_worker, daemon=True, name="llm-tool-loop")
+    worker.start()
+    if on_thread is not None:
+        try:
+            on_thread(worker)
+        except Exception:
+            pass
+    cancelled = False
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            try:
+                kind, payload = items.get(timeout=0.05)
+            except queue.Empty:
+                if not worker.is_alive():
+                    break
+                continue
+            if kind == "end":
+                break
+            if kind == "error":
+                raise payload
+            yield kind, payload
+    finally:
+        if not cancelled and not (cancel_event is not None and cancel_event.is_set()):
+            worker.join(timeout=1.0)
+        else:
+            worker.join(timeout=0.05)
+
+
 def process_utterance(
     audio,
     *,
@@ -419,6 +525,7 @@ def process_utterance(
     filler=None,
     barge_in_event=None,
     leds=None,
+    conversation=None,
 ):
     """Run one utterance through STT -> VLM -> (translation) -> UI -> TTS.
 
@@ -628,34 +735,107 @@ def process_utterance(
         except Exception as e:
             print(f"Camera read error: {e}")
 
-        mem_mode = "fresh"
-        if memory is not None:
+        use_history = False
+        conversation_obj = conversation
+        tool_defs = []
+        tool_max_rounds = 3
+        history_messages = None
+        history_prefix_len = 0
+        forced_tool = None
+        pre_tool_done = False
+        pack = get_prompt_pack()
+        if (
+            conversation_obj is not None
+            and getattr(pack, "schema_version", 1) >= 2
+            and hasattr(llm, "generate_stream_messages")
+        ):
+            use_history = True
+            system_prompt = pack.system_prompt or llm.system_prompt
+            tools_enabled = os.getenv("TOOLS_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+            if tools_enabled and getattr(pack, "tools", ()):
+                tool_defs = tools_for_names(pack.tools)
             try:
-                transcript_ru = question if direct else ""
-                if _detect_recall_mode(question, transcript_ru):
-                    mem_mode = "recall"
-                elif person_id is not None:
-                    person_row = memory.get_person(int(person_id))
-                    if person_row is not None and int(person_row.get("encounter_count") or 1) >= 2:
-                        mem_mode = "returning"
+                tool_max_rounds = max(1, int(os.getenv("TOOL_LOOP_MAX", "3")))
+            except (TypeError, ValueError):
+                tool_max_rounds = 3
+            try:
+                allowed_tool_names = {(t.get("function") or {}).get("name") for t in tool_defs}
+                candidate = infer_forced_tool(question)
+                if candidate in allowed_tool_names:
+                    forced_tool = candidate
+                history_messages = conversation_obj.snapshot(system_prompt, few_shot=list(pack.few_shot) or None)
+                history_prefix_len = len(history_messages)
+                followup = is_followup_question(question, has_history=len(conversation_obj) > 0)
+                attach_frame = frame
+                if forced_tool or followup:
+                    # Tool questions and short follow-ups do not need a fresh
+                    # frame attached; the latest image stays in history for
+                    # visual follow-ups, and tool answers stay concise.
+                    attach_frame = None
+                history_messages.append(ConversationHistory._user_message(question, attach_frame))
+                if forced_tool:
+                    # Small VLMs (especially with an image attached) under-call
+                    # tools; execute the allow-listed obvious tool deterministically,
+                    # then let the model compose the final answer from the tool result.
+                    tool_args = {"query": question} if forced_tool == "recall_memory" else {}
+                    tool_result = execute_tool(forced_tool, tool_args, memory=memory)
+                    call_id = f"call_{forced_tool}_pre"
+                    history_messages.append({
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": call_id, "type": "function",
+                            "function": {"name": forced_tool, "arguments": json.dumps(tool_args, ensure_ascii=False)},
+                        }],
+                    })
+                    history_messages.append({
+                        "role": "tool", "tool_call_id": call_id,
+                        "name": forced_tool, "content": str(tool_result),
+                    })
+                    print(
+                        f"[tools] {forced_tool}({json.dumps(tool_args, ensure_ascii=False)}) -> {str(tool_result)[:160]!r}",
+                        flush=True,
+                    )
+                    pre_tool_done = True
+                else:
+                    pre_tool_done = False
+                print(
+                    f"[conv] turns={len(conversation_obj)} tools={[t['function']['name'] for t in tool_defs]} "
+                    f"max_tool_rounds={tool_max_rounds} max_tokens={conversation_obj.max_tokens} "
+                    f"forced_tool={forced_tool} pre_tool={pre_tool_done} followup={followup}",
+                    flush=True,
+                )
             except Exception as e:
-                print(f"[mem] mode detect error: {e}")
+                print(f"[conv] history build error: {e}")
+                use_history = False
+        if not use_history:
+            mem_mode = "fresh"
+            if memory is not None:
+                try:
+                    transcript_ru = question if direct else ""
+                    if _detect_recall_mode(question, transcript_ru):
+                        mem_mode = "recall"
+                    elif person_id is not None:
+                        person_row = memory.get_person(int(person_id))
+                        if person_row is not None and int(person_row.get("encounter_count") or 1) >= 2:
+                            mem_mode = "returning"
+                except Exception as e:
+                    print(f"[mem] mode detect error: {e}")
 
-        system_prompt = llm.system_prompt
-        if memory is not None:
-            try:
-                system_prompt = memory.build_prompt(
-                    llm.system_prompt, person_id=person_id, mode=mem_mode
-                )
-                context = (
-                    system_prompt[len(llm.system_prompt):].strip()
-                    if system_prompt.startswith(llm.system_prompt)
-                    else system_prompt
-                )
-                print(f"[mem] prompt context: {context[:200]}...")
-            except Exception as e:
-                print(f"[mem] prompt build error: {e}")
-                system_prompt = llm.system_prompt
+            system_prompt = llm.system_prompt
+            if memory is not None:
+                try:
+                    system_prompt = memory.build_prompt(
+                        llm.system_prompt, person_id=person_id, mode=mem_mode
+                    )
+                    context = (
+                        system_prompt[len(llm.system_prompt):].strip()
+                        if system_prompt.startswith(llm.system_prompt)
+                        else system_prompt
+                    )
+                    print(f"[mem] prompt context: {context[:200]}...")
+                except Exception as e:
+                    print(f"[mem] prompt build error: {e}")
+                    system_prompt = llm.system_prompt
 
         # STT is complete: mark THINKING and start the low mumble filler.
         if sm is not None:
@@ -695,21 +875,53 @@ def process_utterance(
         cancel_ev = tc.cancel_event if tc is not None else None
         try:
             try:
-                few_shot_arg = HOST_FEW_SHOT_RU if (direct and few_shot_enabled()) else None
-                for content, meta in _iter_llm_stream_cancellable(
-                    llm, question, system_prompt, frame, cancel_ev,
-                    on_thread=(tc.track_thread if tc is not None else None),
-                    few_shot=few_shot_arg,
-                ):
-                    if _cancelled():
-                        break
-                    if content:
-                        if ttft is None:
-                            ttft = time.perf_counter() - t_vlm
-                        full += content
-                        if pipeline is not None:
-                            pipeline.feed(content)
-                        console.print(content, end="")
+                if use_history and history_messages is not None:
+                    def _execute_tool_call(tool_name, tool_args):
+                        return execute_tool(tool_name, tool_args, memory=memory)
+
+                    loop_tools = [] if pre_tool_done else tool_defs
+                    loop_forced = None if pre_tool_done else forced_tool
+                    for kind, payload in _iter_tool_loop_cancellable(
+                        llm, history_messages, loop_tools, _execute_tool_call, cancel_ev,
+                        on_thread=(tc.track_thread if tc is not None else None),
+                        max_tool_rounds=tool_max_rounds,
+                        forced_tool=loop_forced,
+                    ):
+                        if _cancelled():
+                            break
+                        if kind == "content":
+                            content = payload
+                            if ttft is None:
+                                ttft = time.perf_counter() - t_vlm
+                            full += content
+                            if pipeline is not None:
+                                pipeline.feed(content)
+                            console.print(content, end="")
+                        elif kind == "tool":
+                            try:
+                                print(
+                                    f"\n[tools] {payload.get('name')}({payload.get('arguments')}) "
+                                    f"-> {str(payload.get('result'))[:160]!r}",
+                                    flush=True,
+                                )
+                            except Exception:
+                                pass
+                else:
+                    few_shot_arg = HOST_FEW_SHOT_RU if (direct and few_shot_enabled()) else None
+                    for content, meta in _iter_llm_stream_cancellable(
+                        llm, question, system_prompt, frame, cancel_ev,
+                        on_thread=(tc.track_thread if tc is not None else None),
+                        few_shot=few_shot_arg,
+                    ):
+                        if _cancelled():
+                            break
+                        if content:
+                            if ttft is None:
+                                ttft = time.perf_counter() - t_vlm
+                            full += content
+                            if pipeline is not None:
+                                pipeline.feed(content)
+                            console.print(content, end="")
             except Exception as e:
                 vlm_error = str(e)
                 print(f"VLM query error: {e}")
@@ -870,6 +1082,19 @@ def process_utterance(
                     filler.stop()
                 except Exception:
                     pass
+
+            if use_history and conversation is not None and history_messages is not None:
+                try:
+                    new_msgs = history_messages[history_prefix_len:]
+                    if new_msgs and new_msgs[-1].get("role") != "assistant":
+                        new_msgs = list(new_msgs) + [{"role": "assistant", "content": en_answer or answer}]
+                    conversation.extend(new_msgs)
+                    print(
+                        f"[conv] committed messages={len(new_msgs)} turns={len(conversation)} tokens={conversation.tokens()}",
+                        flush=True,
+                    )
+                except Exception as e:
+                    print(f"[conv] history update error: {e}")
 
             done_msg = {
                 "type": "done",
@@ -1225,12 +1450,16 @@ def main():
     # Curious talking-head persona (<=80 estimated tokens / 320 chars so
     # memory.build_prompt's persona clamp keeps it intact).
     system_prompt = HOST_PERSONA_RU if direct_ru else HOST_PERSONA
+    try:
+        vlm_temperature = float(os.getenv("VLM_TEMPERATURE", "0.7"))
+    except (TypeError, ValueError):
+        vlm_temperature = 0.7
     llm = LLM(
         model="",
         base_url="http://127.0.0.1:8090",
         backend="openai",
         max_tokens=160,
-        temperature=0.7,
+        temperature=vlm_temperature,
         timeout=120.0,
         system_prompt=system_prompt,
     )
@@ -1245,6 +1474,15 @@ def main():
     pipeline_busy = threading.Event()
     state_machine = PipelineStateMachine(pipeline_busy=pipeline_busy, on_change=_on_state_change)
     barge_in_event = threading.Event()
+    conversation = ConversationHistory()
+    try:
+        print(
+            f"[conv] ready max_turns={conversation.max_turns} max_tokens={conversation.max_tokens} "
+            f"prompt_schema=v{get_prompt_pack().schema_version} tools={list(get_prompt_pack().tools)}",
+            flush=True,
+        )
+    except Exception:
+        pass
     summary_worker = None
     if memory is not None:
         try:
@@ -1556,6 +1794,7 @@ def main():
                     filler=filler,
                     barge_in_event=barge_in_event,
                     leds=leds,
+                    conversation=conversation,
                 )
             except Exception as e:
                 print(f"Utterance processing error: {e}")

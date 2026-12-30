@@ -13,7 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LLM — Ollama or OpenAI-compatible backend (llama.cpp)."""
+"""LLM — Ollama or OpenAI-compatible backend (llama.cpp).
+
+Supports single-turn legacy prompts (generate_stream) and the message+tools
+API used by the tool loop (generate_stream_messages). OpenAI-compatible
+streaming parses both content deltas and tool_calls deltas; the final done
+metadata carries tool_calls when present.
+"""
 
 import httpx
 import json
@@ -101,6 +107,27 @@ class LLM:
         msgs.append({"role": "user", "content": content})
         return msgs
 
+    def generate_stream_messages(
+        self,
+        messages: list[dict],
+        *,
+        tools: Optional[list[dict]] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        tool_choice: Optional[str] = "auto",
+    ) -> Iterator[tuple]:
+        """Stream chat completions for a full message list, optionally with tools."""
+        if not self._loaded:
+            yield ("", {})
+            return
+        mt = max_tokens or self.max_tokens
+        t = temperature if temperature is not None else self.temperature
+        msgs = list(messages)
+        if self.backend == "openai":
+            yield from self._stream_openai(msgs, mt, t, tools=tools, tool_choice=tool_choice)
+        else:
+            yield from self._stream_ollama(msgs, mt, t)
+
     def generate_stream(
         self,
         prompt: str,
@@ -109,34 +136,72 @@ class LLM:
         temperature: Optional[float] = None,
         images_b64: Optional[list[str]] = None,
         few_shot: Optional[list[dict]] = None,
+        messages: Optional[list[dict]] = None,
+        tools: Optional[list[dict]] = None,
+        tool_choice: Optional[str] = "auto",
     ) -> Iterator[tuple]:
-        """Yields (content, metadata) tuples. Pass images_b64 for multimodal VLM requests."""
+        """Yields (content, metadata) tuples. Pass images_b64 for multimodal VLM requests.
+
+        Legacy single-turn entry point (presence/summarizer/tests); new chat flow
+        uses generate_stream_messages() with ConversationHistory + run_tool_loop.
+        """
         if not self._loaded:
             yield ("", {})
             return
         mt = max_tokens or self.max_tokens
         t = temperature if temperature is not None else self.temperature
-        if images_b64:
+        if messages is not None:
+            msgs = list(messages)
+        elif images_b64:
             msgs = self._messages_multimodal(prompt, images_b64, system_prompt, few_shot)
         else:
             msgs = self._messages(prompt, system_prompt, few_shot)
 
         if self.backend == "openai":
-            yield from self._stream_openai(msgs, mt, t)
+            yield from self._stream_openai(msgs, mt, t, tools=tools, tool_choice=tool_choice)
         else:
             yield from self._stream_ollama(msgs, mt, t)
 
-    def _stream_openai(self, messages, max_tokens, temperature) -> Iterator[tuple]:
+    @staticmethod
+    def _apply_sampling_env(body: dict) -> None:
+        """Optional LFM3/model-card sampling overrides from environment."""
+        specs = (
+            ("VLM_TOP_K", "top_k", int),
+            ("VLM_TOP_P", "top_p", float),
+            ("VLM_MIN_P", "min_p", float),
+        )
+        for env_name, key, cast in specs:
+            raw = os.getenv(env_name)
+            if raw is None or not str(raw).strip():
+                continue
+            try:
+                val = cast(str(raw).strip())
+                if key == "top_k" and val <= 0:
+                    continue
+                body[key] = val
+            except (TypeError, ValueError):
+                pass
+
+    def _stream_openai(
+        self, messages, max_tokens, temperature,
+        tools: Optional[list[dict]] = None,
+        tool_choice: Optional[str] = "auto",
+    ) -> Iterator[tuple]:
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 body = {
                     "model": self.model, "messages": messages, "stream": True,
                     "max_tokens": max_tokens, "temperature": temperature,
                 }
+                if tools:
+                    body["tools"] = tools
+                    if tool_choice:
+                        body["tool_choice"] = tool_choice
+                self._apply_sampling_env(body)
                 # Qwen3-VL-2B repeats sentences without a light repeat_penalty;
                 # 1.05 stops loops without penalising repeated names (1.15
                 # corrupted "Александр" -> "Альберт" when name appeared in
-                # speaker + memory). Qwen3.5 GDN prefers 1.0 (env).
+                # speaker + memory). Qwen3.5/LFM3 prefer env-specific values.
                 try:
                     rp = float(os.getenv("VLM_REPEAT_PENALTY", "1.05"))
                 except ValueError:
@@ -145,6 +210,34 @@ class LLM:
                     body["repeat_penalty"] = rp
                 reasoning_chars = 0
                 saw_content = False
+                tool_calls_acc: dict[int, dict] = {}
+                finish_reason = None
+
+                def _tool_calls_list() -> list[dict]:
+                    out = []
+                    for idx in sorted(tool_calls_acc):
+                        slot = tool_calls_acc[idx]
+                        fn = slot.get("function") or {}
+                        if not str(fn.get("name") or "").strip():
+                            continue
+                        out.append({
+                            "id": slot.get("id") or f"call_{idx}",
+                            "type": slot.get("type") or "function",
+                            "function": {
+                                "name": str(fn.get("name") or "").strip(),
+                                "arguments": str(fn.get("arguments") or "{}"),
+                            },
+                        })
+                    return out
+
+                def _done_meta(extra: Optional[dict] = None) -> dict:
+                    meta = {"done": True}
+                    calls = _tool_calls_list()
+                    if calls:
+                        meta["tool_calls"] = calls
+                    if extra:
+                        meta.update(extra)
+                    return meta
 
                 def _warn_if_thinking_leaked() -> None:
                     # Qwen3.5 templates think unless --chat-template-kwargs
@@ -168,17 +261,39 @@ class LLM:
                         line = line.strip()
                         if line == "data: [DONE]":
                             _warn_if_thinking_leaked()
-                            yield ("", {"done": True})
+                            yield ("", _done_meta())
                             return
                         try:
                             data = json.loads(line[5:])
                             usage = data.get("usage")
+                            choice = (data.get("choices") or [{}])[0]
+                            if choice.get("finish_reason"):
+                                finish_reason = choice.get("finish_reason")
+                            delta = choice.get("delta") or {}
+                            for tc in delta.get("tool_calls") or []:
+                                if not isinstance(tc, dict):
+                                    continue
+                                try:
+                                    idx = int(tc.get("index", 0) or 0)
+                                except (TypeError, ValueError):
+                                    idx = 0
+                                slot = tool_calls_acc.setdefault(idx, {
+                                    "id": "", "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                })
+                                if tc.get("id"):
+                                    slot["id"] = str(tc["id"])
+                                if tc.get("type"):
+                                    slot["type"] = str(tc["type"])
+                                fn = tc.get("function") or {}
+                                if fn.get("name") is not None:
+                                    slot["function"]["name"] += str(fn.get("name") or "")
+                                if fn.get("arguments") is not None:
+                                    slot["function"]["arguments"] += str(fn.get("arguments") or "")
                             if usage:
                                 _warn_if_thinking_leaked()
-                                yield ("", {"done": True, "eval_count": usage.get("completion_tokens", 0)})
+                                yield ("", _done_meta({"eval_count": usage.get("completion_tokens", 0)}))
                                 return
-                            choice = (data.get("choices") or [{}])[0]
-                            delta = choice.get("delta") or {}
                             reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
                             if reasoning:
                                 reasoning_chars += len(reasoning)
@@ -189,6 +304,7 @@ class LLM:
                         except json.JSONDecodeError:
                             continue
                     _warn_if_thinking_leaked()
+                    yield ("", _done_meta())
         except Exception as e:
             print(f"LLM stream error: {e}")
             yield ("", {})

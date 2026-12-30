@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Offline tests for app.tools: schemas, tools, whitelist dispatcher, memory recall."""
+
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from app.tools import (
+    TOOLS,
+    TOOL_NAMES,
+    execute_tool,
+    get_date,
+    get_system_stats,
+    get_time,
+    infer_forced_tool,
+    parse_lfm3_tool_call,
+    recall_memory,
+    tools_for_names,
+)
+from app.memory import MemoryStore
+
+
+def test_tool_schemas_valid():
+    assert isinstance(TOOLS, list) and len(TOOLS) >= 4
+    names = []
+    for t in TOOLS:
+        assert t.get("type") == "function", t
+        fn = t.get("function")
+        assert isinstance(fn, dict), t
+        assert set(("name", "description", "parameters")) <= set(fn), fn
+        name = fn["name"]
+        assert isinstance(name, str) and name and name not in names, name
+        assert isinstance(fn["description"], str) and fn["description"].strip(), fn
+        params = fn["parameters"]
+        assert params.get("type") == "object", params
+        assert isinstance(params.get("properties"), dict), params
+        assert isinstance(params.get("required"), list), params
+        assert all(r in params["properties"] for r in params["required"]), params
+        names.append(name)
+    assert tuple(names) == TOOL_NAMES
+    assert {"get_time", "get_date", "get_system_stats", "recall_memory"} <= set(names)
+    assert [t["function"]["name"] for t in tools_for_names(["get_time", "recall_memory"])] == ["get_time", "recall_memory"]
+    assert tools_for_names([]) == [] and tools_for_names(["nope"]) == []
+
+
+def test_time_and_date_formats():
+    t = get_time(datetime(2026, 12, 30, 14, 5))
+    assert re.fullmatch(r"\d{2}:\d{2}", t) and t == "14:05", t
+    d = get_date(datetime(2026, 12, 30, 14, 5))
+    assert d.startswith("2026-12-30") and len(d) > 10, d
+    assert re.fullmatch(r"\d{2}:\d{2}", execute_tool("get_time"))
+    assert execute_tool("get_date").startswith(str(datetime.now().year))
+
+
+def test_system_stats_tool():
+    out = execute_tool("get_system_stats")
+    assert "memory_free_mb=" in out and "cpu_temp_c=" in out and "uptime=" in out, out
+    assert "unknown" in out or re.search(r"memory_free_mb=\d+", out), out
+
+
+def test_recall_memory_searches_db():
+    with tempfile.TemporaryDirectory(prefix="golova_tools_") as tmp:
+        mem = MemoryStore(os.path.join(tmp, "m.db"))
+        try:
+            now = time.time()
+            mem.add_fact("это художественная мастерская на втором этаже")
+            pid = mem.create_person(__import__("numpy").array([1.0, 0.0, 0.0, 0.0], dtype="float32"), first_seen=now)
+            mem.update_person_name(pid, "Александр")
+            mem.update_person_look_description(pid, "тёмная футболка и красный флаг")
+            mem.log_event(
+                text_ru="Что ты видишь на кадре?",
+                answer_ru="На кадре мужчина за компьютером.",
+                text_en="What do you see?",
+                answer_en="A man at a computer.",
+                ts=now - 60,
+            )
+            out = execute_tool("recall_memory", {"query": "мастерская"}, memory=mem)
+            assert "мастерская" in out.lower(), out
+            out2 = execute_tool("recall_memory", {"query": "Александр"}, memory=mem)
+            assert "Александр" in out2, out2
+            out3 = execute_tool("recall_memory", {"query": "компьютером"}, memory=mem)
+            assert "компьютер" in out3.lower(), out3
+            out4 = execute_tool("recall_memory", {"query": "remember"}, memory=mem)
+            assert "События" in out4 or "Факты" in out4 or "Люди" in out4, out4
+            assert "memory unavailable" in execute_tool("recall_memory", {"query": "x"}, memory=None)
+            assert recall_memory("", mem).startswith(("Факты", "События", "Люди", "Сегодня", "В памяти"))
+        finally:
+            mem.close()
+
+
+def test_execute_tool_errors_and_xml_parser():
+    assert "unknown tool" in execute_tool("rm_rf", {})
+    assert "missing required argument" in execute_tool("recall_memory", {})
+    assert "invalid arguments JSON" in execute_tool("get_time", "{bad")
+    assert execute_tool("get_time", "{}").count(":") == 1
+    xml = (
+        "<tool_call><function=get_time></function></tool_call>"
+        "<tool_call><function=recall_memory><parameter=query>мастерская</parameter></function></tool_call>"
+    )
+    calls = parse_lfm3_tool_call(xml)
+    assert len(calls) == 2 and calls[0]["function"]["name"] == "get_time", calls
+    assert calls[1]["function"]["name"] == "recall_memory"
+    assert "мастерская" in calls[1]["function"]["arguments"]
+    assert parse_lfm3_tool_call("plain text") == []
+    # Deterministic first-round tool hints for small VLMs with an image attached.
+    assert infer_forced_tool("Который сейчас час?") == "get_time"
+    assert infer_forced_tool("Сколько свободной памяти?") == "get_system_stats"
+    assert infer_forced_tool("Какая сегодня дата?") == "get_date"
+    assert infer_forced_tool("Ты помнишь, как моё имя?") == "recall_memory"
+    assert infer_forced_tool("Что ты видишь на кадре?") is None
+    assert infer_forced_tool("А подробнее?") is None
+    print("  tools:", TOOL_NAMES)
+
+
+def main():
+    tests = [
+        test_tool_schemas_valid,
+        test_time_and_date_formats,
+        test_system_stats_tool,
+        test_recall_memory_searches_db,
+        test_execute_tool_errors_and_xml_parser,
+    ]
+    ok = True
+    for fn in tests:
+        t0 = time.perf_counter()
+        try:
+            fn()
+            print(f"PASS {fn.__name__} ({time.perf_counter() - t0:.2f}s)", flush=True)
+        except Exception as e:
+            ok = False
+            import traceback
+            print(f"FAIL {fn.__name__}: {e}", flush=True)
+            traceback.print_exc()
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

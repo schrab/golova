@@ -22,6 +22,11 @@ export VLM_DIRECT_RU="${VLM_DIRECT_RU:-1}"
 # Qwen3.5 GDN is sensitive to repeat_penalty: 1.0 (off) for the Qwen3.5 test;
 # scripts/switch_vlm.sh sets 1.05 via the systemd drop-in for qwen/qwen3vl/cosmos.
 export VLM_REPEAT_PENALTY="${VLM_REPEAT_PENALTY:-1.0}"
+# Chat/tool-loop history (schema v2 prompt pack; system prompt + tool schemas stay byte-stable).
+export TOOLS_ENABLED="${TOOLS_ENABLED:-1}"
+export TOOL_LOOP_MAX="${TOOL_LOOP_MAX:-3}"
+export CONVERSATION_MAX_TURNS="${CONVERSATION_MAX_TURNS:-6}"
+export CONVERSATION_MAX_TOKENS="${CONVERSATION_MAX_TOKENS:-1500}"
 export CT2_EN_RU_DIR="${CT2_EN_RU_DIR:-$HOME/models/ct2/opus-mt-en-ru}"
 export MEMORY_DB="${MEMORY_DB:-$HOME/golova-memory.db}"
 export MEMORY_SUMMARY_INTERVAL_SECS="${MEMORY_SUMMARY_INTERVAL_SECS:-3600}"
