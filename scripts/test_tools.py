@@ -56,10 +56,10 @@ def test_time_and_date_formats():
     t = get_time(datetime(2026, 12, 30, 14, 5))
     assert re.fullmatch(r"\d{2}:\d{2}", t) and t == "14:05", t
     d = get_date(datetime(2026, 12, 30, 14, 5))
-    assert d.startswith("2026-12-30") and len(d) > 10, d
+    assert d == "30 декабря 2026-го года, среда" and len(d) > 10, d
     assert re.fullmatch(r"\d{2}:\d{2}", execute_tool("get_time"))
-    assert execute_tool("get_date").startswith(str(datetime.now().year))
-    assert get_date(datetime(2026, 12, 30)) == "2026-12-30, среда", get_date(datetime(2026, 12, 30))
+    assert str(datetime.now().year) in execute_tool("get_date")
+    assert get_date(datetime(2026, 12, 30)) == "30 декабря 2026-го года, среда", get_date(datetime(2026, 12, 30))
 
 
 def test_system_stats_tool():
@@ -76,6 +76,7 @@ def test_recall_memory_searches_db():
         try:
             now = time.time()
             mem.add_fact("это художественная мастерская на втором этаже")
+            mem.add_fact("Пользователь находится в городе Нячанг во Вьетнаме")
             pid = mem.create_person(__import__("numpy").array([1.0, 0.0, 0.0, 0.0], dtype="float32"), first_seen=now)
             mem.update_person_name(pid, "Александр")
             mem.update_person_look_description(pid, "тёмная футболка и красный флаг")
@@ -102,14 +103,16 @@ def test_recall_memory_searches_db():
             cnt = execute_tool("recall_memory", {"query": "сколько персон ты помнишь?"}, memory=mem)
             assert cnt.startswith("Известно 2 персон") and "с именем: 1" in cnt, cnt
             ov = execute_tool("recall_memory", {"query": "что в твоей памяти?"}, memory=mem)
-            assert ov.startswith("Персон: 2 (с именем: 1)") and "фактов: 1" in ov and "событий: 1" in ov, ov
-            assert execute_tool("recall_memory", {"query": "сколько фактов?"}, memory=mem) == "Фактов: 1"
+            assert ov.startswith("Персон: 2 (с именем: 1)") and "фактов: 2" in ov and "событий: 1" in ov, ov
+            assert execute_tool("recall_memory", {"query": "сколько фактов?"}, memory=mem) == "Фактов: 2"
             cap = execute_tool("recall_memory", {"query": "сколько персон ты можешь запомнить?"}, memory=mem)
             assert cap.startswith("Лимита нет; сейчас в памяти 2 персон (с именами 1)"), cap
             assert execute_tool("recall_memory", {"query": "Назови имена, которые ты знаешь."}, memory=mem) == "Имена: Александр"
             assert infer_forced_tool("Сколько персон ты можешь запомнить?") == "recall_memory"
             lst = execute_tool("recall_memory", {"query": "Назови имена трёх персон."}, memory=mem)
             assert lst == "Имена: Александр", lst
+            loc = execute_tool("recall_memory", {"query": "Где я нахожусь?"}, memory=mem)
+            assert "Нячанг" in loc, loc
             assert "memory unavailable" in execute_tool("recall_memory", {"query": "x"}, memory=None)
             assert recall_memory("", mem).startswith(("Факты", "События", "Люди", "Сегодня", "В памяти"))
         finally:
@@ -140,6 +143,8 @@ def test_execute_tool_errors_and_xml_parser():
     assert infer_forced_tool("Меня зовут Александр, запомни это") == "recall_memory"
     assert infer_forced_tool("Но ты только что сказал, что меня зовут Александр") == "recall_memory"
     assert infer_forced_tool("Назови меня") == "recall_memory"
+    assert infer_forced_tool("Где я нахожусь?") == "recall_memory"
+    assert infer_forced_tool("Где я?") == "recall_memory"
     assert infer_forced_tool("Как моё имя?") == "recall_memory"
     assert infer_forced_tool("Что ты видишь на кадре?") is None
     assert is_vision_intent("Сколько пальцев я показываю?")

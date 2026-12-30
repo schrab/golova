@@ -54,6 +54,9 @@ _VY_WORDS = (
     (re.compile(r"\bваша\b", re.IGNORECASE), "твоя"),
     (re.compile(r"\bваше\b", re.IGNORECASE), "твоё"),
     (re.compile(r"\bваши\b", re.IGNORECASE), "твои"),
+    (re.compile(r"\bвашей\b", re.IGNORECASE), "твоей"),
+    (re.compile(r"\bвашего\b", re.IGNORECASE), "твоего"),
+    (re.compile(r"\bвашем\b", re.IGNORECASE), "твоём"),
 )
 
 

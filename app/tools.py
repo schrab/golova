@@ -78,6 +78,7 @@ _TOOL_INTENT_HINTS = (
         "что было вчера", "что ты помнишь", "ты помнишь", "помнишь", "кто я",
         "вспомни", "что мы говорили", "что я говорил", "что я тебе говорил",
         "где ты", "где комната", "где находится", "какое это место", "где мы",
+        "где я нахожусь", "где я", "я нахожусь", "где мы находимся", "мое местоположение",
         "как меня зовут", "как меня звать", "меня зовут", "назови меня", "как зовут",
         "моё имя", "мое имя", "твоё имя", "назови моё имя", "назови мое имя",
         "сколько персон", "сколько людей", "сколько человек", "можешь запомнить",
@@ -150,11 +151,13 @@ def get_time(now: Optional[datetime] = None) -> str:
 
 
 _WEEKDAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+_MONTHS_RU = ("января", "февраля", "марта", "апреля", "мая", "июня",
+              "июля", "августа", "сентября", "октября", "ноября", "декабря")
 
 
 def get_date(now: Optional[datetime] = None) -> str:
     dt = now or datetime.now()
-    return dt.strftime("%Y-%m-%d") + ", " + _WEEKDAYS_RU[dt.weekday()]
+    return f"{dt.day} {_MONTHS_RU[dt.month - 1]} {dt.year}-го года, {_WEEKDAYS_RU[dt.weekday()]}"
 
 
 def get_system_stats() -> str:
@@ -201,7 +204,15 @@ def get_system_stats() -> str:
 _DEFAULT_PERSONA_TOKENS = {
     "помн", "вспомн", "вчера", "сегодня", "было", "кто", "меня", "remember",
     "yesterday", "today", "memory", "what", "did", "talk", "name", "имя", "зовут",
+    "где", "нахожусь", "находится", "место",
 }
+
+
+def _tok_hit(token: str, blob: str) -> bool:
+    """Substring match with light Russian stemming (5-char prefix for long tokens)."""
+    if token in blob:
+        return True
+    return len(token) >= 6 and token[:5] in blob
 
 
 def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[float] = None) -> str:
@@ -250,7 +261,7 @@ def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[
     matched_facts = []
     for f in facts:
         fl = f.lower()
-        if broad or not tokens or any(t in fl for t in tokens):
+        if broad or not tokens or any(_tok_hit(t, fl) for t in tokens):
             matched_facts.append(f)
     if matched_facts:
         lines.append("Факты: " + "; ".join(matched_facts[:3]))
@@ -266,7 +277,7 @@ def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[
             continue  # unnamed rows must never be reported as the user's name
         look = " ".join((p.get("look_description") or "").split())
         blob = (nm + " " + look).lower()
-        if broad or any(t in blob for t in tokens):
+        if broad or any(_tok_hit(t, blob) for t in tokens):
             named_people.append((nm, look))
     if named_people:
         unique_names = []
@@ -288,7 +299,7 @@ def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[
         blob = " ".join(str(ev.get(k) or "") for k in ("text_ru", "text_en", "answer_ru", "answer_en"))
         if not blob.strip():
             continue
-        if broad or any(t in blob.lower() for t in tokens):
+        if broad or any(_tok_hit(t, blob.lower()) for t in tokens):
             ts = ev.get("ts")
             try:
                 hhmm = datetime.fromtimestamp(float(ts)).strftime("%H:%M")
@@ -305,7 +316,7 @@ def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[
         for label, summary in (("Сегодня", memory.get_day_summary(now=now_t)), ("Вчера", memory.get_yesterday_summary(now=now_t))):
             if summary:
                 stext = (summary.get("text") or "").strip()
-                if stext and (broad or any(t in stext.lower() for t in tokens)):
+                if stext and (broad or any(_tok_hit(t, stext.lower()) for t in tokens)):
                     lines.append(f"{label}: {stext[:300]}")
     except Exception:
         pass
