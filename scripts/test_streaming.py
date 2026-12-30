@@ -9,7 +9,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from app.streaming import SentenceStream, StreamingRuPipeline  # noqa: E402
+from app.streaming import SentenceStream, StreamingRuPipeline, sanitize_assistant_text  # noqa: E402
 
 
 class FakeBroadcaster:
@@ -131,6 +131,17 @@ def test_translate_fallback_and_shutdown():
     pipe2.shutdown()  # idempotent
 
 
+def test_sanitize_assistant_text():
+    # TTS glitch guard: degree symbol -> spelled units, no preamble, Я -> Голова for known patterns.
+    assert sanitize_assistant_text("55,7°C") == "55,7 градуса Цельсия"
+    assert sanitize_assistant_text("Температура 60.9°C.") == "Температура 60.9 градуса Цельсия."
+    assert sanitize_assistant_text("Вот данные: 12:09") == "12:09"
+    assert sanitize_assistant_text("Я не знаю") == "Голова не знает"
+    assert sanitize_assistant_text("Я не помню") == "Голова не помнит"
+    assert "°" not in sanitize_assistant_text("60°C и 21℃")
+    assert sanitize_assistant_text("  Обычный ответ.  ") == "Обычный ответ."
+
+
 def test_process_utterance_streaming_ru():
     import numpy as np
     import run_web_vision_chat_audio as chat
@@ -243,6 +254,7 @@ def test_process_utterance_direct_ru():
 
 def main():
     tests = [
+        test_sanitize_assistant_text,
         test_sentence_stream,
         test_pipeline_overlap_and_order,
         test_translate_fallback_and_shutdown,

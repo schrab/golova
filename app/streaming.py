@@ -23,6 +23,7 @@ from typing import Callable, Optional
 
 _BOUNDARY_RE = re.compile(r'[.!?…]+["\')\]\]]*(?=\s)|\n+')
 _PREAMBLE_RE = re.compile(r'^\s*(?:Вот данные:|Данные:|Итак[,.]?|Купим:)\s*', re.IGNORECASE)
+_TEMP_SYMBOL_RE = re.compile(r"\s*(?:°\s*[CcСс]\b|℃)")
 
 
 def sanitize_assistant_text(text: str) -> str:
@@ -39,6 +40,8 @@ def sanitize_assistant_text(text: str) -> str:
         out = stripped
     out = re.sub(r"\bЯ не знаю\b", "Голова не знает", out)
     out = re.sub(r"\bЯ не помню\b", "Голова не помнит", out)
+    # TTS cannot pronounce the degree-C symbol; spell the unit out for speech.
+    out = _TEMP_SYMBOL_RE.sub(" градуса Цельсия", out)
     return out
 
 
