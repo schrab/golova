@@ -21,9 +21,9 @@ that serves the single-page frontend and a WebSocket endpoint.
 
 WebSocket message types (unchanged, except the optional `interrupted` field):
 
-  transcript  {type, text, translated?, stt_time?, duration?}
-  token       {type, text}
-  done        {type, ttft, vlm_time, tokens, en?, ru?, stt_time?, translate_time?,
+  transcript  {type, text, translated?, stt_time?, duration?, ts?, time?}
+  token       {type, text, ts?, time?}
+  done        {type, ttft, vlm_time, tokens, en?, ru?, stt_time?, translate_time?, ts?, time?,
                first_ru_time?, error?}
               Barge-in adds `"interrupted": true` to `done` when speech during
               THINKING/SPEAKING cancelled the turn. Partial `en`/`ru` reflect what
@@ -406,11 +406,22 @@ class Broadcaster:
         except asyncio.QueueFull:
             pass
 
+    _CHAT_TYPES = frozenset({"transcript", "token", "done"})
+
     def send(self, msg: dict):
         """Enqueue *msg* for every connected client (thread-safe)."""
         loop = self._loop
         if not loop:
             return
+        # Chat messages carry a server timestamp for the WebUI bubbles:
+        # ts = epoch seconds, time = local HH:MM:SS. Other types unchanged.
+        if isinstance(msg, dict) and msg.get("type") in self._CHAT_TYPES and "ts" not in msg:
+            now = time.time()
+            msg = {
+                **msg,
+                "ts": now,
+                "time": time.strftime("%H:%M:%S", time.localtime(now)),
+            }
         with self._lock:
             for q in self._clients:
                 try:

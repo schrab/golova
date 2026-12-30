@@ -479,13 +479,23 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     renderPipelineStatus();
   }
 
+  function fmtTime(msg){
+    if(msg && msg.time) return msg.time;
+    if(msg && Number.isFinite(msg.ts)){
+      return new Date(msg.ts * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+    }
+    return new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+  }
+
   function onTranscript(msg){
     hideEmpty();
     const div = document.createElement('div');
     div.className = 'msg user';
+    const parts = [fmtTime(msg)];
+    if(msg.stt_time) parts.push('STT ' + msg.stt_time.toFixed(1) + 's');
+    if(msg.duration) parts.push(msg.duration.toFixed(1) + 's');
     div.innerHTML = '<div class="content">' + esc(msg.text) + '</div>'
-      + '<div class="meta">' + (msg.stt_time ? 'STT ' + msg.stt_time.toFixed(1) + 's' : '')
-      + (msg.duration ? ' \u00b7 ' + msg.duration.toFixed(1) + 's' : '') + '</div>';
+      + '<div class="meta">' + esc(parts.join(' \u00b7 ')) + '</div>';
     $('messages').appendChild(div);
     scrollChat();
     msgIdx++;
@@ -497,7 +507,9 @@ body.resizing iframe,body.resizing img{pointer-events:none}
       hideEmpty();
       currentAssistant = document.createElement('div');
       currentAssistant.className = 'msg assistant';
+      currentAssistant.dataset.time = fmtTime(msg);
       currentAssistant.innerHTML = '<div class="content cursor-blink"></div><div class="meta"></div>';
+      currentAssistant.querySelector('.meta').textContent = currentAssistant.dataset.time;
       $('messages').appendChild(currentAssistant);
     }
     currentAssistant.querySelector('.content').textContent += msg.text;
@@ -508,7 +520,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     if(currentAssistant){
       currentAssistant.querySelector('.content').classList.remove('cursor-blink');
       const meta = currentAssistant.querySelector('.meta');
-      const parts = [];
+      const parts = [currentAssistant.dataset.time || fmtTime(msg)];
       if(msg.presence === 'greeting') parts.push('Greeting');
       else if(msg.presence === 'follow-up') parts.push('Follow-up');
       if(msg.ttft != null) parts.push('TTFT ' + msg.ttft.toFixed(1) + 's');

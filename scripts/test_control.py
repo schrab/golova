@@ -596,6 +596,10 @@ def test_ui_has_controls(_tmp=None):
     assert 'grid-template-columns:58px minmax(0,1fr) auto' in html, "settings rows should be 3 columns"
     assert '.ctrl-actions .ctrl-btn{flex:1 1 auto' in html, "action buttons should fill the column"
     assert 'id="speakerSelect"' in html and 'id="speakerVolume"' in html
+    # Chat timestamps: fmtTime helper + time stored on assistant bubbles.
+    assert "function fmtTime(msg)" in html
+    assert "currentAssistant.dataset.time" in html
+    assert "parts = [fmtTime(msg)]" in html
 
 
 def test_system_telemetry_and_status(_tmp=None):
@@ -610,6 +614,49 @@ def test_system_telemetry_and_status(_tmp=None):
     assert bc.get_status() is None
     bc.configure_status(lambda: "transcribing")
     assert bc.get_status() == "transcribing"
+
+
+def test_broadcaster_chat_timestamps(_tmp=None):
+    import asyncio
+    import re
+    from app.web import Broadcaster
+
+    class FakeLoop:
+        def __init__(self):
+            self.calls = []
+
+        def call_soon_threadsafe(self, fn, q, msg):
+            self.calls.append((fn, q, msg))
+
+    loop = asyncio.new_event_loop()
+    try:
+        bc = Broadcaster()
+        bc.set_loop(loop)
+        q = asyncio.Queue(maxsize=10)
+        bc.register(q)
+        fake_loop = FakeLoop()
+        bc._loop = fake_loop
+        original = {"type": "transcript", "text": "привет"}
+        bc.send(original)
+        assert "ts" not in original and "time" not in original, original
+        fn, _q, sent = fake_loop.calls[-1]
+        assert fn is Broadcaster._enqueue_latest
+        assert isinstance(sent.get("ts"), float) and sent["ts"] > 0, sent
+        assert re.fullmatch(r"\d{2}:\d{2}:\d{2}", sent["time"]), sent
+        for mtype in ("token", "done"):
+            fake_loop.calls.clear()
+            bc.send({"type": mtype, "text": "x"})
+            sent2 = fake_loop.calls[-1][2]
+            assert isinstance(sent2.get("ts"), float) and re.fullmatch(r"\d{2}:\d{2}:\d{2}", sent2["time"]), sent2
+        fake_loop.calls.clear()
+        bc.send({"type": "frame", "image": "AAAA"})
+        assert "ts" not in fake_loop.calls[-1][2] and "time" not in fake_loop.calls[-1][2]
+        fake_loop.calls.clear()
+        bc.send({"type": "transcript", "text": "old", "ts": 123.0, "time": "01:02:03"})
+        sent3 = fake_loop.calls[-1][2]
+        assert sent3["ts"] == 123.0 and sent3["time"] == "01:02:03", sent3
+    finally:
+        loop.close()
 
 
 def test_helper_rejects_bad_verb(_tmp=None):
@@ -651,6 +698,7 @@ def main():
         ("persona_api_codes", test_persona_api_codes),
         ("ui_has_controls", test_ui_has_controls),
         ("system_telemetry_and_status", test_system_telemetry_and_status),
+        ("broadcaster_chat_timestamps", test_broadcaster_chat_timestamps),
         ("helper_rejects_bad_verb", test_helper_rejects_bad_verb),
     ]
     ok = True

@@ -821,3 +821,8 @@ Prompts/persona/few-shot/examples and templates live in JSON packs under `prompt
 - Live re-test (Qwen3.5-2B, real frame): «Что ты видишь?» 2.85 s (was 8.11 s), no [tools] calls, answer from image; combined «Который час и что видишь?» still pre-executes get_time. Note: in a multi-turn sim the model sometimes repeats the scene description after a tool result (history anchoring) — watch in real use.
 - Presence follow-up still uses legacy _query_vlm when the gate fires; gating keeps it rare (30 s idle + 30 s gap + changed signature). Live check pending: sit idle 30 s, then move significantly / new person enters; confirm observation is grounded. If disconnected commentary persists, route follow-up through history+tools later.
 
+
+## WebUI chat timestamps (Dec 30 2026)
+
+- `Broadcaster.send` stamps chat messages (`transcript`/`token`/`done`) with `ts` (epoch seconds) + `time` (local HH:MM:SS); other message types (frame/info/status) are unchanged and caller dicts are not mutated when a timestamp already exists. `static/index.html` renders the time in each bubble meta line: user bubbles show time + STT/duration, assistant bubbles store the first-token time (`dataset.time`) and show it first in the done meta (time · TTFT · VLM · tok). Presence greeting/follow-up token+done get timestamps automatically. Client falls back to msg.time → msg.ts → local clock.
+
