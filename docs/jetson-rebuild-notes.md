@@ -690,3 +690,10 @@ Quick reference (full copy: `C:\Users\schra\jetson\CONNECTION.md`):
 - Kernel OOM killed qwen35-2b llama-server (anon-rss 5.9 GB): after enabling prompt cache (removing `--cache-ram 0 --no-cache-prompt`), the cache grew to 2538 MiB / 28 prompts against the default 8192 MiB limit, on top of the ~3.3 GB model on an 8 GB unified-memory Jetson. systemd auto-restarted the service (`NRestarts=1`).
 - Fix: `--cache-ram 512` (MiB) on both `deploy/qwen35-2b.service` and `deploy/lfm3-vl-2b.service` — prompt cache stays enabled for prefix reuse but bounded to ~5 recent prompts instead of growing toward 8 GB.
 
+
+## New mic pair fingerprint (Dec 31 2026)
+
+- Replaced INMP441 with two soldered new MEMS mics (markings 763 G64 / CU21 6A55; likely SPH0645/MSM261-family, left-justified timing, no internal DC-blocking HP filter). Raw hw:APE,0 S32_LE fingerprint vs INMP441 baseline (saved in ~/mic_fingerprints/ on the Jetson): INMP441 steady = near-zero DC, rms ~509k LSB, tz mode 0 then 9/10/11. New mic #1 solo = all-positive DC-dominated signal (mean +7.47M, rms 7.58M, min +184k), tz mode 12 (~20-bit effective, low8 always zero), AC rms ~1.27M. Frame modes tested: left-j/right-j move the signal to ch1 with same DC character; dsp-a click: ch0 mean +4.26M AC ~0.49M. Production i2s kept (speech recognition works; AEC/band-pass removes DC).
+- Stereo pair (mic1 L/R=GND left, mic2 L/R=3.3V right, shared SCK/WS/SD, soldered): i2s captures ch0 mean +9.8M/tz12, ch1 mean -17.1M/tz8, low correlation; room/Jetson-fan noise near the mics accounts for much of the large AC in silence captures. left-j saturates near int32 limits on both channels — ruled out.
+- Live config: `MIC_DOWNMIX=avg` via drop-in `zz-mic-downmix-avg.conf` (replaces earlier zz-mic-downmix-left.conf for the noisy clone pair). Verified by voice: «Как меня слышно?» and «Голова, проверка стереомикрофонов.» transcribed correctly (stt_time 0.06-0.14 s), mic_health 32 chunks/s drops=0.
+
