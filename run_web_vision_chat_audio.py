@@ -526,6 +526,7 @@ def process_utterance(
     barge_in_event=None,
     leds=None,
     conversation=None,
+    text_input=None,
 ):
     """Run one utterance through STT -> VLM -> (translation) -> UI -> TTS.
 
@@ -591,7 +592,21 @@ def process_utterance(
             person_id = runtime_state.current_person_id
     try:
         duration = None
-        if ru_mode:
+        if text_input is not None:
+            # Typed WebUI chat test: skip STT/VAD entirely and enter the
+            # same VLM -> TTS -> history path as a transcribed utterance.
+            question = str(text_input).strip()
+            duration = 0.0
+            console.print(f'You (text): "{question}"')
+            audio_debug(f"text input text={question!r}")
+            broadcaster.send({
+                "type": "transcript",
+                "text": question,
+                "source": "text",
+                "stt_time": 0.0,
+                "duration": 0.0,
+            })
+        elif ru_mode:
             # Sandwich mode: Whisper's translate task turns Russian speech into
             # English (shown in the UI/log and sent to the English-only VLM).
             # direct_ru mode (VLM_DIRECT_RU=1): transcribe Russian speech to
@@ -701,7 +716,7 @@ def process_utterance(
             done_sent = True
             return ""
 
-        if os.getenv("AUDIO_DEBUG_DUMP_ALL", "0").strip().lower() in ("1", "true", "yes", "on"):
+        if text_input is None and os.getenv("AUDIO_DEBUG_DUMP_ALL", "0").strip().lower() in ("1", "true", "yes", "on"):
             _dump_debug_audio(audio, "utterance")
 
         # ── A2: voice enrollment for the face-identified visitor ──
@@ -1587,6 +1602,17 @@ def main():
             print(f"[filler] ready path={filler_path} sink={filler.sink or 'default'}", flush=True)
 
     broadcaster = Broadcaster()
+    text_q: queue.Queue = queue.Queue(maxsize=4)
+
+    def _submit_text_input(text: str):
+        try:
+            text_q.put_nowait(text)
+        except queue.Full:
+            return 409, {"ok": False, "error": "busy: a text turn is already queued"}
+        print(f"[text-input] queued: {text[:120]!r}", flush=True)
+        return 202, {"ok": True, "queued": True}
+
+    broadcaster.configure_text_input(_submit_text_input)
     broadcaster.configure_speakers(
         lambda: _speaker_state_for_ui(mic, tts),
         lambda sink_id: _select_speaker_for_ui(mic, sink_id),
@@ -1820,10 +1846,16 @@ def main():
     vad_thread.start()
     try:
         while (not stop_requested.is_set()) and (vad_thread.is_alive() or not segment_q.empty()):
+            text_input = None
+            segment_audio = None
             try:
-                segment = segment_q.get(timeout=0.2)
+                text_input = text_q.get_nowait()
             except queue.Empty:
-                continue
+                try:
+                    segment = segment_q.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                segment_audio = segment.audio
             # Each new utterance clears any stale barge-in flag.
             barge_in_event.clear()
             if state_machine.state == PipelineState.IDLE:
@@ -1835,7 +1867,7 @@ def main():
                 current_turn["turn"] = turn
             try:
                 process_utterance(
-                    segment.audio,
+                    segment_audio,
                     stt=stt,
                     llm=llm,
                     cam=cam,
@@ -1854,6 +1886,7 @@ def main():
                     barge_in_event=barge_in_event,
                     leds=leds,
                     conversation=conversation,
+                    text_input=text_input,
                 )
             except Exception as e:
                 print(f"Utterance processing error: {e}")

@@ -268,6 +268,7 @@ class Broadcaster:
         self._info_provider: Optional[Callable[[], dict]] = None
         self._vad_getter: Optional[Callable[[], str]] = None
         self._status_getter: Optional[Callable[[], str]] = None
+        self._text_submitter: Optional[Callable[[str], tuple]] = None
 
     def set_loop(self, loop: asyncio.AbstractEventLoop):
         self._loop = loop
@@ -324,6 +325,20 @@ class Broadcaster:
 
     def configure_status(self, getter: Callable[[], str]):
         self._status_getter = getter
+
+    def configure_text_input(self, submitter: Callable[[str], tuple]):
+        """Attach the text-chat queue submitter (see POST /api/chat/text)."""
+        self._text_submitter = submitter
+
+    def submit_text(self, text: str) -> tuple:
+        """Queue a typed chat turn; returns (http_status, payload)."""
+        if self._text_submitter is None:
+            return 501, {"ok": False, "error": "text input not configured"}
+        try:
+            status, payload = self._text_submitter(text)
+            return int(status), dict(payload)
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)}
 
     def get_status(self) -> Optional[str]:
         if not self._status_getter:
@@ -555,6 +570,27 @@ def create_app(broadcaster: Broadcaster, control: Optional[object] = None) -> Fa
 
     def _no_control():
         return _api_error(501, "control plane not configured")
+
+    @app.post("/api/chat/text")
+    async def api_chat_text(request: Request):
+        # Chat-testing text input: queues a typed turn into the same
+        # pipeline path as a transcribed utterance (no STT/VAD involved).
+        if not _auth_ok(request):
+            return _api_error(403, "invalid or missing control token")
+        try:
+            data = await _json_body(request)
+            text = data.get("text")
+            if not isinstance(text, str) or not text.strip():
+                return _api_error(400, "text required")
+            text = text.strip()
+            if len(text) > 1000:
+                return _api_error(400, "text too long (max 1000 chars)")
+            status, payload = await asyncio.to_thread(broadcaster.submit_text, text)
+            return JSONResponse(status_code=status, content=payload)
+        except ControlError as exc:
+            return _api_error(exc.status_code, exc.message, **exc.extra)
+        except Exception as exc:
+            return _api_error(500, str(exc))
 
     @app.get("/api/control/state")
     async def api_control_state():
