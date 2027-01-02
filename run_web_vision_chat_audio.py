@@ -70,7 +70,7 @@ from app.control import ControlPlane, detect_active_vlm_profile
 from app.memory import HOST_FEW_SHOT_RU, MemoryStore, SummaryWorker, _detect_recall_mode, few_shot_enabled
 from app.conversation import ConversationHistory
 from app.prompts import get_prompt_pack
-from app.tools import TOOLS, execute_tool, infer_forced_tool, is_meta_self_intent, is_sing_intent, is_vision_intent, run_tool_loop, tools_for_names
+from app.tools import TOOLS, execute_tool, infer_forced_tool, is_meta_self_intent, is_sing_intent, is_vision_intent, parse_volume_request, run_tool_loop, tools_for_names
 from app.runtime_settings import RuntimeSettings
 from app.pipeline import (
     PipelineState, PipelineStateMachine, TurnControl, SAMPLE_RATE, MicRecorder,
@@ -807,7 +807,12 @@ def process_utterance(
                     # Small VLMs (especially with an image attached) under-call
                     # tools; execute the allow-listed obvious tool deterministically,
                     # then let the model compose the final answer from the tool result.
-                    tool_args = {"query": question} if forced_tool == "recall_memory" else {}
+                    if forced_tool == "recall_memory":
+                        tool_args = {"query": question}
+                    elif forced_tool == "set_tts_volume":
+                        tool_args = {"volume": parse_volume_request(question)}
+                    else:
+                        tool_args = {}
                     tool_result = execute_tool(forced_tool, tool_args, memory=memory)
                     call_id = f"call_{forced_tool}_pre"
                     history_messages.append({
@@ -825,6 +830,11 @@ def process_utterance(
                         f"[tools] {forced_tool}({json.dumps(tool_args, ensure_ascii=False)}) -> {str(tool_result)[:160]!r}",
                         flush=True,
                     )
+                    if forced_tool in ("get_tts_volume", "set_tts_volume"):
+                        try:
+                            broadcaster.send(broadcaster.get_speaker_state())
+                        except Exception:
+                            pass
                     pre_tool_done = True
                 else:
                     pre_tool_done = False
@@ -927,7 +937,13 @@ def process_utterance(
                                 )
                             except Exception as exc:
                                 return {"terminal": True, "announcement": "Голова не смогла спеть.", "mood": None, "lyrics": "", "render_holder": {"error": str(exc)}, "render_thread": None, "render_error": str(exc), "history_text": "{}"}
-                        return execute_tool(tool_name, tool_args, memory=memory)
+                        _result = execute_tool(tool_name, tool_args, memory=memory)
+                        if tool_name in ("get_tts_volume", "set_tts_volume"):
+                            try:
+                                broadcaster.send(broadcaster.get_speaker_state())
+                            except Exception:
+                                pass
+                        return _result
 
                     # Keep the request shape constant (same tools array every turn)
                     # so the llama.cpp prompt prefix stays cache-stable. Vision
@@ -1160,7 +1176,7 @@ def process_utterance(
                             song_playing.set()
                         _song_proc = None
                         try:
-                            _cmd = ["paplay", "--volume=65535"]
+                            _cmd = ["paplay", "--volume=65536"]
                             _sink = getattr(tts, "sink", None) or os.getenv("TTS_SINK", "")
                             if _sink:
                                 _cmd.append(f"--device={_sink}")

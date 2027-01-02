@@ -259,7 +259,9 @@ class PiperTTS:
 
     def play_file(self, path: str, generation: Optional[int] = None,
                   cancel_event: Optional[threading.Event] = None) -> bool:
-        cmd = ["paplay"]
+        # 100% = full-scale TTS output: pin the stream volume so a remembered
+        # per-stream volume can never attenuate speech below the sink level.
+        cmd = ["paplay", "--volume=65536"]
         if self.sink:
             cmd.append(f"--device={self.sink}")
         cmd.append(path)

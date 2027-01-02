@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import time
 from datetime import datetime
 from typing import Any, Optional
@@ -69,6 +70,26 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_tts_volume",
+            "description": "Текущая громкость голоса (TTS) в процентах от 0 до 100. 100 — максимальная.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_tts_volume",
+            "description": "Установить громкость голоса (TTS) в процентах от 0 до 100, где 100 — максимальная громкость.",
+            "parameters": {
+                "type": "object",
+                "properties": {"volume": {"type": "integer", "description": "Громкость от 0 до 100"}},
+                "required": ["volume"],
+            },
+        },
+    },
 ]
 TOOL_NAMES = tuple(t["function"]["name"] for t in TOOLS)
 _TOOLS_BY_NAME = {t["function"]["name"]: t for t in TOOLS}
@@ -102,6 +123,12 @@ _TOOL_INTENT_HINTS = (
     )),
     ("sing_song", (
         "спой", "спеть", "напой", "споем", "поем", "песенку", "песню", "песня", "sing a song", "sing song",
+    )),
+    ("set_tts_volume", (
+        "сделай громче", "громче", "сделай тише", "тише", "убавь", "прибавь", "установи громкость", "поставь громкость", "на максимум", "turn it up", "turn it down", "set volume",
+    )),
+    ("get_tts_volume", (
+        "громкость", "какая громкость", "текущая громкость", "громкость сейчас", "сколько громкость", "громкость голоса какая", "current volume", "what volume",
     )),
 )
 
@@ -360,6 +387,82 @@ def recall_memory(query: str, memory=None, *, max_items: int = 5, now: Optional[
     return out[:1200]
 
 
+def _volume_sink_name() -> str:
+    """Physical output sink whose volume the WebUI slider controls (never the AEC virtual sink)."""
+    try:
+        out = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True, timeout=3).stdout.strip()
+    except Exception:
+        out = ""
+    if out and "echo-cancel" not in out:
+        return out
+    try:
+        listing = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=3).stdout
+        for line in listing.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].startswith("alsa_output."):
+                return parts[1]
+    except Exception:
+        pass
+    return out or "@DEFAULT_SINK@"
+
+
+def _get_volume_percent(sink=None) -> Optional[int]:
+    sink = sink or _volume_sink_name()
+    try:
+        from app.pipeline import get_pa_sink_volume
+
+        return get_pa_sink_volume(sink)
+    except Exception:
+        return None
+
+
+def get_tts_volume() -> str:
+    pct = _get_volume_percent()
+    if pct is None:
+        return "tool error (get_tts_volume): cannot read current volume"
+    return f"Громкость голоса: {pct}%."
+
+
+def set_tts_volume(volume) -> str:
+    if isinstance(volume, bool) or volume is None:
+        return "tool error (set_tts_volume): missing or invalid 'volume' (0-100)"
+    try:
+        value = int(round(float(volume)))
+    except (TypeError, ValueError):
+        return "tool error (set_tts_volume): missing or invalid 'volume' (0-100)"
+    value = max(0, min(100, value))  # 100 == full-scale TTS output through the sink
+    sink = _volume_sink_name()
+    try:
+        res = subprocess.run(["pactl", "set-sink-volume", sink, f"{value}%"], capture_output=True, text=True, timeout=5)
+    except Exception as exc:
+        return f"tool error (set_tts_volume): {exc}"
+    if res.returncode != 0:
+        return f"tool error (set_tts_volume): {(res.stderr or '').strip()[:160]}"
+    actual = _get_volume_percent(sink)
+    return f"Громкость голоса установлена на {actual if actual is not None else value}%."
+
+
+def parse_volume_request(text: str) -> Optional[int]:
+    """Extract an absolute/relative volume 0-100 from a free-form request (forced path)."""
+    low = (text or "").lower().replace("ё", "е")
+    if "максимал" in low or "полная громкость" in low or "на всю" in low:
+        return 100
+    if "выключ" in low or "без звука" in low or "минимум" in low:
+        return 0
+    if "половин" in low:
+        return 50
+    m = re.search(r"(\d{1,3})\s*(?:%|процент)", low)
+    if m:
+        return max(0, min(100, int(m.group(1))))
+    if "громче" in low or "прибав" in low or "увелич" in low:
+        cur = _get_volume_percent()
+        return max(0, min(100, cur + 10)) if cur is not None else None
+    if "тише" in low or "убав" in low or "уменьш" in low:
+        cur = _get_volume_percent()
+        return max(0, min(100, cur - 10)) if cur is not None else None
+    return None
+
+
 def execute_tool(name: str, arguments: Any = None, *, memory=None) -> str:
     """Whitelisted dispatcher. Returns a string result or verbatim error text."""
     tool = str(name or "").strip()
@@ -387,6 +490,10 @@ def execute_tool(name: str, arguments: Any = None, *, memory=None) -> str:
             return prepare_sing_terminal(args, transcript=str(args.get("transcript") or args.get("request") or ""))
         except Exception as exc:
             return f"tool error ({tool}): {exc}"
+    if tool == "get_tts_volume":
+        return get_tts_volume()
+    if tool == "set_tts_volume":
+        return set_tts_volume(args.get("volume"))
     try:
         if tool == "get_time":
             return get_time()
