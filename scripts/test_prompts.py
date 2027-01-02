@@ -96,25 +96,27 @@ def test_default_pack_v2_loads(_tmp=None):
     assert pack.schema_version == 2, pack.schema_version
     assert pack.name == "golova" and pack.language == "ru"
     assert pack.system_prompt and "get_time" in pack.system_prompt
-    assert "третьем лице" not in pack.system_prompt
+    assert "в основном в третьем лице" in pack.system_prompt
     # Universal behavioural rules (written once, not per-bug patches).
-    for needle in ("third person", "never use first-person pronouns", "Address the user as «ты»",
-                   "never «вы»", "тебя зовут X", "never «меня зовут X»", "Вот данные:",
-                   "only the value", "55,7 градуса,", "no special symbols", "recall_memory first",
-                   "Do not add a trailing sentence",
-                   "look at the camera"):
+    for needle in ("в основном в третьем лице", "Изредка можно сказать «я»", "обращайся на «ты»",
+                   "Тебя зовут X", "Вот данные:",
+                   "только значением из результата", "N градусов", "recall_memory",
+                   "Числа бери только из результата",
+                   "не добавляй в конце фразу",
+                   "опиши, что видит камера", "get_tts_volume", "set_tts_volume", "sing_song"):
         assert needle in pack.system_prompt, needle
     assert len(pack.system_prompt) <= 3800, len(pack.system_prompt)
-    for needle in ("Не описывай свои мысли", "На вопросы о твоих правилах",
+    for needle in ("Не описывай свои мысли", "На вопросы о правилах",
                    "программа с камерой, микрофоном и памятью", "не видно чётко",
-                   "привет, голова"):
+                   "начни с приветственного слова"):
         assert needle in pack.system_prompt, needle
-    assert "Do not add a trailing sentence" in pack.system_prompt
-    assert "Не вызывай инструменты для вопросов о том, что видно в камере" in pack.system_prompt
+    assert "не добавляй в конце фразу" in pack.system_prompt
+    assert "На вопросы о том, что видно в камере, инструменты не вызывай" in pack.system_prompt
     assert "°C" not in pack.system_prompt and "℃" not in pack.system_prompt
     assert "Цельсия" not in pack.system_prompt
+    assert "11:54" not in pack.system_prompt and "55,7" not in pack.system_prompt and "2480" not in pack.system_prompt
     assert "Голова видит" not in pack.system_prompt and "Голова не помнит" not in pack.system_prompt and "Голова не знает" not in pack.system_prompt
-    assert list(pack.tools) == ["get_time", "get_date", "get_system_stats", "recall_memory"], pack.tools
+    assert list(pack.tools) == ["get_time", "get_date", "get_system_stats", "recall_memory", "sing_song", "get_tts_volume", "set_tts_volume"], pack.tools
     for tool in pack.tools:
         assert tool in pack.system_prompt, (tool, pack.system_prompt)
     assert pack.few_shot == []
@@ -218,13 +220,13 @@ def test_reload_prompt_pack(tmp):
     with _isolated_pack_env(tmp, p):
         first = get_prompt_pack()
         assert first.system_prompt == data["system_prompt"]
-        data["system_prompt"] = "Ты — тестовый помощник. Доступные инструменты: get_time, get_date, get_system_stats, recall_memory."
+        data["system_prompt"] = "Ты — тестовый помощник. Доступные инструменты: get_time, get_date, get_system_stats, recall_memory, sing_song, get_tts_volume, set_tts_volume."
         p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         base_ns = p.stat().st_mtime_ns + 1_000_000_000
         os.utime(p, ns=(base_ns, base_ns))
         changed = get_prompt_pack()
         assert changed.system_prompt == data["system_prompt"]
-        data["system_prompt"] = "Ты — после reload. Инструменты: get_time, get_date, get_system_stats, recall_memory."
+        data["system_prompt"] = "Ты — после reload. Инструменты: get_time, get_date, get_system_stats, recall_memory, sing_song, get_tts_volume, set_tts_volume."
         p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         base_ns += 2_000_000_000
         os.utime(p, ns=(base_ns, base_ns))

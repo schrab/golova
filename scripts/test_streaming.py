@@ -143,18 +143,18 @@ def test_sanitize_assistant_text():
     assert sanitize_assistant_text("  Обычный ответ.  ") == "Обычный ответ."
     # Only first-person enforcement is rewritten (no preamble/tail stripping):
     assert sanitize_assistant_text("Сейчас 12:35. Голова не помнит.") == "Сейчас 12:35. Голова не помнит."
-    assert sanitize_assistant_text("Я вижу стол") == "Голова видит стол"
-    assert sanitize_assistant_text("я нахожусь здесь, я описываю кадр") == "Голова находится здесь, Голова описывает кадр"
-    assert sanitize_assistant_text("я не могу показать") == "Голова не может показать"
-    assert sanitize_assistant_text("я понимаю тебя") == "Голова понимает тебя"
-    assert sanitize_assistant_text("я не имею памяти") == "Голова не имеет памяти"
-    assert sanitize_assistant_text("я не описываю свои мысли") == "Голова не описывает свои мысли"
-    assert sanitize_assistant_text("В моей памяти сейчас 43 персон.") == "в памяти Головы сейчас 43 персон."
-    assert sanitize_assistant_text("Меня зовут Голова") == "Голову зовут Голова"
+    assert sanitize_assistant_text("Я вижу стол") == "Я вижу стол"
+    assert sanitize_assistant_text("я нахожусь здесь, я описываю кадр") == "я нахожусь здесь, я описываю кадр"
+    assert sanitize_assistant_text("я не могу показать") == "я не могу показать"
+    assert sanitize_assistant_text("я понимаю тебя") == "я понимаю тебя"
+    assert sanitize_assistant_text("я не имею памяти") == "я не имею памяти"
+    assert sanitize_assistant_text("я не описываю свои мысли") == "я не описываю свои мысли"
+    assert sanitize_assistant_text("В моей памяти сейчас 43 персон.") == "В моей памяти сейчас 43 персон."
+    assert sanitize_assistant_text("Меня зовут Голова") == "Меня зовут Голова"
     assert "нет данных" not in sanitize_assistant_text("После вызова инструмента, в котором нет данных, опишу кадр.")
-    assert sanitize_assistant_text("Я не знаю, как тебя зовут.") == "Голова не знает, как тебя зовут."
-    assert sanitize_assistant_text("Я не помню твоё имя") == "Голова не помнит твоё имя"
-    assert sanitize_assistant_text("Я помню, что тебя зовут Александр") == "Голова помнит, что тебя зовут Александр"
+    assert sanitize_assistant_text("Я не знаю, как тебя зовут.") == "Я не знаю, как тебя зовут."
+    assert sanitize_assistant_text("Я не помню твоё имя") == "Я не помню твоё имя"
+    assert sanitize_assistant_text("Я помню, что тебя зовут Александр") == "Я помню, что тебя зовут Александр"
     assert sanitize_assistant_text("Вот данные: 12:09") == "Вот данные: 12:09"
     # Think-tag leaks stripped; duplicated sentences collapsed.
     assert sanitize_assistant_text("Ответ.</think> Ещё.") == "Ответ. Ещё."
@@ -170,17 +170,17 @@ def test_sanitize_assistant_text():
     # Expanded leak phrases stripped as whole sentences; honest rules untouched.
     assert sanitize_assistant_text("В памяти нет информации о правилах. Вот правила: третье лицо.") == "Вот правила: третье лицо."
     assert sanitize_assistant_text("информация в памяти отсутствует. Ок.") == "Ок."
-    assert sanitize_assistant_text("Мои правила: обращаться на ты.") == "Головы правила: обращаться на ты."
+    assert sanitize_assistant_text("Мои правила: обращаться на ты.") == "Мои правила: обращаться на ты."
     # First-person case forms (P1):
-    assert sanitize_assistant_text("у меня системный промпт") == "у Головы системный промпт"
-    assert sanitize_assistant_text("У меня есть вопрос") == "У Головы есть вопрос"
-    assert sanitize_assistant_text("сколько у него персонажей") == "сколько у Головы персонажей"
-    assert sanitize_assistant_text("меня зовут Александр") == "Тебя зовут Александр"
-    assert sanitize_assistant_text("мой ответ") == "Головы ответ"
+    assert sanitize_assistant_text("у меня системный промпт") == "у меня системный промпт"
+    assert sanitize_assistant_text("У меня есть вопрос") == "У меня есть вопрос"
+    assert sanitize_assistant_text("сколько у него персонажей") == "сколько у него персонажей"
+    assert sanitize_assistant_text("меня зовут Александр") == "меня зовут Александр"
+    assert sanitize_assistant_text("мой ответ") == "мой ответ"
     # Leak filter: status/reasoning sentences stripped, honest answers untouched.
     assert sanitize_assistant_text("В памяти нет данных о промпте. Вот правила: третье лицо.") == "Вот правила: третье лицо."
     assert sanitize_assistant_text("Пользователь спросил про время. Сейчас 12:00.") == "Сейчас 12:00."
-    assert sanitize_assistant_text("Мои правила: обращаться на ты.") == "Головы правила: обращаться на ты."
+    assert sanitize_assistant_text("Мои правила: обращаться на ты.") == "Мои правила: обращаться на ты."
 
 
 def test_process_utterance_streaming_ru():

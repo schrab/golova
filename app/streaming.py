@@ -72,38 +72,16 @@ _SELF_VERB_MAP = {
 
 
 def sanitize_assistant_text(text: str) -> str:
-    """First-person enforcement + degree symbol spelling for TTS.
+    """Sanitize TTS text: leaks/degree/identity/gender only (no first-person rewrite).
 
-    Only grammatical rewrites (the model doesn't reliably keep third person
-    itself): «Я не знаю/не помню» and «Я вижу/знаю/...» → third person, any
-    remaining standalone «я» → «Голова». No preamble/tail/lead stripping.
-    Degree symbol is spelled градуса/градусов for Piper TTS.
+    First person is allowed occasionally (prompt policy); do not rewrite
+    я/меня/мне/мой or verb forms back to third person here. Kept fixes:
+    identity inversion (Голову зовут X), gender verbs, вы->ты, <think>/leak
+    stripping, sentence dedupe, degree symbol spelled for TTS.
     """
     out = (text or "").strip()
-    out = re.sub(r"\b[Яя] не знаю\b", "Голова не знает", out)
-    out = re.sub(r"\b[Яя] не помню\b", "Голова не помнит", out)
-    out = re.sub(r"\b[Яя] не могу\b", "Голова не может", out)
-    out = re.sub(r"\b[Яя] не вижу\b", "Голова не видит", out)
-    out = re.sub(r"\b[Яя] не имею\b", "Голова не имеет", out)
-    out = re.sub(
-        r"\b[Яя] не (вижу|знаю|помню|держу|показываю|смотрю|думаю|нахожусь|описываю|говорю|отвечаю|отвечу|могу|использую|храню|наблюдаю|понимаю|имею|хочу)\b",
-        lambda m: "Голова не " + _SELF_VERB_MAP.get(m.group(1).lower(), m.group(1)),
-        out,
-    )
-    out = _SELF_VERB_RE.sub(lambda m: "Голова " + _SELF_VERB_MAP.get(m.group(1).lower(), m.group(1)), out)
-    out = re.sub(r"\b[Яя]\b", "Голова", out)
-    # Multiword first: в моей памяти -> в памяти Головы (before single-word моей).
-    out = re.sub(r"\bв моей памяти\b", "в памяти Головы", out, flags=re.IGNORECASE)
-    # First-person case forms -> third person (у меня -> у Головы, меня -> Голову, ...).
-    def _u_golovy(m):
-        return "У Головы" if m.group(0)[:1].isupper() else "у Головы"
-
-    out = re.sub(r"\bу меня\b", _u_golovy, out, flags=re.IGNORECASE)
-    out = re.sub(r"\bу него\b", _u_golovy, out, flags=re.IGNORECASE)
-    out = re.sub(r"\bменя\b", "Голову", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bмне\b", "Голове", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bмной\b", "Головой", out, flags=re.IGNORECASE)
-    out = re.sub(r"\b(?:мой|моя|моё|мое|мои|моей|моему|моём|моем)\b", "Головы", out, flags=re.IGNORECASE)
+    # No first-person -> third-person rewrites anymore (prompt allows occasional
+    # natural «я»); only identity/gender/leak/degree fixes below remain.
     # Identity/gender fallbacks (most frequent slips):
     out = _IDENTITY_INVERSION_RE.sub("Тебя зовут", out)
     out = _GENDER_VERB_RE.sub(
