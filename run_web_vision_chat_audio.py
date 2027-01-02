@@ -764,6 +764,7 @@ def process_utterance(
         meta_intent = False
         sing_intent = False
         pre_tool_done = False
+        direct_answer = None
         pack = get_prompt_pack()
         if (
             conversation_obj is not None
@@ -835,6 +836,10 @@ def process_utterance(
                             broadcaster.send(broadcaster.get_speaker_state())
                         except Exception:
                             pass
+                        # Volume replies are exact: speak the tool result verbatim
+                        # ("громкость N") instead of an LLM paraphrase. Set below.
+                        if not str(tool_result).startswith("tool error"):
+                            direct_answer = str(tool_result).strip()
                     pre_tool_done = True
                 else:
                     pre_tool_done = False
@@ -952,12 +957,16 @@ def process_utterance(
                     # system prompt in context, no recall/status leak possible).
                     loop_tools = [] if (meta_intent and not pre_tool_done) else tool_defs
                     loop_forced = None if pre_tool_done else forced_tool
-                    for kind, payload in _iter_tool_loop_cancellable(
+                    if direct_answer:
+                        full = direct_answer
+                        if pipeline is not None:
+                            pipeline.feed(direct_answer)
+                    for kind, payload in ([] if direct_answer else _iter_tool_loop_cancellable(
                         llm, history_messages, loop_tools, _execute_tool_call, cancel_ev,
                         on_thread=(tc.track_thread if tc is not None else None),
                         max_tool_rounds=tool_max_rounds,
                         forced_tool=loop_forced,
-                    ):
+                    )):
                         if _cancelled():
                             break
                         if kind == "content":

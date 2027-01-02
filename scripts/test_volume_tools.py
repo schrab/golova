@@ -34,9 +34,9 @@ def fake_run(cmd, **kw):
 def main():
     with patch.object(tools.subprocess, "run", fake_run):
         out = tools.get_tts_volume()
-        assert "90%" in out, out
+        assert out == "громкость 90", out
         out = tools.set_tts_volume(100)
-        assert "100%" in out and STATE["pct"] == 100, (out, STATE)
+        assert out == "громкость 100" and STATE["pct"] == 100, (out, STATE)
         assert ["pactl", "set-sink-volume", STATE["sink"], "100%"] in STATE["calls"], STATE["calls"]
         out = tools.set_tts_volume(150)
         assert STATE["pct"] == 100, STATE  # clamped to 100 == full output
@@ -49,9 +49,9 @@ def main():
         assert tools.parse_volume_request("сделай тише") == 70
         STATE["pct"] = 90
         via_exec = tools.execute_tool("get_tts_volume", {})
-        assert "90%" in via_exec, via_exec
+        assert via_exec == "громкость 90", via_exec
         via_exec = tools.execute_tool("set_tts_volume", {"volume": 50})
-        assert "50%" in via_exec and STATE["pct"] == 50, (via_exec, STATE)
+        assert via_exec == "громкость 50" and STATE["pct"] == 50, (via_exec, STATE)
     assert tools.infer_forced_tool("какая сейчас громкость") == "get_tts_volume"
     assert tools.infer_forced_tool("сделай громче") == "set_tts_volume"
     print("ALL_VOLUME_TOOL_TESTS_OK")

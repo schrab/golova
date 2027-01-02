@@ -420,7 +420,7 @@ def get_tts_volume() -> str:
     pct = _get_volume_percent()
     if pct is None:
         return "tool error (get_tts_volume): cannot read current volume"
-    return f"Громкость голоса: {pct}%."
+    return f"громкость {pct}"
 
 
 def set_tts_volume(volume) -> str:
@@ -439,7 +439,7 @@ def set_tts_volume(volume) -> str:
     if res.returncode != 0:
         return f"tool error (set_tts_volume): {(res.stderr or '').strip()[:160]}"
     actual = _get_volume_percent(sink)
-    return f"Громкость голоса установлена на {actual if actual is not None else value}%."
+    return f"громкость {actual if actual is not None else value}"
 
 
 def parse_volume_request(text: str) -> Optional[int]:
