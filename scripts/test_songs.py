@@ -15,6 +15,8 @@ from app.songs import (  # noqa: E402
     build_template_song,
     cleanup_render,
     count_ru_vowels,
+    extract_theme,
+    sanitize_theme,
     generate_notes,
     load_song_templates,
     prepare_sing_terminal,
@@ -44,6 +46,7 @@ def test_templates_load():
         for vi, verse in enumerate(t.verses):
             sounding = sum(1 for m, _d in verse.notes if m > 0)
             assert sounding == count_ru_vowels(verse.lyrics), (t.id, vi, sounding, verse.lyrics)
+            assert chr(10) in verse.lyrics and verse.lyrics.count(chr(10)) == sum(1 for m, _d in verse.notes if m == 0), (t.id, vi)
         assert t.lyrics_fallback == t.verses[0].lyrics
         assert t.notes_fallback == t.verses[0].notes
     print("ok test_templates_load")
@@ -100,12 +103,12 @@ def test_verses_concat():
     assert len(notes1) == len(sad.verses[0].notes)
     lyrics2, notes2, used2 = build_template_song(sad, 2)
     assert used2 == 2 and "\n\n" in lyrics2
-    rests2 = [i for i, n in enumerate(notes2) if n[0] == 0]
-    assert rests2 == [len(sad.verses[0].notes)], rests2
+    verse_rests2 = [n for n in notes2 if n[0] == 0 and float(n[1]) == 2.0]
+    assert len(verse_rests2) == 1, notes2
     assert notes2[-1][1] == 2.0
     _lyrics3, notes3, used3 = build_template_song(sad, 3)
     assert used3 == 3
-    assert len([n for n in notes3 if n[0] == 0]) == 2
+    assert len([n for n in notes3 if n[0] == 0 and float(n[1]) == 2.0]) == 2
     assert notes3[-1][1] == 2.0
     print("ok test_verses_concat")
 
@@ -113,7 +116,8 @@ def test_verses_concat():
 def test_announcement_by_verses():
     cases = [(1, "грустную песню", None), (2, "из двух куплетов", "куплетов"), (3, "из трёх куплетов", "куплетов")]
     for verses, needle, absent in cases:
-        term = prepare_sing_terminal({"mood": "sad", "verses": verses}, transcript="")
+        _tr = "спой песню" if verses == 1 else ("спой песню из двух куплетов" if verses == 2 else "спой песню из трёх куплетов")
+        term = prepare_sing_terminal({"mood": "sad", "verses": verses}, transcript=_tr)
         ann = term["announcement"]
         assert needle in ann, (verses, ann)
         if verses == 1:
@@ -194,6 +198,121 @@ def test_tool_description_updated():
     print("ok test_tool_description_updated")
 
 
+def test_custom_lyrics_multiline():
+    from app.songs import clean_lyrics, generate_notes, load_song_templates
+
+    raw = "Мой кот сидит на крыше," + chr(10) + "мурлычет тихо у окна."
+    cleaned = clean_lyrics(raw)
+    assert chr(10) in cleaned, cleaned
+    sad = [t for t in load_song_templates() if t.mood == "sad"][0]
+    notes = generate_notes(cleaned, sad)
+    rests = [n for n in notes if n[0] == 0]
+    assert len(rests) == 1 and float(rests[0][1]) == 0.5, notes
+    sounding = sum(1 for m, _d in notes if m > 0)
+    assert sounding == count_ru_vowels(cleaned), (sounding, cleaned)
+    assert notes[-1][1] == 2.0
+    term = prepare_sing_terminal({"lyrics": "Кошка сидит на диване," + chr(10) + "Мурчит и поют песенка." + chr(10) + "Язык бормочет в тишине," + chr(10) + "Все за ней следят вниманья.", "mood": "happy"}, transcript="сочини песню про кота")
+    assert count_ru_vowels(term["lyrics"]) > 24, term["lyrics"]
+    assert chr(10) in term["lyrics"] and term["verses"] == 1, term
+    cleanup_render(term.get("render_holder"))
+    print("ok test_custom_lyrics_multiline")
+
+
+def test_tool_description_mentions_newlines():
+    sing = [t for t in TOOLS if t["function"]["name"] == "sing_song"][0]["function"]
+    assert "каждая строка с новой строки" in sing["description"], sing["description"]
+    print("ok test_tool_description_mentions_newlines")
+
+
+def test_greeting_prompts_aligned():
+    src = (Path(__file__).resolve().parent.parent / "app" / "presence.py").read_text(encoding="utf-8")
+    assert "одежду, аксессуар" not in src
+    assert "Ты уже встречал этого собеседника" in src
+    assert "Имя не называй совсем" in src
+    assert "вопрос о нём" not in src.split("GREETING_VARIANTS_RU")[1].split("]")[0]
+    print("ok test_greeting_prompts_aligned")
+
+
+def test_extract_theme_pro():
+    from app.songs import extract_theme, sanitize_theme
+
+    assert extract_theme("спой весёлую песню про кота") == "кота", extract_theme("спой весёлую песню про кота")
+    assert extract_theme("спой песню") == ""
+    assert extract_theme("спой песню из трёх куплетов") == ""
+    assert sanitize_theme("веселая песня") == ""
+    assert sanitize_theme("кот", "спой песню про кота") == "кота"
+    print("ok test_extract_theme_pro")
+
+
+class _FakeLLM:
+    def __init__(self, reply):
+        self.reply = reply
+        self.calls = []
+
+    def generate_stream_messages(self, messages, tools=None):
+        self.calls.append((messages, tools))
+        yield self.reply, {}
+
+
+def test_compose_theme_calls_llm():
+    fake = _FakeLLM("Кот сидит на крыше," + chr(10) + "мурлычет тихо у окна.")
+    term = prepare_sing_terminal({"theme": "кота", "mood": "happy"}, transcript="спой песню про кота", llm=fake)
+    assert fake.calls, "compose llm not called"
+    assert "кота" in str(fake.calls[0][0]), fake.calls
+    assert "кот" in term["lyrics"].lower(), term
+    assert chr(10) in term["lyrics"], term
+    cleanup_render(term.get("render_holder"))
+    print("ok test_compose_theme_calls_llm")
+
+
+def test_compose_returns_none_on_empty():
+    fake = _FakeLLM("")
+    term = prepare_sing_terminal({"theme": "кота", "mood": "happy"}, transcript="сочини песню про кота", llm=fake)
+    assert term["announcement"] == "Голова не смогла сочинить песню.", term
+    assert term.get("render_error"), term
+    print("ok test_compose_returns_none_on_empty")
+
+
+def test_verses_default_one():
+    term = prepare_sing_terminal({"mood": "sad", "verses": 2}, transcript="спой песню")
+    assert term["verses"] == 1, term
+    cleanup_render(term.get("render_holder"))
+    print("ok test_verses_default_one")
+
+
+def test_verses_explicit_three():
+    term = prepare_sing_terminal({"mood": "sad"}, transcript="спой песню из трёх куплетов")
+    assert term["verses"] == 3, term
+    cleanup_render(term.get("render_holder"))
+    print("ok test_verses_explicit_three")
+
+
+def test_compose_no_theme_picks_default():
+    fake = _FakeLLM("Утро встаёт над городом," + chr(10) + "светит солнце высоко.")
+    term = prepare_sing_terminal({"mood": "happy"}, transcript="сочини песню", llm=fake)
+    assert fake.calls and "утро" in str(fake.calls[0][0]), fake.calls
+    assert term["lyrics"], term
+    cleanup_render(term.get("render_holder"))
+    print("ok test_compose_no_theme_picks_default")
+
+
+def test_announcement_no_mood_as_theme():
+    term = prepare_sing_terminal({"mood": "happy"}, transcript="спой песню", llm=_FakeLLM("x"))
+    assert "про веселая" not in term["announcement"] and "про весёлую" not in term["announcement"], term["announcement"]
+    cleanup_render(term.get("render_holder"))
+    print("ok test_announcement_no_mood_as_theme")
+
+
+def test_template_still_works():
+    fake = _FakeLLM("не должен вызываться")
+    term = prepare_sing_terminal({"mood": "sad"}, transcript="спой песню", llm=fake)
+    assert not fake.calls, fake.calls
+    sad = [t for t in load_song_templates() if t.mood == "sad"][0]
+    assert term["lyrics"] == sad.verses[0].lyrics, term["lyrics"][:80]
+    cleanup_render(term.get("render_holder"))
+    print("ok test_template_still_works")
+
+
 def test_normalize_peak():
     import tempfile
     import wave as _wave
@@ -228,5 +347,16 @@ if __name__ == "__main__":
     test_forced_sing_intent()
     test_render_longer_timeout()
     test_tool_description_updated()
+    test_custom_lyrics_multiline()
+    test_tool_description_mentions_newlines()
+    test_greeting_prompts_aligned()
+    test_extract_theme_pro()
+    test_compose_theme_calls_llm()
+    test_compose_returns_none_on_empty()
+    test_verses_default_one()
+    test_verses_explicit_three()
+    test_compose_no_theme_picks_default()
+    test_announcement_no_mood_as_theme()
+    test_template_still_works()
     test_normalize_peak()
     print("ALL_SONG_TESTS_OK")

@@ -97,9 +97,12 @@ def test_default_pack_v2_loads(_tmp=None):
     assert pack.name == "golova" and pack.language == "ru"
     assert pack.system_prompt and "get_time" in pack.system_prompt
     assert "в основном в третьем лице" in pack.system_prompt
+    assert "«Тебя зовут X»" not in pack.system_prompt and "«Твоё имя X»" not in pack.system_prompt
+    assert "подставляй настоящее имя" in pack.system_prompt
+    assert "один раз назови имя" in pack.system_prompt and "Не описывай собеседника в третьем лице" in pack.system_prompt
     # Universal behavioural rules (written once, not per-bug patches).
     for needle in ("в основном в третьем лице", "Изредка можно сказать «я»", "обращайся на «ты»",
-                   "Тебя зовут X", "Вот данные:",
+                   "Тебя зовут <имя>", "Вот данные:",
                    "только значением из результата", "N градусов", "recall_memory",
                    "Числа бери только из результата",
                    "не добавляй в конце фразу",

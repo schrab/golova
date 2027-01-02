@@ -27,7 +27,7 @@ _THEME_STOPWORDS = {
     "песенку", "песенка", "песню", "песня", "песни", "песен", "поем", "пой",
     "пожалуйста", "давай", "ну", "голова", "грустную", "грустная", "грустный",
     "веселую", "веселая", "веселый", "странную", "странная", "странный",
-    "про", "о", "об", "для", "мне", "нам", "себе", "только", "немножко", "чуть-чуть",
+    "про", "о", "об", "для", "мне", "нам", "себе", "только", "немножко", "чуть-чуть", "из", "двух", "трех", "куплет", "куплеты", "куплетов", "сочини", "сочинить", "придумай", "придумать", "напиши", "написать",
 }
 
 
@@ -134,6 +134,10 @@ def load_song_templates(path=None) -> list:
             vowels = count_ru_vowels(verse.lyrics)
             if vowels != sounding:
                 raise ValueError(f"template {tpl.id} verse {vi + 1}: lyrics has {vowels} vowels but {sounding} sounding notes")
+            if data.get("schema_version") == 2:
+                rests = [n for n in verse.notes if n[0] == 0]
+                if chr(10) not in verse.lyrics or verse.lyrics.count(chr(10)) != len(rests):
+                    raise ValueError(f"template {tpl.id} verse {vi + 1}: lyric line breaks must match rest notes")
         for kw in tpl.keywords:
             key = kw.lower().replace("ё", "е")
             if key in seen_keywords:
@@ -160,16 +164,19 @@ def select_template(request: str, mood: Optional[str], templates) -> SongTemplat
 def clean_lyrics(text: str) -> str:
     table = {ord(c): None for c in "*_`#>"}
     cleaned = (text or "").translate(table)
-    return " ".join(cleaned.split()).strip().strip("«»\"'")
+    lines = []
+    for line in cleaned.splitlines():
+        collapsed = " ".join(line.split())
+        if collapsed:
+            lines.append(collapsed)
+    return chr(10).join(lines).strip().strip(chr(171)+chr(187)+chr(34)+chr(39))
 
-
-def generate_notes(lyrics: str, tpl: SongTemplate) -> list:
+def _generate_line_notes(lyrics: str, tpl: SongTemplate, prev=None):
     n = count_ru_vowels(lyrics)
     if n <= 0:
-        return []
+        return [], prev
     progression = list(tpl.chord_progression) or [next(iter(tpl.chord_tones), "C")]
     notes: list = []
-    prev = None
     seq = [0]
     for i in range(n):
         chord = progression[(i // 4) % len(progression)]
@@ -183,17 +190,92 @@ def generate_notes(lyrics: str, tpl: SongTemplate) -> list:
             else:
                 seq = [base, min(base + 1, len(tones) - 1), min(base + 2, len(tones) - 1), min(base + 1, len(tones) - 1)]
         midi = int(tones[seq[i % 4]])
-        notes.append([midi, 2.0 if i == n - 1 else 1.0])
+        notes.append([midi, 1.0])
         prev = midi
+    return notes, prev
+
+
+def generate_notes(lyrics: str, tpl: SongTemplate) -> list:
+    """Notes for possibly multi-line lyrics: [0, 0.5] rest between lines, final note 2.0."""
+    lines = [ln for ln in (lyrics or "").splitlines() if count_ru_vowels(ln) > 0]
+    if not lines:
+        lines = [lyrics or ""]
+    notes: list = []
+    prev = None
+    for li, line in enumerate(lines):
+        line_notes, prev = _generate_line_notes(line, tpl, prev)
+        notes.extend(line_notes)
+        if li < len(lines) - 1:
+            notes.append([0, 0.5])
+    if notes:
+        notes[-1][1] = 2.0
     return notes
 
+_MOOD_DEFAULT_THEMES = {"sad": "дорога", "happy": "утро", "weird": "сон"}
+_MOOD_LABEL_WORDS = {"веселая", "грустная", "странная", "песня", "песню", "песенка", "песни", "куплет", "куплеты", "куплетов", "из", "двух", "трех"}
 
-def extract_theme(transcript: str) -> str:
-    punct = string.punctuation + "«»—–…"
-    table = {ord(c): " " for c in punct}
-    cleaned = (transcript or "").translate(table).lower().replace("ё", "е")
+
+def _mood_words_only(text: str) -> bool:
+    words = [w.strip(".,!?") for w in (text or "").lower().replace("ё", "е").split()]
+    words = [w for w in words if w]
+    return bool(words) and all(w in _MOOD_LABEL_WORDS for w in words)
+
+
+def _pro_phrases(text: str) -> list:
+    raw = text or ""
+    low = raw.lower()
+    out = []
+    i = 0
+    while True:
+        j = low.find("про ", i)
+        if j < 0:
+            break
+        if j > 0 and (low[j - 1].isalnum() or low[j - 1] == "_"):
+            i = j + 4
+            continue
+        start = j + 4
+        end = len(raw)
+        for k in range(start, len(raw)):
+            if raw[k] in ".!?\n":
+                end = k
+                break
+        phrase = raw[start:end].strip(" .!,")
+        if phrase:
+            out.append(phrase)
+        i = end + 1
+    return out
+
+
+def extract_theme(text: str) -> str:
+    phrases = _pro_phrases(text or "")
+    if phrases:
+        phrase = phrases[-1]
+        words = phrase.split()
+        while words and words[-1].lower().strip(".,!?") in ("пожалуйста", "песню", "песня", "песенку"):
+            words.pop()
+        phrase = " ".join(words).strip(" .!,")
+        if not phrase or _mood_words_only(phrase):
+            return ""
+        return phrase
+    cleaned = (text or "").translate({ord(c): " " for c in string.punctuation + "«»—–…"})
+    cleaned = cleaned.lower().replace("ё", "е")
     words = [w for w in cleaned.split() if w not in _THEME_STOPWORDS]
     return " ".join(words[:4]).strip()
+
+
+def sanitize_theme(theme: str, transcript: str = "") -> str:
+    t = (theme or "").strip().strip("«»\"'")
+    if _mood_words_only(t):
+        t = ""
+    extracted = extract_theme(transcript or "")
+    if extracted:
+        if not t:
+            return extracted
+        tw = t.split()
+        if len(tw) == 1:
+            # bare nominative from the model -> prefer transcript accusative (кот -> кота)
+            return extracted
+    return t
 
 
 def chimera_bin() -> str:
@@ -282,7 +364,9 @@ def start_render(lyrics: str, notes, *, bpm: float, voice: str, timeout: float =
         )
         holder["proc"] = proc
         out, err = proc.communicate(timeout=timeout)
-        return proc.returncode, (out or "") + (err or "")
+        _o = (out or "") + (err or "")
+        print(f"[chimera] rc={proc.returncode} tail={_o[-300:]!r}", flush=True)
+        return proc.returncode, _o
 
     def _run():
         if on_start is not None:
@@ -308,6 +392,7 @@ def start_render(lyrics: str, notes, *, bpm: float, voice: str, timeout: float =
             _normalize_wav_peak(wav)  # maximum volume: full-scale peak
             holder["wav_path"] = str(wav)
             holder["duration_secs"] = wav_duration(wav)
+            print(f"[chimera] wav={wav} duration={holder['duration_secs']:.1f}s", flush=True)
         except subprocess.TimeoutExpired:
             proc = holder.get("proc")
             if proc is not None:
@@ -370,13 +455,17 @@ def build_template_song(tpl: SongTemplate, verses_req) -> tuple:
     return lyrics, notes, len(selected)
 
 
-def _detect_verses(text: str) -> int:
+def _detect_verses_explicit(text: str):
     low = (text or "").lower().replace("ё", "е")
     if any(p in low for p in ("из трех куплет", "из 3 куплет", "длинную песн", "длинная песн", "песню подлиннее")):
         return 3
     if "из двух куплет" in low or "из 2 куплет" in low:
         return 2
-    return 1
+    return None
+
+
+def _detect_verses(text: str) -> int:
+    return _detect_verses_explicit(text) or 1
 
 
 def _render_timeout(verses: int, env_val=None) -> float:
@@ -389,32 +478,137 @@ def _render_timeout(verses: int, env_val=None) -> float:
     return float(30 + 25 * max(1, int(verses)))
 
 
-def prepare_sing_terminal(args: dict, transcript: str = "", on_render_start=None, on_render_done=None) -> dict:
-    """Select template/lyrics, start the Chimera render in background, return terminal dict."""
+def _is_compose_request(text: str) -> bool:
+    low = (text or "").lower().replace("ё", "е")
+    if any(w in low for w in ("сочини", "придумай", "напиши")):
+        return True
+    for phrase in _pro_phrases(text or ""):
+        first = phrase.split()[0].lower().strip(".,!?") if phrase.split() else ""
+        if first and first not in ("то", "это", "что", "него", "неё", "них"):
+            return True
+    return False
+
+
+def _parse_composed(text: str, verses_req) -> list:
+    lines = []
+    for raw_line in (text or "").splitlines():
+        ln = raw_line.strip().strip("*_`#>")
+        if not ln:
+            lines.append("")
+            continue
+        low = ln.lower()
+        core = low.strip("0123456789 :.-")
+        if core in ("куплет", "припев", "verse", "chorus"):
+            continue
+        if low.startswith(("вот песня", "вот текст", "конечно", "вот сочинение")):
+            continue
+        lines.append(ln.strip("«»\"')"))
+    joined = chr(10).join(lines).strip().strip("«»\"')")
+    blocks = [b.strip() for b in joined.split(chr(10) * 2) if b.strip()]
+    if not blocks and joined:
+        blocks = [joined]
+    if blocks and len(blocks) == 1 and chr(10) not in blocks[0]:
+        parts = [p.strip() for p in blocks[0].replace(". ", "." + chr(10)).split(chr(10)) if p.strip()]
+        if len(parts) < 2 and ", " in blocks[0]:
+            parts = [p.strip() for p in blocks[0].split(", ") if p.strip()]
+        if len(parts) >= 2:
+            blocks = [chr(10).join(parts)]
+    try:
+        want = int(verses_req or 1)
+    except (TypeError, ValueError):
+        want = 1
+    want = max(1, min(3, want))
+    blocks = blocks[:want]
+    if not blocks:
+        return []
+    if sum(count_ru_vowels(b) for b in blocks) < 4:
+        return []
+    return blocks
+
+
+def _compose_lyrics(theme: str, verses_req, llm, tpl: SongTemplate):
+    if llm is None or not theme:
+        return None
+    prompt = (
+        f"Сочини короткую русскую песенку про {theme}. "
+        f"{verses_req} куплет(а) по 2–4 строки, каждая строка с новой строки. "
+        "Слова простые, без упоминания Головы, без английского, без кавычек и пояснений. "
+        "Выведи только текст песни."
+    )
+    try:
+        gen = llm.generate_stream_messages(
+            [
+                {"role": "system", "content": "Ты пишешь короткие русские песенки."},
+                {"role": "user", "content": prompt},
+            ],
+            tools=None,
+        )
+        parts = []
+        for item in gen:
+            if isinstance(item, str):
+                parts.append(item)
+            elif item and item[0]:
+                parts.append(str(item[0]))
+        text = "".join(parts)
+        print(f"[compose] llm_raw={text[:200]!r} chars={len(text)} vowels={count_ru_vowels(text)}", flush=True)
+    except Exception as exc:
+        print(f"[sing] compose LLM call failed: {exc}", flush=True)
+        return None
+    blocks = _parse_composed(text, verses_req)
+    print(f"[compose] blocks={len(blocks)} cleaned_chars={sum(len(b) for b in blocks)}", flush=True)
+    if not blocks:
+        return None
+    notes: list = []
+    for i, block in enumerate(blocks):
+        if i > 0:
+            notes.append([0, 1.0])
+        notes.extend(generate_notes(block, tpl))
+    if notes:
+        notes[-1][1] = 2.0
+    return (chr(10) * 2).join(blocks), notes, len(blocks)
+
+
+def prepare_sing_terminal(args: dict, transcript: str = "", on_render_start=None, on_render_done=None, llm=None) -> dict:
+    """Select template/lyrics, compose if needed, start render in background, return terminal dict."""
     args = args if isinstance(args, dict) else {}
     templates = load_song_templates()
     mood_arg = str(args.get("mood") or "").strip().lower()
     if mood_arg not in ("sad", "happy", "weird"):
         mood_arg = None
     tpl = select_template(transcript or str(args.get("theme") or ""), mood_arg, templates)
+    explicit = _detect_verses_explicit(transcript)
+    verses_req = explicit if explicit else 1
+    theme = sanitize_theme(str(args.get("theme") or ""), transcript)
     lyrics = ""
     notes: list = []
     verses_used = 1
     raw_lyrics = str(args.get("lyrics") or "").strip()
     if raw_lyrics:
         cleaned = clean_lyrics(raw_lyrics)
-        if cleaned and len(cleaned) <= 140 and 0 < count_ru_vowels(cleaned) <= 24:
+        if cleaned and len(cleaned) <= 220 and 0 < count_ru_vowels(cleaned) <= 40:
             lyrics = cleaned
             notes = generate_notes(lyrics, tpl)
+    if not lyrics and (_is_compose_request(transcript) or theme):
+        theme_eff = theme or _MOOD_DEFAULT_THEMES.get(tpl.mood, "")
+        composed = _compose_lyrics(theme_eff, verses_req, llm, tpl) if theme_eff else None
+        if not composed:
+            return {
+                "terminal": True,
+                "announcement": "Голова не смогла сочинить песню.",
+                "mood": tpl.mood,
+                "template_id": tpl.id,
+                "lyrics": "",
+                "theme": theme_eff,
+                "verses": verses_req,
+                "render_holder": {"error": "compose failed"},
+                "render_thread": None,
+                "render_error": "compose failed",
+                "history_text": json.dumps({"ok": False, "sang": False, "error": "compose failed", "verses": verses_req}, ensure_ascii=False),
+            }
+        lyrics, notes, verses_used = composed
+        theme = theme_eff
     if not lyrics:
-        try:
-            verses_req = int(args.get("verses") or 0)
-        except (TypeError, ValueError):
-            verses_req = 0
-        if verses_req <= 0:
-            verses_req = _detect_verses(transcript)
         lyrics, notes, verses_used = build_template_song(tpl, verses_req)
-    theme = str(args.get("theme") or "").strip() or extract_theme(transcript)
     _label_acc = tpl.label_accusative or tpl.label
     _len_part = "" if verses_used == 1 else (" из двух куплетов" if verses_used == 2 else " из трёх куплетов")
     announcement = f"Сейчас Голова исполнит {_label_acc} песню{_len_part} про {theme}." if theme else f"Сейчас Голова исполнит {_label_acc} песню{_len_part}."
@@ -434,9 +628,9 @@ def prepare_sing_terminal(args: dict, transcript: str = "", on_render_start=None
         "template_id": tpl.id,
         "lyrics": lyrics,
         "theme": theme,
+        "verses": verses_used,
         "render_holder": holder,
         "render_thread": thread,
-        "verses": verses_used,
         "render_error": holder.get("error"),
         "history_text": json.dumps({"ok": True, "sang": True, "mood": tpl.mood, "lyrics": lyrics, "verses": verses_used, "duration_secs": 0}, ensure_ascii=False),
     }

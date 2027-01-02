@@ -592,6 +592,7 @@ def process_utterance(
     if runtime_state is not None:
         with runtime_state.lock:
             person_id = runtime_state.current_person_id
+            runtime_state.last_utterance_at = time.monotonic()
     try:
         duration = None
         if text_input is not None:
@@ -939,6 +940,7 @@ def process_utterance(
                                     transcript=question,
                                     on_render_start=(lambda: song_generating.set() if song_generating is not None else None),
                                     on_render_done=(lambda: song_generating.clear() if song_generating is not None else None),
+                                    llm=llm,
                                 )
                             except Exception as exc:
                                 return {"terminal": True, "announcement": "Голова не смогла спеть.", "mood": None, "lyrics": "", "render_holder": {"error": str(exc)}, "render_thread": None, "render_error": str(exc), "history_text": "{}"}

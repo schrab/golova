@@ -58,7 +58,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sing_song",
-            "description": "Спеть песню. Вызывай, когда пользователь просит спеть, напеть или сочинить песенку. Не пиши ничего до вызова. Если пользователь задал тему — передай theme и mood; для длинной песни (несколько куплетов) передай verses=2 или 3. Если пользователь дал готовые слова — передай lyrics. Если пользователь просит сочинить текст — напиши короткие связные строки по-русски (2–4 строки, не считая припева), про тему, без упоминания Головы, если не просили. После вызова больше ничего не говори.",
+            "description": "Спеть песню. Вызывай, когда просят спеть или сочинить. Не пиши ничего до вызова. Если пользователь задаёт тему (про кота, про дождь) — передай theme (модель сама сочинит текст) и mood; для длинной песни передай verses=2 или 3 только если пользователь сам назвал число куплетов или просит длинную. Если пользователь дал готовые слова — передай lyrics по строкам, каждая строка с новой строки. По умолчанию verses=1. После вызова больше ничего не говори.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -464,7 +464,7 @@ def parse_volume_request(text: str) -> Optional[int]:
     return None
 
 
-def execute_tool(name: str, arguments: Any = None, *, memory=None) -> str:
+def execute_tool(name: str, arguments: Any = None, *, memory=None, llm=None) -> str:
     """Whitelisted dispatcher. Returns a string result or verbatim error text."""
     tool = str(name or "").strip()
     if tool not in _TOOLS_BY_NAME:
@@ -488,7 +488,7 @@ def execute_tool(name: str, arguments: Any = None, *, memory=None) -> str:
         try:
             from app.songs import prepare_sing_terminal
 
-            return prepare_sing_terminal(args, transcript=str(args.get("transcript") or args.get("request") or ""))
+            return prepare_sing_terminal(args, transcript=str(args.get("transcript") or args.get("request") or ""), llm=llm)
         except Exception as exc:
             return f"tool error ({tool}): {exc}"
     if tool == "get_tts_volume":

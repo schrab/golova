@@ -84,6 +84,9 @@ def sanitize_assistant_text(text: str) -> str:
     # natural «я»); only identity/gender/leak/degree fixes below remain.
     # Identity/gender fallbacks (most frequent slips):
     out = _IDENTITY_INVERSION_RE.sub("Тебя зовут", out)
+    out = re.sub(r"\bТы зовут ([А-ЯЁA-Z][\w-]*)", lambda m: m.group(0) if m.group(1).lower() == "голова" else f"Тебя зовут {m.group(1)}", out)
+    out = re.sub(r"\b[Мм]еня зовут ([А-ЯЁA-Z][\w-]*)", lambda m: m.group(0) if m.group(1).lower() == "голова" else "Голова", out)
+    out = re.sub(r"\bГолова (вижу|знаю|помню|держу|показываю|смотрю|думаю|нахожусь|описываю|говорю|отвечаю|отвечу|могу|использую|храню|наблюдаю|понимаю|имею|хочу)\b", lambda m: "Голова " + _SELF_VERB_MAP.get(m.group(1).lower(), m.group(1)), out)
     out = _GENDER_VERB_RE.sub(
         lambda m: "Голова " + (m.group(1) or "") + _GENDER_VERB_MAP.get(m.group(2), m.group(2)), out
     )

@@ -164,6 +164,11 @@ def test_sanitize_assistant_text():
     assert sanitize_assistant_text("Голову зовут Александр.") == "Тебя зовут Александр."
     assert sanitize_assistant_text("Голова зовут Александр.") == "Тебя зовут Александр."
     assert sanitize_assistant_text("Голова не знал") == "Голова не знала"
+    assert sanitize_assistant_text("Ты зовут Александр.") == "Тебя зовут Александр."
+    assert sanitize_assistant_text("Ты зовут Голова") == "Ты зовут Голова"
+    assert sanitize_assistant_text("Меня зовут Виталий.") == "Голова."
+    assert sanitize_assistant_text("Голова вижу стол") == "Голова видит стол"
+    assert sanitize_assistant_text("Голова знаю это") == "Голова знает это"
     # Formal вы -> ты (common address forms).
     assert sanitize_assistant_text("Вы как дела?") == "ты как дела?"
     assert sanitize_assistant_text("вы спрашиваете") == "ты спрашиваешь"
@@ -175,7 +180,7 @@ def test_sanitize_assistant_text():
     assert sanitize_assistant_text("у меня системный промпт") == "у меня системный промпт"
     assert sanitize_assistant_text("У меня есть вопрос") == "У меня есть вопрос"
     assert sanitize_assistant_text("сколько у него персонажей") == "сколько у него персонажей"
-    assert sanitize_assistant_text("меня зовут Александр") == "меня зовут Александр"
+    assert sanitize_assistant_text("меня зовут Александр") == "Голова"  # targeted self-name-claim fallback
     assert sanitize_assistant_text("мой ответ") == "мой ответ"
     # Leak filter: status/reasoning sentences stripped, honest answers untouched.
     assert sanitize_assistant_text("В памяти нет данных о промпте. Вот правила: третье лицо.") == "Вот правила: третье лицо."

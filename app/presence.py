@@ -120,14 +120,14 @@ RETURN_VISIT_HINT = (
 
 GREETING_VARIANTS_RU = [
     # look-focused
-    "Сначала коротко поздоровайся. Посмотри на человека в кадре. Заметь одну конкретную деталь — одежду, аксессуар, "
-    "заметную черту — и легко упомяни её. Затем задай один короткий вопрос о нём.",
+    "Сначала коротко поздоровайся. Посмотри на собеседника в кадре. Заметь одну нейтральную деталь рядом с ним — предмет, цвет, что-то на стене — "
+    "и легко упомяни её, обращаясь к собеседнику на «ты». Затем задай один короткий вопрос. Имя не называй совсем: ты его не знаешь. Никогда не говори о себе «Меня зовут …».",
     # space-focused
-    "Сначала коротко поздоровайся. Посмотри на кадр. Прокомментируй один конкретный предмет рядом с человеком — вещь, "
-    "знак, цвет, что-то на стене — и задай один лёгкий вопрос.",
+    "Сначала коротко поздоровайся. Посмотри на кадр. Прокомментируй один конкретный предмет рядом с собеседником — вещь, "
+    "знак, цвет, что-то на стене — и задай один лёгкий вопрос. Имя не называй совсем: ты его не знаешь. Никогда не говори о себе «Меня зовут …».",
     # self-curious
     "Коротко поздоровайся. Если не знаешь, где ты или зачем ты здесь, спроси об этом "
-    "непринуждённо — один короткий вопрос.",
+    "непринуждённо — один короткий вопрос. Имя не называй совсем: ты его не знаешь. Никогда не говори о себе «Меня зовут …».",
 ]
 
 FOLLOW_UP_TEMPLATE_RU = (
@@ -137,8 +137,8 @@ FOLLOW_UP_TEMPLATE_RU = (
 
 RETURN_VISIT_HINT_RU = (
     "Сначала поприветствуй собеседника, начиная со слова «Привет» или «Здравствуй». "
-    "Ты помнишь собеседника: {look}{name_part}. Упомяни одну деталь и задай один простой вопрос. "
-    "Обращайся к собеседнику на «ты», не называй его человеком в кадре. "
+    "Ты уже встречал этого собеседника{name_part} — имя назови один раз, если оно указано. Упомяни одну деталь в кадре рядом с ним и задай один простой вопрос. "
+    "Обращайся к собеседнику на «ты», не называй его человеком в кадре и не описывай его в третьем лице. "
     "Если всё ещё не знаешь, где ты, можешь спросить просто."
 )
 
@@ -828,7 +828,7 @@ class PresenceLoop(threading.Thread):
             except Exception:
                 pass
 
-    def _generate_and_speak(self, frame, system_prompt: str, prompt: str, *, max_tokens: int = 64, temperature: float = 0.7):
+    def _generate_and_speak(self, frame, system_prompt: str, prompt: str, *, max_tokens: int = 64, temperature: float = 0.7, known_name: str = ""):
         """Shared VLM -> optional ru translation -> Piper TTS path for greeting/follow-up.
 
         Returns (response_en, spoken, timings) where timings separates VLM generation
@@ -883,6 +883,17 @@ class PresenceLoop(threading.Thread):
                 if self.direct_ru:
                     response_en = spoken
                 if cancel_ev.is_set():
+                    return None, "", _timings()
+                if not known_name and spoken:
+                    spoken = re.sub(r"\b[МмТт]еня зовут [А-ЯЁA-Z][\w-]*\.?\s*", "", spoken)
+                    spoken = re.sub(r"\b[Тт]ебя зовут [А-ЯЁA-Z][\w-]*\.?\s*", "", spoken).strip()
+                    if self.direct_ru:
+                        response_en = spoken
+                # Re-check busy gate right before speaking: a user turn (e.g. sing)
+                # may have started while the VLM generated this greeting.
+                if self.pipeline_busy is not None and self.pipeline_busy.is_set():
+                    return None, "", _timings()
+                if self.state_machine is not None and self.state_machine.state != PipelineState.IDLE:
                     return None, "", _timings()
                 if self.broadcaster is not None and spoken:
                     try:
@@ -1068,7 +1079,8 @@ class PresenceLoop(threading.Thread):
                 greeting_prompt = return_hint.format(look=look, name_part=name_part)
             self._presence_pulse_camera()
             response_en, spoken, gen_timings = self._generate_and_speak(
-                frame, system_prompt, greeting_prompt, max_tokens=64, temperature=0.7
+                frame, system_prompt, greeting_prompt, max_tokens=64, temperature=0.7,
+                known_name=(((person or {}).get("name") or "") if (person_id is not None and not is_new) else ""),
             )
             if response_en:
                 self._last_greeting = (response_en, spoken)
