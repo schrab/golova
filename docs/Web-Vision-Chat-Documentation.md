@@ -1356,3 +1356,8 @@ Supersedes the Piper-default TTS statements in earlier sections. Piper remains a
 - **Frontend safety net** (`static/index.html`): `onDone` now renders `msg.ru`/`msg.en` into a bubble if no token bubble exists (dropped-token fallback) instead of silently showing nothing.
 - **Presence greeting/follow-up** (`app/presence.py`): the token is posted right before playback starts in `_generate_and_speak`; `_broadcast_presence` then sends only `done` (no duplicate token), and a barge-in interrupted playback sends an interrupted `done` to finalize the bubble.
 - **Verified Jan 2 2027:** chat text turn - tokens at 4.58/5.34/5.64 s after connect (POST at 1.08 s) vs done at 17.28 s; presence greeting - token at 6.97 s vs done at 14.77 s (tts=7.81 s). Bot text now posts as soon as each sentence is generated, before its TTS playback.
+## Boot greeting re-rendered with Silero Eugene (Jan 2 2027)
+
+- `assets/boot_golova.wav` (`Golova vklyuchaetsya.` startup phrase) was regenerated with Silero ONNX speaker `eugene` via `scripts/generate_boot_wav.py --backend silero --speaker eugene` (the script keeps `piper` as its default backend). Output format unchanged: 22050 Hz mono 16-bit (resampled from 48 kHz), 1.33 s, peak 25983. The previous Piper-Dmitri rendering is backed up on the Jetson at `~/boot_golova_piper_dmitri.wav.bak` (outside the repo).
+- Presence greeting/follow-up now logs the live TTS speaker/provider at speak time (`[presence] tts speaker=... provider=...`) so the greeting voice can be verified from the log; presence and chat share the same TTS object/speaker.
+- Verified by service restart: `[boot] played .../assets/boot_golova.wav` with the new Eugene rendering audible at startup.

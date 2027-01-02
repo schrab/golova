@@ -892,6 +892,7 @@ class PresenceLoop(threading.Thread):
                         posted = False
                 if self.tts is not None:
                     self._presence_led("SPEAKING")
+                    self._log(f"[presence] tts speaker={getattr(self.tts, 'voice', None)} provider={getattr(self.tts, 'provider', None)}")
                     t_tts = time.perf_counter()
                     try:
                         try:
