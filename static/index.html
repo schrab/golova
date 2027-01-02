@@ -162,6 +162,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
 .msg.assistant{background:var(--assist-bg);align-self:flex-end;border-right:3px solid var(--assist-border)}
 .msg .meta{font-size:.7rem;color:var(--dim);margin-top:3px}
 .msg .content{white-space:pre-wrap}
+.msg .lyrics{margin-top:8px;padding-top:8px;border-top:1px solid var(--border);white-space:pre-wrap;font-style:italic;color:var(--dim)}
 .cursor-blink::after{content:'';display:inline-block;width:7px;height:13px;background:var(--accent);
   margin-left:2px;vertical-align:text-bottom;animation:blink .7s step-end infinite}
 @keyframes blink{50%{opacity:0}}
@@ -437,6 +438,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
         case 'status':        onStatus(msg); break;
         case 'transcript':    onTranscript(msg); break;
         case 'token':         onToken(msg); break;
+        case 'song_lyrics': onSongLyrics(msg); break;
         case 'done':          onDone(msg); break;
         case 'stats':         onStats(msg); break;
         case 'info':          onInfo(msg); break;
@@ -531,6 +533,29 @@ body.resizing iframe,body.resizing img{pointer-events:none}
     scrollChat();
   }
 
+  function appendLyrics(bubble, msg){
+    if(!bubble || !msg || !msg.lyrics) return;
+    if(bubble.querySelector('.lyrics')) return;
+    const div = document.createElement('div');
+    div.className = 'lyrics';
+    div.textContent = String(msg.lyrics).replace(/\u0301/g, '');
+    bubble.appendChild(div);
+  }
+
+  function onSongLyrics(msg){
+    hideEmpty();
+    if(!currentAssistant){
+      currentAssistant = document.createElement('div');
+      currentAssistant.className = 'msg assistant';
+      currentAssistant.dataset.time = fmtTime(msg);
+      currentAssistant.innerHTML = '<div class="content"></div><div class="meta"></div>';
+      currentAssistant.querySelector('.meta').textContent = currentAssistant.dataset.time;
+      $('messages').appendChild(currentAssistant);
+    }
+    appendLyrics(currentAssistant, msg);
+    scrollChat();
+  }
+
   function onDone(msg){
     if(!currentAssistant){
       const doneText = (msg.ru || msg.en || '').trim();
@@ -545,6 +570,7 @@ body.resizing iframe,body.resizing img{pointer-events:none}
         $('messages').appendChild(currentAssistant);
       }
     }
+    if(currentAssistant && msg.song) appendLyrics(currentAssistant, msg.song);
     if(currentAssistant){
       currentAssistant.querySelector('.content').classList.remove('cursor-blink');
       const meta = currentAssistant.querySelector('.meta');

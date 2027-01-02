@@ -1183,6 +1183,15 @@ def process_utterance(
                             sm.transition(PipelineState.SPEAKING, allowed_from={PipelineState.THINKING})
                         if song_playing is not None:
                             song_playing.set()
+                        try:
+                            broadcaster.send({
+                                "type": "song_lyrics",
+                                "mood": terminal_tool.get("mood"),
+                                "lyrics": str(terminal_tool.get("lyrics") or "").replace(chr(0x301), ""),
+                                "duration_secs": float(_holder.get("duration_secs") or 0.0),
+                            })
+                        except Exception:
+                            pass
                         _song_proc = None
                         try:
                             _cmd = ["paplay", "--volume=65536"]
