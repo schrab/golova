@@ -47,6 +47,8 @@ import argparse
 import json
 import os
 import queue
+import collections
+import difflib
 import re
 import signal
 import sys
@@ -72,6 +74,63 @@ from app.conversation import ConversationHistory
 from app.prompts import get_prompt_pack
 from app.tools import TOOLS, execute_tool, infer_forced_tool, is_meta_self_intent, is_sing_intent, is_vision_intent, parse_volume_request, run_tool_loop, tools_for_names
 from app.runtime_settings import RuntimeSettings
+# ── Self-echo (STT catching the bot's own TTS) filter ────────────
+_RECENT_SPOKEN = collections.deque(maxlen=64)
+_RECENT_SPOKEN_LOCK = threading.Lock()
+
+
+def _normalize_echo_text(text: str) -> str:
+    t = (text or "").lower().replace("ё", "е")
+    return " ".join(re.findall(r"[a-zа-я0-9]+", t))
+
+
+def _record_spoken_text(text: str) -> None:
+    norm = _normalize_echo_text(text)
+    if not norm:
+        return
+    now = time.monotonic()
+    with _RECENT_SPOKEN_LOCK:
+        _RECENT_SPOKEN.append((now, norm))
+        while _RECENT_SPOKEN and now - _RECENT_SPOKEN[0][0] > 60.0:
+            _RECENT_SPOKEN.popleft()
+
+
+def _is_self_echo(text: str, max_age: float = 25.0) -> bool:
+    nt = _normalize_echo_text(text)
+    if len(nt) < 3:
+        return False
+    now = time.monotonic()
+    with _RECENT_SPOKEN_LOCK:
+        items = [(ts, s) for ts, s in _RECENT_SPOKEN if now - ts <= max_age]
+    if not items:
+        return False
+    spoken = " ".join(s for _ts, s in items)
+    in_playback = any(now - ts <= 4.0 for ts, _s in items)
+    if nt in spoken:
+        return True
+    words = [w for w in nt.split() if len(w) >= 2]
+    if not words:
+        return False
+    spoken_words = list(set(spoken.split()))
+    matched = 0
+    for w in words:
+        hit = w in spoken_words
+        if not hit:
+            for sw in spoken_words:
+                if abs(len(sw) - len(w)) > 3:
+                    continue
+                ratio = difflib.SequenceMatcher(None, w, sw).ratio()
+                if ratio >= 0.75 or (in_playback and len(w) >= 4 and ratio >= 0.5):
+                    hit = True
+                    break
+        if hit:
+            matched += 1
+    cov = matched / float(len(words))
+    if in_playback and cov >= 0.5:
+        return True
+    return cov >= 0.8
+
+
 from app.pipeline import (
     PipelineState, PipelineStateMachine, TurnControl, SAMPLE_RATE, MicRecorder,
     ThinkingFiller, audio_debug, ensure_thinking_filler, find_pa_source,
@@ -624,6 +683,9 @@ def process_utterance(
                 res = stt.transcribe(_norm_for_stt(audio), sample_rate=SAMPLE_RATE, task="translate")
             en_text = (res.get("text") or "").strip()
             stt_time = time.perf_counter() - t0
+            if _is_self_echo(en_text):
+                print(f"[echo] dropped self-echo transcript={en_text!r}", flush=True)
+                return ""
             duration = res.get("duration")
             audio_debug(f"stt(ru{' direct' if direct else ''}) dur={duration} stt_time={stt_time:.2f}s text={en_text!r} error={res.get('error')!r}")
             if res.get("error"):
@@ -670,6 +732,9 @@ def process_utterance(
             res = stt.transcribe(_norm_for_stt(audio), sample_rate=SAMPLE_RATE)
             text = (res.get("text") or "").strip()
             stt_time = time.perf_counter() - t0
+            if _is_self_echo(text):
+                print(f"[echo] dropped self-echo transcript={text!r}", flush=True)
+                return ""
             duration = res.get("duration")
             audio_debug(f"stt(en) dur={duration} stt_time={stt_time:.2f}s text={text!r} error={res.get('error')!r}")
             if res.get("error"):
@@ -1852,6 +1917,20 @@ def main():
             print(f"[filler] ready path={filler_path} sink={filler.sink or 'default'}", flush=True)
 
     broadcaster = Broadcaster()
+    _orig_broadcast_send = broadcaster.send
+
+    def _recording_send(msg):
+        try:
+            if isinstance(msg, dict) and msg.get("type") in ("token", "done"):
+                parts = [msg.get("text"), msg.get("ru"), msg.get("en")]
+                spoken_txt = " ".join(str(x) for x in parts if x)
+                if spoken_txt:
+                    _record_spoken_text(spoken_txt)
+        except Exception:
+            pass
+        return _orig_broadcast_send(msg)
+
+    broadcaster.send = _recording_send
     text_q: queue.Queue = queue.Queue(maxsize=4)
     song_playing = threading.Event()
     song_generating = threading.Event()

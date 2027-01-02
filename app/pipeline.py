@@ -864,6 +864,11 @@ class MicRecorder:
 
         self._hw = hw
         self.pa_source = pa_source or find_pa_source(mic_hint)
+        # PipeWire capture at the AEC module's native 48 kHz: 16 kHz stereo
+        # parecord against the 48k echo-cancel source leaked TTS echo (~25 dB
+        # cancellation instead of ~60 dB, measured live Jan 2 2027). Decimate
+        # in software like the ALSA path.
+        self._capture_pw_48k = bool(self.pa_source) and (os.getenv("MIC_PW_CAPTURE_16K", "0") != "1")
         if (os.getenv("MIC_BACKEND", "") or "").strip().lower() == "alsa":
             # Pure-ALSA capture (arecord -D plughw:<hw>): bypasses the PipeWire
             # stream machinery whose capture streams intermittently degraded
@@ -931,7 +936,8 @@ class MicRecorder:
             # no software conversion.
             return [
                 "parecord", "-d", source, "--format=s16le",
-                f"--rate={SAMPLE_RATE}", f"--channels={self.capture_channels}", "--raw",
+                f"--rate={48000 if getattr(self, '_capture_pw_48k', False) else SAMPLE_RATE}",
+                f"--channels={self.capture_channels}", "--raw",
             ]
         # Raw hardware capture with true native params (S32_LE 2ch 48k).
         # plughw "accepts" any requested format/rate and then silently
@@ -1241,11 +1247,12 @@ class MicRecorder:
         self._rms_window_max = 0.0
         self._rms_window_ts = time.monotonic()
         alsa_48k = getattr(self, "_capture_48k_stereo", False)
+        pw_48k = (not alsa_48k) and getattr(self, "_capture_pw_48k", False)
         # S32 stereo: 4 B/sample x 2 ch = 8 B per frame; 1536 frames per
         # 512-sample 16k output block = 12288 B (= chunk_samples x 24), independent
         # of the PipeWire stereo capture chunk size (self.chunk_bytes).
-        read_n = self.chunk_samples * 24 if alsa_48k else self.chunk_bytes
-        if alsa_48k:
+        read_n = self.chunk_samples * 3 * self.capture_channels * 2 if (alsa_48k or pw_48k) else self.chunk_bytes
+        if alsa_48k or pw_48k:
             # 65-tap Hamming band-pass (300-3700 Hz) + 3:1 decimation.
             # The low-pass-only kernel left room rumble (fan/HVAC, mostly
             # <300 Hz) at the same level as distant speech, so any
@@ -1271,7 +1278,7 @@ class MicRecorder:
                     if err:
                         self.console.print(f"\n  [red]audio capture died: {err}[/red]")
                 break
-            if not alsa_48k and self.capture_channels == 2:
+            if not (alsa_48k or pw_48k) and self.capture_channels == 2:
                 # Stereo s16le capture -> software mono downmix before anything
                 # downstream (VAD/STT/gain/watchdog) sees the chunk.
                 raw = self._downmix_stereo_bytes(raw)
@@ -1298,6 +1305,35 @@ class MicRecorder:
                 self._mono_buf = block[-(2 * ov):].copy()
                 # split decimated samples into exact 512-sample chunks,
                 # carrying any remainder to the next block
+                self._emit_buf = np.concatenate([
+                    getattr(self, "_emit_buf", np.empty(0, dtype=np.int16)), d
+                ])
+                n_emit = (self._emit_buf.size // 512) * 512
+                emit = self._emit_buf[:n_emit]
+                self._emit_buf = self._emit_buf[n_emit:]
+                emit_chunks = [emit[i:i + 512].tobytes() for i in range(0, n_emit, 512)]
+                if not emit_chunks:
+                    self._last_chunk_ts = time.monotonic()
+                    continue
+            if pw_48k and len(raw) == read_n:
+                # PipeWire 48k s16le -> software mono downmix -> same FIR + 3:1
+                # decimation as ALSA -> 512-sample 16k mono chunks.
+                if self.capture_channels == 2:
+                    mono_bytes = self._downmix_stereo_bytes(raw)
+                else:
+                    mono_bytes = raw
+                mono = np.frombuffer(mono_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+                self._mono_buf = np.concatenate([self._mono_buf, mono])
+                if self._mono_buf.size < self._dec_block:
+                    self._last_chunk_ts = time.monotonic()
+                    self._chunk_count = getattr(self, "_chunk_count", 0) + 1
+                    continue
+                block = self._mono_buf
+                ov = self._dec_overlap
+                y = np.convolve(block, self._dec_kernel, mode="same")
+                core = y[ov:-ov]
+                d = np.clip(core[::3] * 32767.0, -32768, 32767).astype(np.int16)
+                self._mono_buf = block[-(2 * ov):].copy()
                 self._emit_buf = np.concatenate([
                     getattr(self, "_emit_buf", np.empty(0, dtype=np.int16)), d
                 ])
