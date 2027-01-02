@@ -408,13 +408,27 @@ class Broadcaster:
         except asyncio.QueueFull:
             pass
 
-        # Camera frames are large and quickly become stale. Drop one queued
-        # message and retry instead of letting QueueFull escape from the event
-        # loop callback, where asyncio would log the complete base64 payload.
+        # Camera frames are large and quickly become stale. Evict the oldest
+        # queued *frame* to make room; never evict chat/status messages, and
+        # drop an incoming frame rather than any queued chat message. This
+        # also stops QueueFull escaping into the event-loop callback.
+        dropped = False
         try:
-            q.get_nowait()
-        except asyncio.QueueEmpty:
-            pass
+            dq = q._queue  # asyncio.Queue internal deque (CPython)
+            for item in list(dq):
+                if isinstance(item, dict) and item.get("type") == "frame":
+                    dq.remove(item)
+                    dropped = True
+                    break
+        except Exception:
+            dropped = False
+        if not dropped:
+            if isinstance(msg, dict) and msg.get("type") == "frame":
+                return
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
 
         try:
             q.put_nowait(msg)

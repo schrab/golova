@@ -4,15 +4,20 @@
 """Silero ONNX TTS client - PiperTTS-compatible backend (default in RU launcher).
 
 Uses silero-onnx-tts (Silero v5_6_ru exported to ONNX, CPU via onnxruntime;
-no torch at inference). Default speaker is eugene (male). Sentence splitting,
-paplay playback and stop/barge-in generation handling are inherited from
-PiperTTS; only synthesis and voice handling differ. Piper remains available
-as the fallback backend (TTS_BACKEND=piper).
+no torch at inference). Synthesis runs in a worker subprocess (see
+app/silero_worker.py) so it cannot stall chat-token broadcasts in the main
+process. Default speaker is eugene (male). Sentence splitting, paplay
+playback and stop/barge-in generation handling are inherited from PiperTTS;
+Piper remains available as the fallback backend (TTS_BACKEND=piper).
 """
 
 from __future__ import annotations
 
+import base64
+import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -84,7 +89,7 @@ def _split_for_silero(text: str) -> List[str]:
 
 
 class SileroOnnxTTS(PiperTTS):
-    """PiperTTS-compatible client backed by the Silero ONNX engine."""
+    """PiperTTS-compatible client backed by the Silero ONNX worker subprocess."""
 
     def __init__(self, voice: str = DEFAULT_SPEAKER, sink: Optional[str] = None,
                  model_dir: Optional[Path] = None, version: Optional[str] = None):
@@ -92,53 +97,76 @@ class SileroOnnxTTS(PiperTTS):
         super().__init__(voice=normalized, sink=sink)
         self.model_dir = silero_model_dir(model_dir)
         self.version = version or silero_version()
-        self._engine: Any = None
+        self._worker = Path(__file__).parent / "silero_worker.py"
+        self._proc_worker = None
         self.provider = "silero-onnx"
         self.sample_rate = SAMPLE_RATE
 
     def load(self) -> bool:
-        if self._engine is not None:
+        if self._proc_worker is not None and self._proc_worker.poll() is None:
             return True
         if not _bundle_available(self.model_dir):
             print(f"Silero ONNX: model bundle missing at {self.model_dir}", flush=True)
             return False
+        cmd = [sys.executable, str(self._worker),
+               "--model-dir", str(self.model_dir), "--version", self.version]
         try:
-            from silero_onnx import SileroTTS as _Engine
+            self._proc_worker = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=None, text=True, bufsize=1,
+            )
         except Exception as exc:
-            print(f"Silero ONNX: silero_onnx import failed: {exc}", flush=True)
+            print(f"Silero ONNX worker spawn failed: {exc}", flush=True)
+            self._proc_worker = None
             return False
         try:
-            self._engine = _Engine(version=self.version, model_dir=str(self.model_dir))
-            res = self.synthesize("Проверка.")
-            if res.get("audio") is None:
-                raise RuntimeError(res.get("error") or "warmup synthesis failed")
+            line = self._proc_worker.stdout.readline()
+            resp = json.loads(line) if line else {}
         except Exception as exc:
-            print(f"Silero ONNX load failed: {exc}", flush=True)
-            self._engine = None
+            print(f"Silero ONNX worker init failed: {exc}", flush=True)
+            self.unload()
+            return False
+        if resp.get("status") != "ready":
+            print(f"Silero ONNX worker error: {resp.get('error', 'unknown')}", flush=True)
+            self.unload()
             return False
         self.sample_rate = SAMPLE_RATE
         self.provider = "silero-onnx"
+        res = self.synthesize("Проверка.")
+        if res.get("audio") is None:
+            print(f"Silero ONNX warmup failed: {res.get('error')}", flush=True)
+            self.unload()
+            return False
         return True
 
-    def _synth_one(self, text: str) -> Dict[str, Any]:
+    def _send(self, req: dict) -> Optional[dict]:
+        proc = self._proc_worker
+        if proc is None or proc.poll() is not None:
+            return None
         try:
-            audio, _dur = self._engine.synthesize(text, speaker=self.voice)
-        except Exception as exc:
-            return {"audio": None, "error": str(exc)}
-        arr = np.asarray(audio).reshape(-1)
-        if arr.size == 0:
-            return {"audio": None, "error": "No audio generated"}
-        if arr.dtype == np.int16:
-            pcm = arr
-        else:
-            pcm = np.clip(arr.astype(np.float64) * 32767.0, -32768, 32767).astype(np.int16)
-        return {"audio": pcm, "sample_rate": SAMPLE_RATE}
+            proc.stdin.write(json.dumps(req) + chr(10))
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            if not line:
+                return None
+            return json.loads(line)
+        except (BrokenPipeError, json.JSONDecodeError, OSError):
+            return None
+
+    def _synth_one(self, text: str) -> Dict[str, Any]:
+        resp = self._send({"cmd": "synthesize", "text": text, "speaker": self.voice})
+        if resp is None:
+            return {"audio": None, "error": "Worker not running"}
+        if "error" in resp:
+            return {"audio": None, "error": resp["error"]}
+        audio = np.frombuffer(base64.b64decode(resp["audio_b64"]), dtype=np.int16).copy()
+        return {"audio": audio, "sample_rate": SAMPLE_RATE}
 
     def synthesize(self, text: str) -> Dict[str, Any]:
         if not text or not text.strip():
             return {"audio": None, "error": "Empty"}
-        if self._engine is None:
-            return {"audio": None, "error": "Silero ONNX engine not loaded"}
+        if self._proc_worker is None or self._proc_worker.poll() is not None:
+            return {"audio": None, "error": "Silero ONNX worker not running"}
         chunks = _split_for_silero(text)
         if len(chunks) == 1:
             return self._synth_one(chunks[0])
@@ -156,12 +184,12 @@ class SileroOnnxTTS(PiperTTS):
         with self._speak_lock:
             if voice_id not in SILERO_SPEAKERS:
                 return False
-            if voice_id == self.voice and self._engine is not None:
+            if voice_id == self.voice and self._proc_worker is not None and self._proc_worker.poll() is None:
                 return True
             old = self.voice
             self.stop_playback()
             self.voice = voice_id
-            if self._engine is None:
+            if self._proc_worker is None or self._proc_worker.poll() is not None:
                 if self.load():
                     return True
                 self.voice = old
@@ -174,9 +202,20 @@ class SileroOnnxTTS(PiperTTS):
             return True
 
     def health_check(self) -> bool:
-        return self._engine is not None
+        return self._proc_worker is not None and self._proc_worker.poll() is None
 
     def unload(self):
         self.stop_playback()
-        self._engine = None
+        proc = self._proc_worker
+        self._proc_worker = None
         self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.stdin.write(json.dumps({"cmd": "shutdown"}) + chr(10))
+                proc.stdin.flush()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass

@@ -532,6 +532,19 @@ body.resizing iframe,body.resizing img{pointer-events:none}
   }
 
   function onDone(msg){
+    if(!currentAssistant){
+      const doneText = (msg.ru || msg.en || '').trim();
+      if(doneText){
+        hideEmpty();
+        currentAssistant = document.createElement('div');
+        currentAssistant.className = 'msg assistant';
+        currentAssistant.dataset.time = fmtTime(msg);
+        currentAssistant.innerHTML = '<div class="content"></div><div class="meta"></div>';
+        currentAssistant.querySelector('.content').textContent = doneText;
+        currentAssistant.querySelector('.meta').textContent = currentAssistant.dataset.time;
+        $('messages').appendChild(currentAssistant);
+      }
+    }
     if(currentAssistant){
       currentAssistant.querySelector('.content').classList.remove('cursor-blink');
       const meta = currentAssistant.querySelector('.meta');

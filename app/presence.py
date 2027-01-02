@@ -790,7 +790,8 @@ class PresenceLoop(threading.Thread):
         timings = timings or {}
         text = spoken or response_en
         try:
-            b.send({"type": "token", "text": text})
+            if not (isinstance(timings, dict) and timings.get("posted")):
+                b.send({"type": "token", "text": text})
             b.send({
                 "type": "done",
                 "ttft": None,
@@ -841,6 +842,7 @@ class PresenceLoop(threading.Thread):
         vlm_elapsed = 0.0
         translate_elapsed = 0.0
         tts_elapsed = 0.0
+        posted = False  # token already mirrored to UI before playback
         self._presence_led("THINKING")
 
         def _timings():
@@ -849,6 +851,7 @@ class PresenceLoop(threading.Thread):
                 "translate": translate_elapsed,
                 "tts": tts_elapsed,
                 "total": time.perf_counter() - t_gen,
+                "posted": posted,
             }
 
         try:
@@ -881,6 +884,12 @@ class PresenceLoop(threading.Thread):
                     response_en = spoken
                 if cancel_ev.is_set():
                     return None, "", _timings()
+                if self.broadcaster is not None and spoken:
+                    try:
+                        self.broadcaster.send({"type": "token", "text": spoken})
+                        posted = True
+                    except Exception:
+                        posted = False
                 if self.tts is not None:
                     self._presence_led("SPEAKING")
                     t_tts = time.perf_counter()
@@ -899,6 +908,18 @@ class PresenceLoop(threading.Thread):
                 else:
                     self._log(f"[presence] (no TTS) {spoken[:160]!r}")
             if cancel_ev.is_set():
+                if posted and self.broadcaster is not None:
+                    try:
+                        self.broadcaster.send({
+                            "type": "done",
+                            "interrupted": True,
+                            "presence": "presence",
+                            "en": response_en,
+                            "ru": spoken if self.ru_mode else "",
+                            "tokens": len((response_en or "").split()),
+                        })
+                    except Exception:
+                        pass
                 return None, "", _timings()
             return response_en, spoken, _timings()
         finally:
