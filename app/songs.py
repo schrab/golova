@@ -13,6 +13,8 @@ import subprocess
 import threading
 import time
 import wave
+
+import numpy as np
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -161,6 +163,28 @@ def chimera_bin() -> str:
     return (os.getenv("CHIMERA_BIN", "") or "").strip() or DEFAULT_CHIMERA_BIN
 
 
+def _normalize_wav_peak(path, target_peak: float = 0.99, max_gain: float = 8.0) -> float:
+    """Scale a mono int16 WAV so its peak hits target_peak (full-scale), capped gain. Returns applied gain."""
+    with wave.open(str(path), "rb") as wf:
+        params = wf.getparams()
+        frames = wf.readframes(wf.getnframes())
+    audio = np.frombuffer(frames, dtype=np.int16).astype(np.float64)
+    if audio.size == 0:
+        return 1.0
+    peak = float(np.max(np.abs(audio)))
+    if peak <= 0:
+        return 1.0
+    gain = min((target_peak * 32767.0) / peak, max_gain)
+    if gain != 1.0:
+        clamped = np.clip(np.round(audio * gain), -32768, 32767).astype(np.int16)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(params.nchannels)
+            wf.setsampwidth(params.sampwidth)
+            wf.setframerate(params.framerate)
+            wf.writeframes(clamped.tobytes())
+    return float(gain)
+
+
 def wav_duration(path) -> float:
     with wave.open(str(path), "rb") as wf:
         frames = wf.getnframes()
@@ -239,6 +263,7 @@ def start_render(lyrics: str, notes, *, bpm: float, voice: str, timeout: float =
             if not wav.is_file():
                 holder["error"] = (output or "chimera produced no song.wav").strip()[-500:]
                 return
+            _normalize_wav_peak(wav)  # maximum volume: full-scale peak
             holder["wav_path"] = str(wav)
             holder["duration_secs"] = wav_duration(wav)
         except subprocess.TimeoutExpired:

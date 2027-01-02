@@ -1154,7 +1154,7 @@ def process_utterance(
                             song_playing.set()
                         _song_proc = None
                         try:
-                            _cmd = ["paplay"]
+                            _cmd = ["paplay", "--volume=65535"]
                             _sink = getattr(tts, "sink", None) or os.getenv("TTS_SINK", "")
                             if _sink:
                                 _cmd.append(f"--device={_sink}")

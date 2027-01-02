@@ -6,7 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.songs import (  # noqa: E402
-    _fit_notes, _parse_mismatch, count_ru_vowels, generate_notes,
+    _fit_notes, _normalize_wav_peak, _parse_mismatch, count_ru_vowels, generate_notes,
     load_song_templates, prepare_sing_terminal, select_template, cleanup_render,
 )
 from app.tools import infer_forced_tool, is_meta_self_intent, is_sing_intent, run_tool_loop  # noqa: E402
@@ -93,6 +93,23 @@ def test_render_mismatch_helpers():
     print("ok test_render_mismatch_helpers")
 
 
+def test_normalize_peak():
+    import tempfile, wave as _wave
+    import numpy as np
+
+    path = str(Path(tempfile.mkdtemp()) / "tone.wav")
+    data = (np.sin(np.linspace(0, 6, 4800)) * 0.25 * 32767).astype("<i2")
+    with _wave.open(path, "wb") as wf:
+        wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(48000); wf.writeframes(data.tobytes())
+    gain = _normalize_wav_peak(path)
+    assert gain > 3.0, gain
+    with _wave.open(path, "rb") as wf:
+        out = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2")
+    assert len(out) == 4800, len(out)
+    assert abs(int(np.max(np.abs(out.astype(np.int32)))) - round(0.99 * 32767)) <= 2, np.max(np.abs(out))
+    print("ok test_normalize_peak")
+
+
 def test_forced_sing_intent():
     assert is_sing_intent("спой песенку")
     assert is_sing_intent("спой про то, что видишь")
@@ -111,4 +128,5 @@ if __name__ == "__main__":
     test_terminal_tool()
     test_render_mismatch_helpers()
     test_forced_sing_intent()
+    test_normalize_peak()
     print("ALL_SONG_TESTS_OK")
