@@ -528,6 +528,7 @@ def process_utterance(
     conversation=None,
     text_input=None,
     song_playing=None,
+    song_generating=None,
 ):
     """Run one utterance through STT -> VLM -> (translation) -> UI -> TTS.
 
@@ -918,7 +919,12 @@ def process_utterance(
                             try:
                                 from app.songs import prepare_sing_terminal
 
-                                return prepare_sing_terminal(tool_args if isinstance(tool_args, dict) else {}, transcript=question)
+                                return prepare_sing_terminal(
+                                    tool_args if isinstance(tool_args, dict) else {},
+                                    transcript=question,
+                                    on_render_start=(lambda: song_generating.set() if song_generating is not None else None),
+                                    on_render_done=(lambda: song_generating.clear() if song_generating is not None else None),
+                                )
                             except Exception as exc:
                                 return {"terminal": True, "announcement": "Голова не смогла спеть.", "mood": None, "lyrics": "", "render_holder": {"error": str(exc)}, "render_thread": None, "render_error": str(exc), "history_text": "{}"}
                         return execute_tool(tool_name, tool_args, memory=memory)
@@ -1203,6 +1209,8 @@ def process_utterance(
                         if history_messages is not None:
                             history_messages.append({"role": "assistant", "content": _apology})
                 finally:
+                    if song_generating is not None:
+                        song_generating.clear()
                     from app.songs import cleanup_render as _cleanup_render
 
                     _cleanup_render(_holder)
@@ -1522,7 +1530,12 @@ def main():
         if leds is None:
             return
         try:
-            leds.set_state(led_state_for_pipeline_state(new_state))
+            if song_playing is not None and song_playing.is_set():
+                leds.set_state("SINGING")
+            elif song_generating is not None and song_generating.is_set():
+                leds.set_state("GENERATING")
+            else:
+                leds.set_state(led_state_for_pipeline_state(new_state))
         except Exception:
             pass
 
@@ -1723,6 +1736,8 @@ def main():
 
     broadcaster = Broadcaster()
     text_q: queue.Queue = queue.Queue(maxsize=4)
+    song_playing = threading.Event()
+    song_generating = threading.Event()
 
     def _submit_text_input(text: str):
         try:
@@ -1740,6 +1755,10 @@ def main():
     )
 
     def _current_stage() -> str:
+        if song_playing is not None and song_playing.is_set():
+            return "singing"
+        if song_generating is not None and song_generating.is_set():
+            return "generating"
         st = state_machine.state
         if st == PipelineState.STT:
             return "transcribing"
@@ -1764,6 +1783,16 @@ def main():
                 stage = _current_stage()
                 if stage != last_stage:
                     broadcaster.send({"type": "status", "stage": stage})
+                    if leds is not None:
+                        try:
+                            if stage == "singing":
+                                leds.set_state("SINGING")
+                            elif stage == "generating":
+                                leds.set_state("GENERATING")
+                            elif last_stage in ("singing", "generating"):
+                                leds.set_state(led_state_for_pipeline_state(state_machine.state))
+                        except Exception:
+                            pass
                     last_stage = stage
             except Exception:
                 pass
@@ -1902,7 +1931,7 @@ def main():
     # ── Main loop: VAD thread + processing loop (mic never paused) ──
     vad_cfg = VADConfig(chunk_ms=32)  # match MicRecorder chunk_ms / Silero 512 samples
     segment_q: queue.Queue = queue.Queue()
-    song_playing = threading.Event()
+    # song_playing/song_generating events are created near the broadcaster (see _current_stage)
     current_turn_lock = threading.Lock()
     current_turn = {"turn": None}
 
@@ -2011,6 +2040,7 @@ def main():
                     conversation=conversation,
                     text_input=text_input,
                     song_playing=song_playing,
+                    song_generating=song_generating,
                 )
             except Exception as e:
                 print(f"Utterance processing error: {e}")

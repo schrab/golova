@@ -224,7 +224,7 @@ def _parse_mismatch(text: str):
     return None
 
 
-def start_render(lyrics: str, notes, *, bpm: float, voice: str, timeout: float = 60.0) -> dict:
+def start_render(lyrics: str, notes, *, bpm: float, voice: str, timeout: float = 60.0, on_start=None, on_finish=None) -> dict:
     base = Path("/tmp/golova_sing")
     base.mkdir(parents=True, exist_ok=True)
     out_dir = base / f"sing_{time.time_ns()}"
@@ -248,6 +248,11 @@ def start_render(lyrics: str, notes, *, bpm: float, voice: str, timeout: float =
         return proc.returncode, (out or "") + (err or "")
 
     def _run():
+        if on_start is not None:
+            try:
+                on_start()
+            except Exception:
+                pass
         try:
             cur_notes = [[int(m), float(d)] for m, d in notes]
             rc, output = _run_once(cur_notes)
@@ -276,6 +281,12 @@ def start_render(lyrics: str, notes, *, bpm: float, voice: str, timeout: float =
             holder["error"] = f"chimera render timed out after {timeout}s"
         except Exception as exc:
             holder["error"] = str(exc)
+        finally:
+            if on_finish is not None:
+                try:
+                    on_finish()
+                except Exception:
+                    pass
 
     thread = threading.Thread(target=_run, daemon=True, name="chimera-render")
     holder["thread"] = thread
@@ -302,7 +313,7 @@ def cleanup_render(holder) -> None:
         pass
 
 
-def prepare_sing_terminal(args: dict, transcript: str = "") -> dict:
+def prepare_sing_terminal(args: dict, transcript: str = "", on_render_start=None, on_render_done=None) -> dict:
     """Select template/lyrics, start the Chimera render in background, return terminal dict."""
     args = args if isinstance(args, dict) else {}
     templates = load_song_templates()
@@ -329,7 +340,7 @@ def prepare_sing_terminal(args: dict, transcript: str = "") -> dict:
     except (TypeError, ValueError):
         timeout = 60.0
     try:
-        holder = start_render(lyrics, notes, bpm=tpl.bpm, voice=tpl.voice, timeout=timeout)
+        holder = start_render(lyrics, notes, bpm=tpl.bpm, voice=tpl.voice, timeout=timeout, on_start=on_render_start, on_finish=on_render_done)
         thread = holder.get("thread")
     except Exception as exc:
         holder = {"error": str(exc), "thread": None, "proc": None, "out_dir": None}

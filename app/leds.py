@@ -28,6 +28,8 @@ LED_STATES = {
     "TRANSCRIBING",
     "THINKING",
     "SPEAKING",
+    "GENERATING",
+    "SINGING",
     "ERROR",
     "SHUTDOWN",
 }
@@ -43,6 +45,8 @@ C_HEARING = (0, 255, 80)      # green
 C_TRANSCRIBING = (255, 140, 0)  # amber
 C_THINKING = (140, 60, 255)   # violet
 C_SPEAKING = (0, 200, 200)    # teal
+C_GENERATING = (255, 64, 192)  # pink-magenta render comet
+C_SINGING = (255, 176, 32)     # saturated orange singing bounce
 C_ERROR = (255, 0, 0)         # red
 C_BOOT = (0, 255, 0)          # green boot fill
 C_SHUTDOWN = (255, 200, 120)  # warm amber shutdown fade
@@ -218,6 +222,20 @@ def render(state: str, t: float, level: float, count: int):
             lobe = max(0.0, math.cos(2.0 * math.pi * delta / count))
             scale = 0.08 + 0.92 * lobe
             out.append(_scale_color(C_SPEAKING, scale))
+        return out
+
+    if state == "GENERATING":
+        # Reverse comet while Chimera renders the song (faster than THINKING).
+        head = (-int((t / 0.7) * count)) % count
+        breath = 1.0 + 0.15 * math.sin(2.0 * math.pi * t / 1.1)
+        return _comet_frame(C_GENERATING, head, count, breath=breath)
+
+    if state == "SINGING":
+        # Warm orange equalizer bounce while the song plays.
+        out = []
+        for i in range(count):
+            wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * (t * 1.3 + (i / max(1, count)) * 2.0) + i * 0.9)
+            out.append(_scale_color(C_SINGING, 0.15 + 0.85 * (wave ** 2)))
         return out
 
     if state == "ERROR":
