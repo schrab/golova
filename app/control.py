@@ -438,7 +438,11 @@ class ControlPlane:
 
     # ── TTS voices ───────────────────────────────────────────
     def tts_voices_payload(self) -> dict[str, Any]:
-        voices = scan_voices(self.voices_dir)
+        if getattr(self.tts, "provider", "") == "silero-onnx":
+            from app.silero_tts_client import silero_speakers
+            voices = silero_speakers()
+        else:
+            voices = scan_voices(self.voices_dir)
         by_id = {v["id"]: v for v in voices}
         configured = self.settings.get("tts_voice")
         active = None
@@ -485,7 +489,7 @@ class ControlPlane:
             self._broadcast_info()
             return {
                 "ok": True,
-                "message": f"Voice: {voice_label(voice)}",
+                "message": "Voice: " + (voice if getattr(self.tts, "provider", "") == "silero-onnx" else voice_label(voice)),
                 "voice": voice,
                 "state": self.control_state(),
             }

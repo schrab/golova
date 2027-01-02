@@ -1568,29 +1568,43 @@ def main():
         summary_worker.start()
         print(f"[mem] summary job every {mem_interval:.0f}s")
 
-    # ── Optional Piper TTS worker ──────────────────────────────
+    # ── Optional TTS: Silero ONNX (RU default) with Piper fallback ──
     tts = None
+    tts_voice_name = piper_voice
     if enable_tts:
-        from app.piper_tts_client import PiperTTS, voice_available, DEFAULT_VOICE
-        if not voice_available(piper_voice):
-            env_voice = os.getenv("PIPER_VOICE", "") or DEFAULT_VOICE
-            fallback_voice = env_voice if voice_available(env_voice) else DEFAULT_VOICE
-            print(f"[tts] voice {piper_voice!r} unavailable; falling back to {fallback_voice!r}", flush=True)
-            piper_voice = fallback_voice
-        tts = PiperTTS(voice=piper_voice)
-        if tts.load():
-            console.print(
-                f"[dim]TTS: Piper {piper_voice} ready (sink={tts.sink or 'default'})[/dim]"
-            )
-        else:
-            console.print("[yellow]TTS requested but Piper failed to load; continuing text-only[/yellow]")
-            tts = None
+        tts_backend = (os.getenv("TTS_BACKEND", "piper") or "piper").strip().lower()
+        if tts_backend == "silero":
+            from app.silero_tts_client import SileroOnnxTTS, SILERO_SPEAKERS, DEFAULT_SPEAKER as SILERO_DEFAULT_SPEAKER
+            silero_speaker = piper_voice if piper_voice in SILERO_SPEAKERS else (os.getenv("SILERO_SPEAKER", "") or SILERO_DEFAULT_SPEAKER).strip().lower() or SILERO_DEFAULT_SPEAKER
+            if silero_speaker not in SILERO_SPEAKERS:
+                silero_speaker = SILERO_DEFAULT_SPEAKER
+            tts = SileroOnnxTTS(voice=silero_speaker)
+            if tts.load():
+                tts_voice_name = silero_speaker
+                console.print(f"[dim]TTS: Silero ONNX {tts.version} speaker={silero_speaker} ready (sink={tts.sink or 'default'})[/dim]")
+            else:
+                console.print("[yellow]Silero ONNX TTS failed to load; falling back to Piper[/yellow]")
+                tts = None
+        if tts is None:
+            from app.piper_tts_client import PiperTTS, voice_available, DEFAULT_VOICE
+            if not voice_available(piper_voice):
+                env_voice = os.getenv("PIPER_VOICE", "") or DEFAULT_VOICE
+                fallback_voice = env_voice if voice_available(env_voice) else DEFAULT_VOICE
+                print(f"[tts] voice {piper_voice!r} unavailable; falling back to {fallback_voice!r}", flush=True)
+                piper_voice = fallback_voice
+            tts = PiperTTS(voice=piper_voice)
+            if tts.load():
+                tts_voice_name = piper_voice
+                console.print(f"[dim]TTS: Piper {piper_voice} ready (sink={tts.sink or 'default'})[/dim]")
+            else:
+                console.print("[yellow]TTS requested but Piper failed to load; continuing text-only[/yellow]")
+                tts = None
 
     # ── Thinking filler (cached ~2 s low mumble, env-gated) ────
     filler = None
     if enable_thinking_filler and tts is not None:
         filler_path = ensure_thinking_filler(
-            tts, piper_voice, volume=filler_volume, log=lambda m: print(m, flush=True)
+            tts, tts_voice_name, volume=filler_volume, log=lambda m: print(m, flush=True)
         )
         if filler_path:
             filler = ThinkingFiller(
@@ -1714,7 +1728,8 @@ def main():
             stt_label = f"faster-whisper {stt_model} / {stt.device} / {stt.compute_type}"
         vlm_label = llm.model or "unknown"
         current_voice = getattr(tts, "voice", None) or runtime_settings.get("tts_voice") or piper_voice
-        tts_label = f"Piper {current_voice}" if tts else "off"
+        _tts_engine = "Silero ONNX" if getattr(tts, "provider", "") == "silero-onnx" else "Piper"
+        tts_label = f"{_tts_engine} {current_voice}" if tts else "off"
         vad_label = f"Silero VAD {vad_state}"
         return {
             "type": "info",

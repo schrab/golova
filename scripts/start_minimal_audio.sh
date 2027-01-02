@@ -9,6 +9,8 @@ if [ "$ASSISTANT_LANG" = "ru" ]; then
   export STT_LANG="${STT_LANG:-ru}"
   export ENABLE_TTS="${ENABLE_TTS:-1}"
   export PIPER_VOICE="${PIPER_VOICE:-ru_RU-dmitri-medium}"
+  export TTS_BACKEND="${TTS_BACKEND:-silero}"
+  export SILERO_SPEAKER="${SILERO_SPEAKER:-eugene}"
 else
   export STT_MODEL="${STT_MODEL:-base.en}"
   export STT_LANG="${STT_LANG:-en}"

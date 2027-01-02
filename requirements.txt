@@ -14,4 +14,8 @@ ctranslate2==4.9.4
 sentencepiece==0.2.3
 onnxruntime==1.32.0
 piper-tts==1.9.2
+# Silero ONNX TTS (default RU backend; install from git - no usable PyPI wheel here):
+silero-onnx-tts @ git+https://github.com/some1-in-here/silero-tts-onnx@5449bae2b4afe742185ad39f9d817c3565f6232d
+soundfile>=0.12
+num2words>=0.5
 huggingface_hub==1.26.0
