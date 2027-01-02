@@ -24,7 +24,7 @@ export VLM_DIRECT_RU="${VLM_DIRECT_RU:-1}"
 # Chimera singing (sing_song tool; build via scripts/setup_chimera.sh):
 export ENABLE_CHIMERA="${ENABLE_CHIMERA:-1}"
 export CHIMERA_BIN="${CHIMERA_BIN:-/usr/local/bin/chimera}"
-export CHIMERA_TIMEOUT_SECS="${CHIMERA_TIMEOUT_SECS:-60}"
+export CHIMERA_TIMEOUT_SECS="${CHIMERA_TIMEOUT_SECS:-90}"
 export SONG_TEMPLATES_PATH="${SONG_TEMPLATES_PATH:-config/song_templates.json}"
 # Song barge-in monitor stays OFF until calibrated on the AEC source (see docs);
 # baseline is pause-VAD during the song + TurnControl/UI cancel kills playback.

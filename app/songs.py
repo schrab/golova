@@ -32,6 +32,12 @@ _THEME_STOPWORDS = {
 
 
 @dataclass(frozen=True)
+class SongVerse:
+    lyrics: str
+    notes: tuple
+
+
+@dataclass(frozen=True)
 class SongTemplate:
     id: str
     label: str
@@ -41,11 +47,19 @@ class SongTemplate:
     key: str
     chord_progression: tuple
     chord_tones: dict
-    notes_fallback: tuple
-    lyrics_fallback: str
+    verses: tuple
+    verse_rest: tuple
     keywords: tuple
     description: str = ""
     label_accusative: str = ""
+
+    @property
+    def lyrics_fallback(self) -> str:
+        return self.verses[0].lyrics if self.verses else ""
+
+    @property
+    def notes_fallback(self) -> tuple:
+        return self.verses[0].notes if self.verses else ()
 
 
 def count_ru_vowels(text: str) -> int:
@@ -61,11 +75,27 @@ def default_templates_path() -> Path:
     return REPO_ROOT / "config" / "song_templates.json"
 
 
+def _parse_verses(raw: dict) -> tuple:
+    if raw.get("verses"):
+        return tuple(
+            SongVerse(
+                lyrics=str(v.get("lyrics") or ""),
+                notes=tuple((int(n[0]), float(n[1])) for n in v.get("notes") or ()),
+            )
+            for v in raw["verses"]
+        )
+    # schema v1 compat: single fallback verse
+    return (SongVerse(
+        lyrics=str(raw.get("lyrics_fallback") or ""),
+        notes=tuple((int(n[0]), float(n[1])) for n in raw.get("notes_fallback") or ()),
+    ),)
+
+
 def load_song_templates(path=None) -> list:
     p = Path(path) if path else default_templates_path()
     data = json.loads(p.read_text(encoding="utf-8"))
-    if data.get("schema_version") != 1:
-        raise ValueError(f"{p}: schema_version must be 1")
+    if data.get("schema_version") not in (1, 2):
+        raise ValueError(f"{p}: schema_version must be 1 or 2")
     raw_templates = data.get("templates") or []
     if not raw_templates:
         raise ValueError(f"{p}: no templates")
@@ -79,8 +109,8 @@ def load_song_templates(path=None) -> list:
             key=str(raw.get("key") or ""),
             chord_progression=tuple(str(c) for c in raw.get("chord_progression") or ()),
             chord_tones={str(k): tuple(int(x) for x in v) for k, v in (raw.get("chord_tones") or {}).items()},
-            notes_fallback=tuple((int(n[0]), float(n[1])) for n in raw.get("notes_fallback") or ()),
-            lyrics_fallback=str(raw.get("lyrics_fallback") or ""),
+            verses=_parse_verses(raw),
+            verse_rest=tuple(raw.get("verse_rest") or (0, 2.0)),
             keywords=tuple(str(k) for k in raw.get("keywords") or ()),
             description=str(raw.get("description") or ""),
             label_accusative=str(raw.get("label_accusative") or raw.get("label") or raw["id"]),
@@ -93,10 +123,17 @@ def load_song_templates(path=None) -> list:
         for chord in tpl.chord_progression:
             if chord not in tpl.chord_tones:
                 raise ValueError(f"template {tpl.id}: chord {chord!r} missing from chord_tones")
-        sounding = sum(1 for midi, _dur in tpl.notes_fallback if midi > 0)
-        vowels = count_ru_vowels(tpl.lyrics_fallback)
-        if vowels != sounding:
-            raise ValueError(f"template {tpl.id}: lyrics_fallback has {vowels} vowels but {sounding} sounding notes")
+        if data.get("schema_version") == 2 and len(tpl.verses) != 3:
+            raise ValueError(f"template {tpl.id}: schema v2 requires exactly 3 verses")
+        if not tpl.verses:
+            raise ValueError(f"template {tpl.id}: no verses")
+        if len(tpl.verse_rest) != 2 or int(tpl.verse_rest[0]) != 0 or float(tpl.verse_rest[1]) <= 0:
+            raise ValueError(f"template {tpl.id}: verse_rest must be [0, positive duration]")
+        for vi, verse in enumerate(tpl.verses):
+            sounding = sum(1 for midi, _dur in verse.notes if midi > 0)
+            vowels = count_ru_vowels(verse.lyrics)
+            if vowels != sounding:
+                raise ValueError(f"template {tpl.id} verse {vi + 1}: lyrics has {vowels} vowels but {sounding} sounding notes")
         for kw in tpl.keywords:
             key = kw.lower().replace("ё", "е")
             if key in seen_keywords:
@@ -313,6 +350,45 @@ def cleanup_render(holder) -> None:
         pass
 
 
+def build_template_song(tpl: SongTemplate, verses_req) -> tuple:
+    """Concat the first n verses with verse_rest between them; final note 2.0 beats."""
+    try:
+        n = int(verses_req or 1)
+    except (TypeError, ValueError):
+        n = 1
+    selected = list(tpl.verses[: max(1, min(3, n))])
+    if not selected:
+        selected = [SongVerse(lyrics="", notes=())]
+    lyrics = "\n\n".join(v.lyrics for v in selected)
+    notes: list = []
+    for i, verse in enumerate(selected):
+        if i > 0:
+            notes.append([int(tpl.verse_rest[0]), float(tpl.verse_rest[1])])
+        notes.extend([[int(m), float(d)] for m, d in verse.notes])
+    if notes:
+        notes[-1][1] = 2.0
+    return lyrics, notes, len(selected)
+
+
+def _detect_verses(text: str) -> int:
+    low = (text or "").lower().replace("ё", "е")
+    if any(p in low for p in ("из трех куплет", "из 3 куплет", "длинную песн", "длинная песн", "песню подлиннее")):
+        return 3
+    if "из двух куплет" in low or "из 2 куплет" in low:
+        return 2
+    return 1
+
+
+def _render_timeout(verses: int, env_val=None) -> float:
+    raw = os.getenv("CHIMERA_TIMEOUT_SECS") if env_val is None else env_val
+    if raw:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            pass
+    return float(30 + 25 * max(1, int(verses)))
+
+
 def prepare_sing_terminal(args: dict, transcript: str = "", on_render_start=None, on_render_done=None) -> dict:
     """Select template/lyrics, start the Chimera render in background, return terminal dict."""
     args = args if isinstance(args, dict) else {}
@@ -323,6 +399,7 @@ def prepare_sing_terminal(args: dict, transcript: str = "", on_render_start=None
     tpl = select_template(transcript or str(args.get("theme") or ""), mood_arg, templates)
     lyrics = ""
     notes: list = []
+    verses_used = 1
     raw_lyrics = str(args.get("lyrics") or "").strip()
     if raw_lyrics:
         cleaned = clean_lyrics(raw_lyrics)
@@ -330,15 +407,20 @@ def prepare_sing_terminal(args: dict, transcript: str = "", on_render_start=None
             lyrics = cleaned
             notes = generate_notes(lyrics, tpl)
     if not lyrics:
-        lyrics = tpl.lyrics_fallback
-        notes = [[int(m), float(d)] for m, d in tpl.notes_fallback]
+        try:
+            verses_req = int(args.get("verses") or 0)
+        except (TypeError, ValueError):
+            verses_req = 0
+        if verses_req <= 0:
+            verses_req = _detect_verses(transcript)
+        lyrics, notes, verses_used = build_template_song(tpl, verses_req)
     theme = str(args.get("theme") or "").strip() or extract_theme(transcript)
     _label_acc = tpl.label_accusative or tpl.label
-    announcement = f"Сейчас Голова исполнит {_label_acc} песню про {theme}." if theme else f"Сейчас Голова исполнит {_label_acc} песню."
-    try:
-        timeout = float(os.getenv("CHIMERA_TIMEOUT_SECS", "60"))
-    except (TypeError, ValueError):
-        timeout = 60.0
+    _len_part = "" if verses_used == 1 else (" из двух куплетов" if verses_used == 2 else " из трёх куплетов")
+    announcement = f"Сейчас Голова исполнит {_label_acc} песню{_len_part} про {theme}." if theme else f"Сейчас Голова исполнит {_label_acc} песню{_len_part}."
+    if verses_used == 3:
+        announcement += " Это займёт немного времени."
+    timeout = _render_timeout(verses_used)
     try:
         holder = start_render(lyrics, notes, bpm=tpl.bpm, voice=tpl.voice, timeout=timeout, on_start=on_render_start, on_finish=on_render_done)
         thread = holder.get("thread")
@@ -354,6 +436,7 @@ def prepare_sing_terminal(args: dict, transcript: str = "", on_render_start=None
         "theme": theme,
         "render_holder": holder,
         "render_thread": thread,
+        "verses": verses_used,
         "render_error": holder.get("error"),
-        "history_text": json.dumps({"ok": True, "sang": True, "mood": tpl.mood, "lyrics": lyrics, "duration_secs": 0}, ensure_ascii=False),
+        "history_text": json.dumps({"ok": True, "sang": True, "mood": tpl.mood, "lyrics": lyrics, "verses": verses_used, "duration_secs": 0}, ensure_ascii=False),
     }
