@@ -263,7 +263,7 @@ def test_idle_warm_independent_breathing(_tmp=None):
     frame = render("IDLE", 0.37, 0.5, 8)
     assert len(frame) == 8
     for r, g, b in frame:
-        assert r >= g >= b and r > 0, (r, g, b)  # warm yellowish-white amber
+        assert g == 0 and b == 0 and r > 0, (r, g, b)  # dim red idle
     assert len(set(frame)) > 1, frame  # pixels breathe independently (not in sync)
     frame2 = render("IDLE", 1.23, 0.5, 8)
     assert len(set(frame2)) > 1 and frame2 != frame
@@ -278,7 +278,7 @@ def test_camera_read_strobe_white(_tmp=None):
     assert render("CAMERA_READ", 0.175, 0.5, 8) == black
 
 
-def test_boot_fill_green_and_auto_idle(_tmp=None):
+def test_boot_fill_loops_until_ready(_tmp=None):
     green = (0, 255, 0)
     black = (0, 0, 0)
     f0 = render("BOOT", 0.0, 0.0, 8)
@@ -287,13 +287,16 @@ def test_boot_fill_green_and_auto_idle(_tmp=None):
     assert f1[:2] == [green, green] and f1[2:] == [black] * 6, f1
     f79 = render("BOOT", 7.9, 0.0, 8)
     assert f79 == [green] * 8, f79
+    f80 = render("BOOT", 8.0, 0.0, 8)
+    assert f80[0] == green and f80[1:] == [black] * 7, f80  # fill cycle loops, never pauses to IDLE
     with fake_spidev():
         led = StatusLed(0, 0, 8)
         led.set_state("BOOT")
         led._state_started = time.monotonic() - 8.01
-        frame = led._render_now(time.monotonic())
+        led._render_now(time.monotonic())
+        assert led.state == "BOOT"
+        led.ready()
         assert led.state == "IDLE"
-        assert frame != [green] * 8
         led.stop()
 
 
@@ -345,7 +348,7 @@ def main():
         ("camera_pulse_wiring_presence_trigger", test_camera_pulse_wiring_presence_trigger),
         ("idle_warm_independent_breathing", test_idle_warm_independent_breathing),
         ("camera_read_strobe_white", test_camera_read_strobe_white),
-        ("boot_fill_green_and_auto_idle", test_boot_fill_green_and_auto_idle),
+        ("boot_fill_loops_until_ready", test_boot_fill_loops_until_ready),
         ("shutdown_fade", test_shutdown_fade),
         ("boot_ready_transitions_to_idle", test_boot_ready_transitions_to_idle),
     ]

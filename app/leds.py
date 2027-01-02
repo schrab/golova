@@ -39,7 +39,7 @@ SHUTDOWN_FADE_SECS = 2.0
 
 # Palette (pre-brightness / pre-gamma; encoder applies brightness + gamma).
 C_OFF = (0, 0, 0)
-C_IDLE = (255, 200, 120)      # warm yellowish-white amber
+C_IDLE = (255, 0, 0)               # dim red idle (20-30% breathing)
 C_CAMERA = (255, 255, 255)    # strobe white on camera access
 C_HEARING = (0, 255, 80)      # green
 C_TRANSCRIBING = (255, 140, 0)  # amber
@@ -170,8 +170,11 @@ def render(state: str, t: float, level: float, count: int):
         return [C_OFF] * count
 
     if state == "BOOT":
-        # Fill the ring green one LED per second: 1 lit at t=0, all lit after count-1 s.
-        lit = 0 if t < 0 else min(count, int(t // BOOT_LED_INTERVAL_SECS) + 1)
+        # Fill the ring green one LED per second, looping the fill until ready()
+        # (loading takes longer than one fill; animation must not pause to IDLE).
+        cycle = max(1, count) * BOOT_LED_INTERVAL_SECS
+        tc = (t % cycle) if t >= 0 else 0.0
+        lit = min(count, int(tc // BOOT_LED_INTERVAL_SECS) + 1)
         return [_scale_color(C_BOOT, 1.0 if i < lit else 0.0) for i in range(count)]
 
     if state == "SHUTDOWN":
@@ -180,12 +183,12 @@ def render(state: str, t: float, level: float, count: int):
         return [_scale_color(C_SHUTDOWN, scale)] * count
 
     if state == "IDLE":
-        # Warm amber breathing with independent per-pixel frequency (1.3 + 0.37*i rad/s).
+        # Dim red breathing at 20-30% brightness, independent per-pixel frequency (1.3 + 0.37*i rad/s).
         out = []
         for i in range(count):
             omega = 1.3 + 0.37 * i
             phase = 0.5 - 0.5 * math.cos(omega * t + i * 1.7)
-            scale = 0.15 + 0.85 * phase
+            scale = 0.20 + 0.10 * phase  # 20%..30% brightness
             out.append(_scale_color(C_IDLE, scale))
         return out
 
@@ -414,9 +417,7 @@ class StatusLed(threading.Thread):
             state = self._override_state
             t = now - self._override_started
         else:
-            if self._state == "BOOT" and (now - self._state_started) >= self.count * BOOT_LED_INTERVAL_SECS:
-                self._state = "IDLE"
-                self._state_started = now
+            # BOOT loops until ready(); never auto-IDLE while still loading.
             state = self._state
             t = now - self._state_started
         return render(state, t, self._level_smoothed, self.count)

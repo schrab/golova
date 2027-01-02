@@ -1420,7 +1420,35 @@ def mute_amp(amp_mute) -> None:
             pass
 
 
-def complete_startup_audio(amp_mute, leds=None, *, play_wav_fn=None, sleep_fn=time.sleep):
+def play_early_boot_greeting(amp_mute) -> bool:
+    """Play the boot WAV at process start, before LED animation/model loading.
+
+    Unmutes the amp (SD HIGH + settle) then plays via paplay. Returns True only
+    on successful playback; the caller retries in complete_startup_audio() on failure.
+    """
+    if amp_mute is not None:
+        try:
+            amp_mute.unmute()
+            print("[amp] SD GPIO high — amplifier enabled (early)", flush=True)
+        except Exception as exc:
+            print(f"[amp] early unmute failed: {exc}", flush=True)
+    try:
+        settle_ms = float(os.getenv("AMP_UNMUTE_SETTLE_MS", "200"))
+    except Exception:
+        settle_ms = 200.0
+    if settle_ms > 0:
+        time.sleep(settle_ms / 1000.0)
+    try:
+        ok = play_boot_wav()
+    except Exception as exc:
+        print(f"[boot] early greeting failed: {exc}", flush=True)
+        return False
+    if ok:
+        print("[boot] early greeting played", flush=True)
+    return bool(ok)
+
+
+def complete_startup_audio(amp_mute, leds=None, *, play_wav_fn=None, sleep_fn=time.sleep, early_greeting_played=False):
     """Unmute amp (SD HIGH), settle, play boot WAV, then mark LEDs ready.
 
     Called once near the end of init after Piper worker, STT warmup, VLM, presence/VAD
@@ -1442,12 +1470,15 @@ def complete_startup_audio(amp_mute, leds=None, *, play_wav_fn=None, sleep_fn=ti
     if settle_ms > 0:
         sleep_fn(settle_ms / 1000.0)
     fn = play_wav_fn or play_boot_wav
-    try:
-        fn()
-        order.append("boot_wav")
-    except Exception as exc:
-        print(f"[boot] boot sound error: {exc}", flush=True)
-        order.append("boot_wav_failed")
+    if early_greeting_played:
+        order.append("boot_wav_early")
+    else:
+        try:
+            fn()
+            order.append("boot_wav")
+        except Exception as exc:
+            print(f"[boot] boot sound error: {exc}", flush=True)
+            order.append("boot_wav_failed")
     if leds is not None:
         try:
             leds.ready()
@@ -1486,6 +1517,14 @@ def main():
         except Exception as e:
             print(f"[amp] mute control unavailable: {e} — amp may stay muted via pull-down", flush=True)
             amp_mute = None
+
+    # Boot greeting first: play "Голова включается" before the LED ring exists
+    # (and before model loading), so it sounds at power-on, not at ready time.
+    boot_greeting_played = False
+    try:
+        boot_greeting_played = bool(play_early_boot_greeting(amp_mute))
+    except Exception as exc:
+        print(f"[boot] early greeting failed: {exc}", flush=True)
 
     # ── Shutdown signals + optional WS2812B status LED ring (SPI) ──
     # Start the LED boot animation as early as possible so the green circle fills
@@ -1918,7 +1957,7 @@ def main():
     broadcaster.send(build_info_payload())
 
     # ── Audio stack ready: unmute amp, settle, boot WAV, LEDs BOOT -> IDLE ──
-    complete_startup_audio(amp_mute, leds)
+    complete_startup_audio(amp_mute, leds, early_greeting_played=boot_greeting_played)
 
     # ── Background: frame broadcast ────────────────────────────
     threading.Thread(
