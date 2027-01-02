@@ -81,6 +81,13 @@ def main():
         ).astype(np.int16)
         sr = args.sample_rate
 
+    # Normalize to 0.99 peak so the boot greeting is as loud as live TTS at 100%.
+    if audio.size:
+        peak = float(np.max(np.abs(audio.astype(np.float64))))
+        if peak > 0:
+            gain = min((0.99 * 32767.0) / peak, 8.0)
+            audio = np.clip(np.round(audio.astype(np.float64) * gain), -32768, 32767).astype(np.int16)
+
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     pcm = audio.tobytes()

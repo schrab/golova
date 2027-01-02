@@ -1406,7 +1406,7 @@ def play_boot_wav(wav_path=None, sink=None, volume=None, run=subprocess.run) -> 
         sink = os.getenv("TTS_SINK", "") or ""
     sink = str(sink).strip()
     if volume is None:
-        volume = os.getenv("BOOT_SOUND_VOLUME", "32768") or "32768"
+        volume = os.getenv("BOOT_SOUND_VOLUME", "65536") or "65536"  # 100% stream == TTS level
     volume = str(volume).strip()
     if not Path(wav).is_file():
         print(f"[boot] boot sound skipped (missing {wav})", flush=True)
@@ -1445,12 +1445,52 @@ def mute_amp(amp_mute) -> None:
             pass
 
 
+def _prime_audio_sink(sink=None) -> bool:
+    """Play 0.8 s of silence while the amp is still muted.
+
+    Starting the PipeWire graph/clocks cold (first paplay after unmute) causes
+    a loud pop through the MAX98357A. Priming while muted makes any stream-start
+    transient inaudible; the later unmute then happens with clocks running.
+    """
+    import tempfile
+    import wave as _wave
+
+    try:
+        sink = str(sink or os.getenv("TTS_SINK", "") or "").strip()
+        sr = 48000
+        frames = int(sr * 0.8)
+        fd, path = tempfile.mkstemp(prefix="boot_prime_", suffix=".wav")
+        os.close(fd)
+        try:
+            with _wave.open(path, "wb") as wf:
+                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr)
+                wf.writeframes(b"\x00\x00" * frames)
+            cmd = ["paplay"]
+            if sink:
+                cmd.append(f"--device={sink}")
+            cmd.append(path)
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            ok = getattr(res, "returncode", 1) == 0
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if ok:
+            print("[boot] audio sink primed (silence while muted)", flush=True)
+        return bool(ok)
+    except Exception as exc:
+        print(f"[boot] sink priming skipped: {exc}", flush=True)
+        return False
+
+
 def play_early_boot_greeting(amp_mute) -> bool:
     """Play the boot WAV at process start, before LED animation/model loading.
 
     Unmutes the amp (SD HIGH + settle) then plays via paplay. Returns True only
     on successful playback; the caller retries in complete_startup_audio() on failure.
     """
+    _prime_audio_sink()  # still muted: start clocks/graph silently (no pop)
     if amp_mute is not None:
         try:
             amp_mute.unmute()
@@ -1462,7 +1502,8 @@ def play_early_boot_greeting(amp_mute) -> bool:
     except Exception:
         settle_ms = 200.0
     if settle_ms > 0:
-        time.sleep(settle_ms / 1000.0)
+        # Early path: clocks just primed, use a longer settle than the warm path.
+        time.sleep(max(settle_ms, 300.0) / 1000.0)
     try:
         ok = play_boot_wav()
     except Exception as exc:
@@ -1493,7 +1534,8 @@ def complete_startup_audio(amp_mute, leds=None, *, play_wav_fn=None, sleep_fn=ti
     except Exception:
         settle_ms = 200.0
     if settle_ms > 0:
-        sleep_fn(settle_ms / 1000.0)
+        # Early path needs a longer settle than the warm ready-point path.
+        sleep_fn(max(settle_ms, 300.0) / 1000.0)
     fn = play_wav_fn or play_boot_wav
     if early_greeting_played:
         order.append("boot_wav_early")
