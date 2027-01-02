@@ -331,6 +331,7 @@ def test_matched_and_new_person(tmp):
 def test_near_face_duplicate_logged(tmp):
     c = make_loop(tmp, "p4b.db", embedding=(0.4, 0.9165, 0.0, 0.0))
     mem, loop = c["mem"], c["loop"]
+    loop.face_threshold = 0.42  # scenario is just below the old match threshold
     try:
         existing = mem.create_person(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), first_seen=100.0)
         loop._handle_face_present(c["face"], c["frame"], 0.0)
