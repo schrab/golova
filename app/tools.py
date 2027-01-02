@@ -53,6 +53,22 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "sing_song",
+            "description": "Спеть короткую песню. Вызывай, когда пользователь просит спеть, напеть или сочинить песенку. Если текст не задан — не придумывай: используй шаблон по настроению (sad/happy/weird).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lyrics": {"type": "string", "description": "1–2 короткие строки по-русски, до ~140 символов и ~24 гласных. Можно не указывать."},
+                    "mood": {"type": "string", "enum": ["sad", "happy", "weird"]},
+                    "theme": {"type": "string", "description": "О чём песня, 2–4 слова (для объявления)."},
+                },
+                "required": [],
+            },
+        },
+    },
 ]
 TOOL_NAMES = tuple(t["function"]["name"] for t in TOOLS)
 _TOOLS_BY_NAME = {t["function"]["name"]: t for t in TOOLS}
@@ -84,6 +100,9 @@ _TOOL_INTENT_HINTS = (
         "сколько персон", "сколько людей", "сколько человек", "можешь запомнить",
         "remember", "recall", "what happened yesterday", "do you remember", "where are you",
     )),
+    ("sing_song", (
+        "спой", "спеть", "напой", "споем", "поем", "песенку", "песню", "песня", "sing a song", "sing song",
+    )),
 )
 
 
@@ -105,6 +124,18 @@ _VISION_INTENT_RE = re.compile(
     r"\b(?:look|see|image|picture|frame|color|colour|fingers?)\b)",
     re.IGNORECASE,
 )
+
+
+_SING_INTENT_RE = re.compile(
+    r"(?:спой|спеть|споем|напой|поем|пой|песен\w*|песн\w*|sing|song)",
+    re.IGNORECASE,
+)
+
+
+def is_sing_intent(text: str) -> bool:
+    """True for sing requests; checked before vision so singing about the scene still sings."""
+    low = (text or "").lower().replace("ё", "е")
+    return bool(_SING_INTENT_RE.search(low))
 
 
 def is_vision_intent(text: str) -> bool:
@@ -143,6 +174,8 @@ def tools_for_names(names) -> list[dict[str, Any]]:
     if not names:
         return []
     wanted = {str(n).strip() for n in names if str(n).strip()}
+    if (os.getenv("ENABLE_CHIMERA", "1") or "1").strip().lower() in ("0", "false", "no", "off"):
+        wanted.discard("sing_song")
     return [dict(t) for t in TOOLS if t["function"]["name"] in wanted]
 
 
@@ -345,6 +378,15 @@ def execute_tool(name: str, arguments: Any = None, *, memory=None) -> str:
             return f"tool error ({tool}): invalid arguments JSON: {exc}"
     else:
         return f"tool error ({tool}): arguments must be an object"
+    if tool == "sing_song":
+        if (os.getenv("ENABLE_CHIMERA", "1") or "1").strip().lower() in ("0", "false", "no", "off"):
+            return "tool error (sing_song): disabled (ENABLE_CHIMERA=0)"
+        try:
+            from app.songs import prepare_sing_terminal
+
+            return prepare_sing_terminal(args, transcript=str(args.get("transcript") or args.get("request") or ""))
+        except Exception as exc:
+            return f"tool error ({tool}): {exc}"
     try:
         if tool == "get_time":
             return get_time()
@@ -536,6 +578,7 @@ def run_tool_loop(
         # spoken/kept in history; the final answer comes after tool results.
         assistant_msg = {"role": "assistant", "content": "", "tool_calls": []}
         repeated = False
+        terminal_result = None
         results = []
         for tc in calls:
             fn = tc["function"]
@@ -563,7 +606,11 @@ def run_tool_loop(
                     result = execute_fn(name, args_obj)
                 except Exception as exc:
                     result = f"tool error ({name}): {exc}"
-                result = str(result)
+                if isinstance(result, dict) and result.get("terminal"):
+                    terminal_result = result
+                    result = str(result.get("history_text") or "{}")
+                else:
+                    result = str(result)
             results.append((tc["id"], name, result, args_obj))
         try:
             messages.append(assistant_msg)
@@ -586,6 +633,11 @@ def run_tool_loop(
                     on_tool_call(rec)
                 except Exception:
                     pass
+        if terminal_result is not None:
+            # Terminal tool (e.g. sing_song): song/announcement already handled by
+            # the caller; do not run another LLM round and add no final text.
+            final_meta["terminal_tool"] = terminal_result
+            return "", final_meta, records
         if repeated:
             try:
                 messages.append({

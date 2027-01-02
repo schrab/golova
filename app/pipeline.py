@@ -195,6 +195,9 @@ class TurnControl:
         self._filler = None
         self._pipeline = None
         self._tts = None
+        self._song_proc = None
+        self._song_render_proc = None
+        self._song_dir = None
         self._threads: list[threading.Thread] = []
 
     @property
@@ -233,6 +236,27 @@ class TurnControl:
                 except Exception:
                     pass
 
+    def attach_song_playback(self, song_proc=None, render_proc=None, out_dir=None):
+        with self._lock:
+            self._song_proc = song_proc
+            self._song_render_proc = render_proc
+            self._song_dir = out_dir
+            cancelled = self.cancel_event.is_set()
+        if cancelled:
+            self._kill_song_procs()
+
+    def _kill_song_procs(self):
+        with self._lock:
+            procs = [self._song_proc, self._song_render_proc]
+        for proc in procs:
+            if proc is None:
+                continue
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except Exception:
+                pass
+
     def track_thread(self, thread: threading.Thread):
         with self._lock:
             self._threads.append(thread)
@@ -242,6 +266,9 @@ class TurnControl:
             self._filler = None
             self._pipeline = None
             self._tts = None
+            self._song_proc = None
+            self._song_render_proc = None
+            self._song_dir = None
             self._threads = []
 
     def cancel(self):
@@ -268,6 +295,7 @@ class TurnControl:
                     stop()
                 except Exception:
                     pass
+        self._kill_song_procs()
 
     def clear_barge_event(self):
         if self.barge_in_event is not None:
@@ -1375,6 +1403,7 @@ def vad_loop(
     on_speech_start: Optional[Callable[[], None]] = None,
     on_utterance_rejected: Optional[Callable[[float, float], None]] = None,
     is_muted: Optional[Callable[[], bool]] = None,
+    is_song_playing: Optional[Callable[[], bool]] = None,
     gain_getter: Optional[Callable[[], float]] = None,
     vad_gain: Optional[float] = None,
     leds=None,
@@ -1417,6 +1446,18 @@ def vad_loop(
         led_level_scale = float(os.getenv("LED_LEVEL_SCALE", "40"))
     except (TypeError, ValueError):
         led_level_scale = 40.0
+    _song_barge_enabled = (os.getenv("SONG_BARGE_IN", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
+    try:
+        _song_barge_rms = float(os.getenv("SONG_BARGE_RMS_THRESHOLD", "0.02"))
+    except (TypeError, ValueError):
+        _song_barge_rms = 0.02
+    try:
+        _song_barge_ms = int(float(os.getenv("SONG_BARGE_MS", "350")))
+    except (TypeError, ValueError):
+        _song_barge_ms = 350
+    _song_barged = False
+    _song_sustain = 0
+    _song_monitor_chunks = 0
     stt_gain_getter = gain_getter or (lambda: mic.current_gain())
 
     lookback: deque[bytes] = deque(maxlen=lookback_chunks)
@@ -1456,6 +1497,62 @@ def vad_loop(
 
         vad_raw = apply_mic_gain(raw, vad_gain_val)
         rms = chunk_rms(vad_raw)
+        # Song playback: pause Silero (baseline) so the song cannot self-trigger
+        # or barge itself in. Optional RMS monitor (SONG_BARGE_IN=1, AEC only)
+        # watches chunk RMS and latches a barge-in with pre-roll preserved.
+        _song_now = False
+        if is_song_playing is not None:
+            try:
+                _song_now = bool(is_song_playing())
+            except Exception:
+                _song_now = False
+        if not _song_now:
+            _song_barged = False
+            _song_sustain = 0
+        elif not _song_barged:
+            if not _song_barge_enabled:
+                if is_speaking:
+                    is_speaking = False
+                    speech_raw = []
+                    speech_stt = []
+                    silence_count = 0
+                    lookback.clear()
+                    mic.mark_speech(False)
+                    try:
+                        silero.reset()
+                    except Exception:
+                        pass
+                continue
+            _song_monitor_chunks += 1
+            lookback.append(raw)
+            if _song_monitor_chunks % 32 == 0:
+                audio_debug(f"song barge monitor rms={rms:.4f} thr={_song_barge_rms}")
+            if rms >= _song_barge_rms:
+                _song_sustain += 1
+                if _song_sustain * chunk_ms >= _song_barge_ms:
+                    _song_barged = True
+                    _song_sustain = 0
+                    is_speaking = True
+                    speech_start_t = time.monotonic()
+                    speech_raw = list(lookback)
+                    try:
+                        g0 = float(stt_gain_getter())
+                    except Exception:
+                        g0 = float(mic.current_gain())
+                    speech_stt = [apply_mic_gain(c, g0) for c in lookback]
+                    lookback.clear()
+                    mic.mark_speech(True)
+                    audio_debug(f"song barge-in rms={rms:.4f} preroll_chunks={len(speech_raw)}")
+                    if on_speech_start is not None:
+                        try:
+                            on_speech_start()
+                        except Exception as exc:
+                            audio_debug(f"on_speech_start error: {exc}")
+                    speech_raw.append(raw)
+                    speech_stt.append(apply_mic_gain(raw, g0))
+            else:
+                _song_sustain = 0
+            continue
         if leds is not None:
             try:
                 if getattr(leds, "state", None) == "HEARING":

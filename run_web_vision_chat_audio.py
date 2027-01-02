@@ -70,7 +70,7 @@ from app.control import ControlPlane, detect_active_vlm_profile
 from app.memory import HOST_FEW_SHOT_RU, MemoryStore, SummaryWorker, _detect_recall_mode, few_shot_enabled
 from app.conversation import ConversationHistory
 from app.prompts import get_prompt_pack
-from app.tools import TOOLS, execute_tool, infer_forced_tool, is_meta_self_intent, is_vision_intent, run_tool_loop, tools_for_names
+from app.tools import TOOLS, execute_tool, infer_forced_tool, is_meta_self_intent, is_sing_intent, is_vision_intent, run_tool_loop, tools_for_names
 from app.runtime_settings import RuntimeSettings
 from app.pipeline import (
     PipelineState, PipelineStateMachine, TurnControl, SAMPLE_RATE, MicRecorder,
@@ -527,6 +527,7 @@ def process_utterance(
     leds=None,
     conversation=None,
     text_input=None,
+    song_playing=None,
 ):
     """Run one utterance through STT -> VLM -> (translation) -> UI -> TTS.
 
@@ -760,6 +761,7 @@ def process_utterance(
         followup = False
         vision_intent = False
         meta_intent = False
+        sing_intent = False
         pre_tool_done = False
         pack = get_prompt_pack()
         if (
@@ -781,8 +783,15 @@ def process_utterance(
                 candidate = infer_forced_tool(question)
                 if candidate in allowed_tool_names:
                     forced_tool = candidate
-                vision_intent = is_vision_intent(question)
-                meta_intent = is_meta_self_intent(question)
+                sing_intent = bool(
+                    is_sing_intent(question)
+                    and "sing_song" in allowed_tool_names
+                    and (os.getenv("ENABLE_CHIMERA", "1") or "1").strip().lower() not in ("0", "false", "no", "off"),
+                )
+                if sing_intent:
+                    forced_tool = "sing_song"
+                vision_intent = is_vision_intent(question) and not sing_intent
+                meta_intent = is_meta_self_intent(question) and not sing_intent
                 history_messages = conversation_obj.snapshot(system_prompt, few_shot=list(pack.few_shot) or None)
                 history_prefix_len = len(history_messages)
                 followup = is_followup_question(question, has_history=len(conversation_obj) > 0)
@@ -793,7 +802,7 @@ def process_utterance(
                     # visual follow-ups, and tool answers stay concise.
                     attach_frame = None
                 history_messages.append(ConversationHistory._user_message(question, attach_frame))
-                if forced_tool:
+                if forced_tool and forced_tool != "sing_song":
                     # Small VLMs (especially with an image attached) under-call
                     # tools; execute the allow-listed obvious tool deterministically,
                     # then let the model compose the final answer from the tool result.
@@ -905,6 +914,13 @@ def process_utterance(
             try:
                 if use_history and history_messages is not None:
                     def _execute_tool_call(tool_name, tool_args):
+                        if tool_name == "sing_song":
+                            try:
+                                from app.songs import prepare_sing_terminal
+
+                                return prepare_sing_terminal(tool_args if isinstance(tool_args, dict) else {}, transcript=question)
+                            except Exception as exc:
+                                return {"terminal": True, "announcement": "Голова не смогла спеть.", "mood": None, "lyrics": "", "render_holder": {"error": str(exc)}, "render_thread": None, "render_error": str(exc), "history_text": "{}"}
                         return execute_tool(tool_name, tool_args, memory=memory)
 
                     # Keep the request shape constant (same tools array every turn)
@@ -979,6 +995,26 @@ def process_utterance(
                 )
             except Exception:
                 pass
+
+            terminal_tool = llm_final_meta.get("terminal_tool") if isinstance(llm_final_meta, dict) else None
+            terminal_song = None
+            if terminal_tool:
+                _holder = terminal_tool.get("render_holder") or {}
+                _rthread = terminal_tool.get("render_thread") or _holder.get("thread")
+                if _rthread is not None:
+                    _rthread.join(timeout=1.5)
+                _announcement = sanitize_assistant_text(str(terminal_tool.get("announcement") or "Голова не смогла спеть."))
+                if terminal_tool.get("render_error") or _holder.get("error"):
+                    _announcement = "Голова не смогла спеть."
+                    terminal_tool = {**terminal_tool, "announcement": _announcement, "render_failed_early": True}
+                    for _m in reversed(history_messages or []):
+                        if _m.get("role") == "tool" and _m.get("name") == "sing_song":
+                            _m["content"] = json.dumps({"ok": False, "sang": False, "error": str(terminal_tool.get("render_error") or _holder.get("error") or "render failed")}, ensure_ascii=False)
+                            break
+                full = _announcement
+                if pipeline is not None:
+                    pipeline.feed(_announcement)
+                print(f"[sing] terminal mood={terminal_tool.get('mood')} early_failed={bool(terminal_tool.get('render_failed_early'))}", flush=True)
 
             if _cancelled():
                 if filler is not None:
@@ -1103,6 +1139,74 @@ def process_utterance(
                 except Exception as e:
                     print(f"TTS error: {e}")
 
+            if terminal_tool and not _cancelled():
+                _holder = terminal_tool.get("render_holder") or {}
+                _rthread = terminal_tool.get("render_thread") or _holder.get("thread")
+                _song_out_dir = _holder.get("out_dir")
+                try:
+                    if _rthread is not None:
+                        _rthread.join(timeout=float(os.getenv("CHIMERA_TIMEOUT_SECS", "60")) + 5)
+                    _wav = _holder.get("wav_path")
+                    if _wav and not _holder.get("error") and not terminal_tool.get("render_failed_early"):
+                        if sm is not None and sm.state == PipelineState.THINKING and not _cancelled():
+                            sm.transition(PipelineState.SPEAKING, allowed_from={PipelineState.THINKING})
+                        if song_playing is not None:
+                            song_playing.set()
+                        _song_proc = None
+                        try:
+                            _cmd = ["paplay"]
+                            _sink = getattr(tts, "sink", None) or os.getenv("TTS_SINK", "")
+                            if _sink:
+                                _cmd.append(f"--device={_sink}")
+                            _cmd.append(str(_wav))
+                            _song_proc = subprocess.Popen(_cmd)
+                            if tc is not None:
+                                tc.attach_song_playback(_song_proc, _holder.get("proc"), _song_out_dir)
+                            while _song_proc.poll() is None:
+                                if _cancelled():
+                                    try:
+                                        _song_proc.terminate()
+                                    except Exception:
+                                        pass
+                                    break
+                                time.sleep(0.1)
+                            try:
+                                _song_proc.wait(timeout=5)
+                            except Exception:
+                                pass
+                        finally:
+                            if song_playing is not None:
+                                song_playing.clear()
+                        if not _cancelled():
+                            terminal_song = {"mood": terminal_tool.get("mood"), "lyrics": terminal_tool.get("lyrics") or "", "duration_secs": float(_holder.get("duration_secs") or 0.0)}
+                            for _m in reversed(history_messages or []):
+                                if _m.get("role") == "tool" and _m.get("name") == "sing_song":
+                                    _m["content"] = json.dumps({"ok": True, "sang": True, "mood": terminal_song["mood"], "lyrics": terminal_song["lyrics"], "duration_secs": terminal_song["duration_secs"]}, ensure_ascii=False)
+                                    break
+                            if history_messages is not None:
+                                history_messages.append({"role": "assistant", "content": str(terminal_tool.get("announcement") or "")})
+                            print(f"[sing] playback done mood={terminal_song['mood']} dur={terminal_song['duration_secs']:.1f}s", flush=True)
+                    elif not terminal_tool.get("render_failed_early"):
+                        print(f"[sing] render failed after announcement: {_holder.get('error')}", flush=True)
+                        _apology = "Голова не смогла спеть."
+                        if tts is not None and not _cancelled():
+                            try:
+                                tts.speak(_apology)
+                            except Exception:
+                                pass
+                        en_answer = _apology
+                        answer = _apology
+                        for _m in reversed(history_messages or []):
+                            if _m.get("role") == "tool" and _m.get("name") == "sing_song":
+                                _m["content"] = json.dumps({"ok": False, "sang": False, "error": str(_holder.get("error") or "render failed")}, ensure_ascii=False)
+                                break
+                        if history_messages is not None:
+                            history_messages.append({"role": "assistant", "content": _apology})
+                finally:
+                    from app.songs import cleanup_render as _cleanup_render
+
+                    _cleanup_render(_holder)
+
             if _cancelled():
                 if filler is not None:
                     try:
@@ -1168,6 +1272,8 @@ def process_utterance(
                 "vlm_time": round(vlm_time, 2),
                 "tokens": len(en_answer.split()),
             }
+            if terminal_tool:
+                done_msg.update({"tool": "sing_song", "song": terminal_song})
             if ru_mode:
                 done_msg.update({
                     "en": "" if direct else en_answer,
@@ -1796,6 +1902,7 @@ def main():
     # ── Main loop: VAD thread + processing loop (mic never paused) ──
     vad_cfg = VADConfig(chunk_ms=32)  # match MicRecorder chunk_ms / Silero 512 samples
     segment_q: queue.Queue = queue.Queue()
+    song_playing = threading.Event()
     current_turn_lock = threading.Lock()
     current_turn = {"turn": None}
 
@@ -1849,6 +1956,7 @@ def main():
                     on_utterance_rejected=_on_utterance_rejected,
                     is_muted=lambda: not broadcaster.ptt_active,
                     gain_getter=lambda: runtime_settings.get("mic_gain"),
+                    is_song_playing=lambda: song_playing.is_set(),
                     leds=leds,
                 ):
                     segment_q.put(segment)
@@ -1902,6 +2010,7 @@ def main():
                     leds=leds,
                     conversation=conversation,
                     text_input=text_input,
+                    song_playing=song_playing,
                 )
             except Exception as e:
                 print(f"Utterance processing error: {e}")

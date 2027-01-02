@@ -21,6 +21,16 @@ fi
 # VLM_DIRECT_RU=0 = classic Cosmos + CT2 en->ru sandwich (pair with
 # scripts/switch_vlm.sh cosmos).
 export VLM_DIRECT_RU="${VLM_DIRECT_RU:-1}"
+# Chimera singing (sing_song tool; build via scripts/setup_chimera.sh):
+export ENABLE_CHIMERA="${ENABLE_CHIMERA:-1}"
+export CHIMERA_BIN="${CHIMERA_BIN:-/usr/local/bin/chimera}"
+export CHIMERA_TIMEOUT_SECS="${CHIMERA_TIMEOUT_SECS:-60}"
+export SONG_TEMPLATES_PATH="${SONG_TEMPLATES_PATH:-config/song_templates.json}"
+# Song barge-in monitor stays OFF until calibrated on the AEC source (see docs);
+# baseline is pause-VAD during the song + TurnControl/UI cancel kills playback.
+export SONG_BARGE_IN="${SONG_BARGE_IN:-0}"
+export SONG_BARGE_RMS_THRESHOLD="${SONG_BARGE_RMS_THRESHOLD:-0.02}"
+export SONG_BARGE_MS="${SONG_BARGE_MS:-350}"
 # Qwen3.5 GDN is sensitive to repeat_penalty: 1.0 (off) for the Qwen3.5 test;
 # scripts/switch_vlm.sh sets 1.05 via the systemd drop-in for qwen/qwen3vl/cosmos.
 export VLM_REPEAT_PENALTY="${VLM_REPEAT_PENALTY:-1.0}"
